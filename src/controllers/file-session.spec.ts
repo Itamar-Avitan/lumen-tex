@@ -841,7 +841,7 @@ test('reconcileExternalFileUpdate with { mode: "replace" } replaces dirty buffer
   h.ctrl.dispose()
 })
 
-test('handleEntryMoved remaps active secondary session and draft keys; handleEntryDeleted switches back to primary', async () => {
+test('handleEntryMoved snapshots active dirty secondary draft content and remaps keys; handleEntryDeleted switches back to primary', async () => {
   const h = createReconcileTestHarness({
     initialFiles: {
       'main.tex': { text: 'Main doc', sha256: 'sha-m' },
@@ -850,9 +850,13 @@ test('handleEntryMoved remaps active secondary session and draft keys; handleEnt
   })
 
   await h.ctrl.switchToFile('sections/intro.tex')
-  h.setActiveText('Intro dirty edit')
+  h.setActiveText('Intro dirty edit v1')
   h.ctrl.noteLocalEdit('sections/intro.tex', h.getActiveText)
   await new Promise((r) => setTimeout(r, 20))
+
+  // Make a second live edit right before moving without switching away or waiting for debounce
+  h.setActiveText('Intro dirty edit v2 LIVE')
+  h.ctrl.noteLocalEdit('sections/intro.tex', h.getActiveText)
 
   const oldDraftKey = draftStorageKey('local', 'ws-1', '/paper', 'sections/intro.tex')
   const newDraftKey = draftStorageKey('local', 'ws-1', '/paper', 'chapters/intro.tex')
@@ -864,7 +868,9 @@ test('handleEntryMoved remaps active secondary session and draft keys; handleEnt
   assert.equal(h.ctrl.getSecondary('sections/intro.tex'), undefined)
   assert.ok(h.ctrl.getSecondary('chapters/intro.tex'))
   assert.equal(h.storage.map.has(oldDraftKey), false)
-  assert.equal(h.storage.map.has(newDraftKey), true)
+  const movedDraft = h.storage.map.get(newDraftKey) as { text: string } | undefined
+  assert.equal(movedDraft?.text, 'Intro dirty edit v2 LIVE')
+  assert.equal(h.ctrl.getSecondary('chapters/intro.tex')?.editorState.doc.toString(), 'Intro dirty edit v2 LIVE')
 
   h.ctrl.handleEntryDeleted('chapters')
   await new Promise((r) => setTimeout(r, 20))
@@ -873,4 +879,95 @@ test('handleEntryMoved remaps active secondary session and draft keys; handleEnt
   assert.equal(h.ctrl.getSecondary('chapters/intro.tex'), undefined)
   assert.equal(h.storage.map.has(newDraftKey), false)
   h.ctrl.dispose()
+})
+
+test('handleEntryDeleted and handleEntryMoved invalidate deferred in-flight reads and draft restores', async () => {
+  const storage = makeMemoryStorage()
+  let activeState = EditorState.create({ doc: 'Primary doc' })
+  const pendingReadA = deferred<ProjectReadFileResult>()
+  const pendingReadB = deferred<ProjectReadFileResult>()
+  const pendingRestore = deferred<ProjectReadFileResult>()
+  let restoreReadStarted = false
+
+  const draftRestoreKey = draftStorageKey('local', 'ws-1', '/paper', 'sections/restore.tex')
+  storage.map.set(draftRestoreKey, {
+    text: 'Unsaved restored edit',
+    baseText: 'Old base',
+    baseSha256: 'sha-r0',
+    updatedAt: Date.now()
+  })
+
+  const ctrl = createFileSessionController({
+    storage,
+    readFile(_sid, rel) {
+      if (rel === 'sections/del.tex') return pendingReadA.promise
+      if (rel === 'sections/mov.tex') return pendingReadB.promise
+      if (rel === 'sections/restore.tex') {
+        restoreReadStarted = true
+        return pendingRestore.promise
+      }
+      return Promise.resolve({ rel, text: 'other', sha256: 'x', size: 5, mtimeMs: 1 })
+    },
+    async writeFile(_sid, rel) {
+      return { ok: true, rel, sha256: 'x', size: 1, mtimeMs: 1 }
+    },
+    createSecondaryState: ({ text }) => EditorState.create({ doc: text }),
+    getViewState: () => activeState,
+    setViewState: (s) => {
+      activeState = s
+    },
+    focusView: () => {},
+    applyMergedToActiveView: () => {},
+    applyMergedToBackgroundState: (s) => s,
+    flushPrimaryDocument: async () => {},
+    onPrimaryChange: () => {},
+    onDirtyChanged: () => {},
+    onFileSwitched: () => {},
+    onOverlaySyncNeeded: () => {},
+    onAfterSecondarySave: async () => {},
+    onToast: () => {},
+    getEditableProjectRels: () =>
+      new Set(['main.tex', 'sections/del.tex', 'sections/mov.tex', 'sections/restore.tex']),
+    messages: {
+      fileMerged: (f) => f,
+      fileMergeConflict: (f) => f,
+      saveFailed: (f, d) => `${f}:${d}`
+    },
+    conflictMarker: CONFLICT_OUTSIDE
+  })
+
+  ctrl.setPrimaryState(activeState)
+  ctrl.setLocation({
+    sessionId: 's1',
+    hostId: 'local',
+    workspaceId: 'ws-1',
+    projectDir: '/paper',
+    primaryRelPath: 'main.tex'
+  })
+
+  // 1. Delete while switchToFile read is pending -> must not reopen deleted path
+  const pDel = ctrl.switchToFile('sections/del.tex')
+  ctrl.handleEntryDeleted('sections/del.tex')
+  pendingReadA.resolve({ rel: 'sections/del.tex', text: 'ghost', sha256: 'sha-g', size: 5, mtimeMs: 1 })
+  assert.equal(await pDel, false)
+  assert.equal(ctrl.getActiveRel(), 'main.tex')
+  assert.equal(ctrl.getSecondary('sections/del.tex'), undefined)
+
+  // 2. Move folder while switchToFile read is pending -> must not open stale pre-move path
+  const pMov = ctrl.switchToFile('sections/mov.tex')
+  ctrl.handleEntryMoved('sections', 'chapters')
+  pendingReadB.resolve({ rel: 'sections/mov.tex', text: 'stale', sha256: 'sha-s', size: 5, mtimeMs: 1 })
+  assert.equal(await pMov, false)
+  assert.equal(ctrl.getActiveRel(), 'main.tex')
+  assert.equal(ctrl.getSecondary('sections/mov.tex'), undefined)
+
+  // 3. Delete while restoreSecondaryDrafts read is pending -> must not resurrect deleted file
+  const pRestore = ctrl.restoreSecondaryDrafts()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(restoreReadStarted, true)
+  ctrl.handleEntryDeleted('sections/restore.tex')
+  pendingRestore.resolve({ rel: 'sections/restore.tex', text: 'Old base', sha256: 'sha-r0', size: 8, mtimeMs: 1 })
+  await pRestore
+  assert.equal(ctrl.getSecondary('sections/restore.tex'), undefined)
+  ctrl.dispose()
 })

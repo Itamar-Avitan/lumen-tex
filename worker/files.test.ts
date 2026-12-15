@@ -14,6 +14,7 @@ import {
   listProjectTreeLocal,
   moveEntryLocal,
   readProjectFileLocal,
+  readProjectTreePrefs,
   registerFilesAndImages,
   resolveContainedLocalFile
 } from './files'
@@ -407,6 +408,114 @@ test('project tree prefs RPC persists viewMode, hiddenPaths, customGroups and re
     assert.deepEqual(afterDelete.hiddenPaths, [])
     assert.deepEqual(afterDelete.customGroups[0]?.paths, ['main.tex'])
     assert.deepEqual(mutations[1], { kind: 'delete', rel: 'archive_venue' })
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R8 regressions: atomic no-clobber race, case-only rename, active-root canonical protection, and canonical symlinked prefs identity', async () => {
+  const ws = path.join(tmp, 'r8-ws')
+  const wsAlias = path.join(tmp, 'r8-ws-symlink')
+  await fs.mkdir(path.join(ws, 'paper'), { recursive: true })
+  await fs.mkdir(path.join(ws, 'src_folder'), { recursive: true })
+  await fs.writeFile(path.join(ws, 'paper', 'main.tex'), '\\documentclass{article}\n')
+  await fs.writeFile(path.join(ws, 'src_folder', 'child.tex'), 'child\n')
+  await fs.writeFile(path.join(ws, 'CaseNote.tex'), 'case content\n')
+  await fs.writeFile(path.join(ws, 'race_src.tex'), 'mover\n')
+  await fs.symlink(path.join(ws, 'paper'), path.join(ws, 'paper_alias'))
+  await fs.symlink(ws, wsAlias)
+
+  // 1. Atomic no-clobber on competing file creation right before commit
+  const competingFile = path.join(ws, 'race_dst.tex')
+  await assert.rejects(
+    () =>
+      moveEntryLocal(ws, 'race_src.tex', 'race_dst.tex', {
+        _beforeCommit: async () => {
+          await fs.writeFile(competingFile, 'competing winner')
+        }
+      }),
+    /already_exists/
+  )
+  assert.equal(await fs.readFile(competingFile, 'utf8'), 'competing winner')
+  assert.equal(await fs.readFile(path.join(ws, 'race_src.tex'), 'utf8'), 'mover\n')
+
+  // 2. Atomic no-clobber on competing empty directory creation right before commit
+  const competingDir = path.join(ws, 'dst_folder')
+  await assert.rejects(
+    () =>
+      moveEntryLocal(ws, 'src_folder', 'dst_folder', {
+        _beforeCommit: async () => {
+          await fs.mkdir(competingDir)
+        }
+      }),
+    /already_exists/
+  )
+  assert.equal(await fs.readFile(path.join(ws, 'src_folder', 'child.tex'), 'utf8'), 'child\n')
+
+  // 3. Explicit case-only rename works cleanly on both case-insensitive (macOS) and case-sensitive filesystems
+  const caseRes = await moveEntryLocal(ws, 'CaseNote.tex', 'casenote.tex')
+  assert.equal(caseRes.toRel, 'casenote.tex')
+  assert.equal(await fs.readFile(path.join(ws, 'casenote.tex'), 'utf8'), 'case content\n')
+
+  // 4. Canonical active-root protection blocks direct, parent-folder, and symlink-alias moves/deletes
+  const protectedPaths = [path.join(ws, 'paper', 'main.tex')]
+  await assert.rejects(() => moveEntryLocal(ws, 'paper/main.tex', 'paper/moved.tex', { protectedPaths }), /not_permitted/)
+  await assert.rejects(() => moveEntryLocal(ws, 'paper_alias/main.tex', 'other.tex', { protectedPaths }), /not_permitted/)
+  await assert.rejects(() => moveEntryLocal(ws, 'paper', 'paper_moved', { protectedPaths }), /not_permitted/)
+  await assert.rejects(() => deleteEntryLocal(ws, 'paper/main.tex', { protectedPaths }), /not_permitted/)
+  await assert.rejects(() => deleteEntryLocal(ws, 'paper_alias/main.tex', { protectedPaths }), /not_permitted/)
+  await assert.rejects(() => deleteEntryLocal(ws, 'paper', { recursive: true, protectedPaths }), /not_permitted/)
+  assert.equal(await fs.readFile(path.join(ws, 'paper', 'main.tex'), 'utf8'), '\\documentclass{article}\n')
+
+  // 5. Canonical projectDir preference identity: symlinked workspace alias shares the exact same prefs bucket
+  const host = mockHost()
+  let capturedOrca: OrcaWorkerApi | null = null
+  const worker = await mountWorker(
+    {
+      default: function activate(orca: OrcaWorkerApi) {
+        capturedOrca = orca
+        registerFilesAndImages(orca, {
+          resolveTarget: async (loc) => ({
+            projectDir: loc.projectDir ?? ws,
+            rootDir: loc.projectDir ?? ws,
+            workspace: { id: 'ws-canon', name: 'canon', path: loc.projectDir ?? ws, branch: null, hostId: 'local' },
+            transport: new LocalTransport()
+          }),
+          getProtectedPaths: () => [path.join(ws, 'paper', 'main.tex')],
+          roots: { resolve: async () => '' } as unknown as Parameters<typeof registerFilesAndImages>[1]['roots'],
+          toolchains: { lookup: async () => null } as unknown as Parameters<typeof registerFilesAndImages>[1]['toolchains']
+        })
+      },
+      deactivate() {}
+    },
+    { host }
+  )
+  try {
+    await worker.request('project.setTreePrefs', {
+      projectDir: wsAlias,
+      viewMode: 'folders',
+      hiddenPaths: ['src_folder']
+    })
+    const viaReal = (await worker.request('project.getTreePrefs', { projectDir: ws })) as {
+      viewMode: string
+      hiddenPaths: string[]
+    }
+    assert.equal(viaReal.viewMode, 'folders')
+    assert.deepEqual(viaReal.hiddenPaths, ['src_folder'])
+
+    // Preflight helper readProjectTreePrefs also resolves the exact same bucket via alias or canonical path
+    const pfPrefs = await readProjectTreePrefs(capturedOrca!, 'local', 'ws-canon', wsAlias, false)
+    assert.deepEqual(pfPrefs.hiddenPaths, ['src_folder'])
+
+    // RPC move/delete enforces worker-side active-root protection even through symlinked alias
+    await assert.rejects(
+      () => worker.request('project.moveEntry', { projectDir: ws, fromRel: 'paper_alias/main.tex', toRel: 'stolen.tex' }),
+      /not_permitted/
+    )
+    await assert.rejects(
+      () => worker.request('project.deleteEntry', { projectDir: ws, rel: 'paper_alias/main.tex' }),
+      /not_permitted/
+    )
   } finally {
     await worker.deactivate()
   }

@@ -28,7 +28,7 @@ import { createCollabBackend } from './collab/backend'
 import { detectCollabStatus, getCachedProbe, hostKeyOf, invalidateCollabCache } from './collab/detect'
 import { redact } from './collab/redact'
 import { registerCollabHandlers } from './collab/register'
-import { fail, listProjectFilesLocal, makeFolder, readProjectTreePrefs, registerFilesAndImages, resolveContainedLocalFile, type ResolvedTarget } from './files'
+import { canonicalProjectDirPath, fail, listProjectFilesLocal, makeFolder, readProjectTreePrefs, registerFilesAndImages, resolveContainedLocalFile, type ResolvedTarget } from './files'
 import { registerPictures } from './pictures'
 import { DiffJobManager, gitDiff, gitLog } from './review/git-diff'
 import { overleafStatus } from './review/overleaf'
@@ -1623,6 +1623,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     takeText,
     roots,
     toolchains,
+    getProtectedPaths: async (target) => {
+      const isRemote = target.transport.kind === 'ssh'
+      const tHost = normalizeHostKey(target.hostKey ?? target.workspace?.hostId ?? (isRemote ? 'ssh' : 'local'))
+      const tWs = target.workspaceId ?? target.workspace?.id ?? null
+      const tCanonDir = await canonicalProjectDirPath(target.projectDir, isRemote)
+      const tId = projectIdentityKey(tHost, tWs, tCanonDir)
+      const out = new Set<string>()
+      for (const s of sessions.values()) {
+        const b = s.build
+        const bCanonDir = await canonicalProjectDirPath(b.projectDir, b.transport.kind === 'ssh')
+        if (projectIdentityKey(b.hostKey, b.workspaceId, bCanonDir) !== tId) continue
+        if (s.file) out.add(s.file)
+        if (b.root) out.add(b.root)
+      }
+      for (const b of builds.values()) {
+        if (b.sessions.size === 0) continue
+        const bCanonDir = await canonicalProjectDirPath(b.projectDir, b.transport.kind === 'ssh')
+        if (projectIdentityKey(b.hostKey, b.workspaceId, bCanonDir) !== tId) continue
+        if (b.root) out.add(b.root)
+      }
+      return [...out]
+    },
     onProjectEntryMutated: (ev) => {
       const evHost = normalizeHostKey(ev.target.hostKey ?? ev.target.workspace?.hostId ?? (ev.target.transport.kind === 'ssh' ? 'ssh' : 'local'))
       const evWs = ev.target.workspaceId ?? ev.target.workspace?.id ?? null
@@ -2484,7 +2506,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       const reviewAuthor = String(await setting('reviewAuthor', '')).trim() || undefined
       const gitUserName = probe?.gitUserName ?? null
-      const treePrefs = await readProjectTreePrefs(orca, hostKey, build.workspace?.id ?? null, build.projectDir)
+      const treePrefs = await readProjectTreePrefs(
+        orca,
+        hostKey,
+        build.workspace?.id ?? null,
+        build.projectDir,
+        build.transport.kind === 'ssh'
+      )
       return {
         projectDir: build.projectDir,
         reviewAuthor,

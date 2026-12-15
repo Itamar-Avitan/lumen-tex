@@ -6,7 +6,9 @@ Self-contained POSIX remote helper for Lumen TeX SshTransport.
 Zero third-party dependencies; runs via Python 3 stdin/exec bootstrap.
 """
 import base64
+import ctypes
 import difflib
+import errno
 import fcntl
 import hashlib
 import json
@@ -3345,6 +3347,135 @@ def op_create_file(req):
     }
 
 
+def _is_protected_target(real_ws, target_real, protected_rels):
+    if not protected_rels:
+        return False
+    for pr in protected_rels:
+        if not isinstance(pr, str) or not pr.strip():
+            continue
+        pr_clean = pr.replace("\\", "/")
+        cand = pr_clean if os.path.isabs(pr_clean) else os.path.normpath(os.path.join(real_ws, pr_clean))
+        prot_real = os.path.realpath(cand)
+        if prot_real == target_real or inside_dir(prot_real, target_real):
+            return True
+    return False
+
+
+def _try_native_atomic_move_noreplace(from_target, to_target):
+    """Attempt kernel-atomic no-replace rename (Linux renameat2 / macOS renamex_np).
+    Returns 'ok', 'already_exists', or None if unsupported on this platform/filesystem.
+    """
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        return None
+    b_from = os.fsencode(from_target)
+    b_to = os.fsencode(to_target)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        fn = libc.renameat2
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        AT_FDCWD = -100
+        RENAME_NOREPLACE = 1
+        ctypes.set_errno(0)
+        rc = fn(AT_FDCWD, b_from, AT_FDCWD, b_to, RENAME_NOREPLACE)
+        if rc == 0:
+            return "ok"
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            return "already_exists"
+        if err in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+            return None
+        raise OSError(err, os.strerror(err), from_target, None, to_target)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        fn = libc.renamex_np
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        RENAME_EXCL = 0x00000004
+        ctypes.set_errno(0)
+        rc = fn(b_from, b_to, RENAME_EXCL)
+        if rc == 0:
+            return "ok"
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            return "already_exists"
+        if err in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+            return None
+        raise OSError(err, os.strerror(err), from_target, None, to_target)
+    return None
+
+
+def _move_no_clobber_posix(from_target, to_target, is_dir):
+    native = _try_native_atomic_move_noreplace(from_target, to_target)
+    if native == "ok":
+        return None
+    if native == "already_exists":
+        return "already_exists"
+    if not is_dir:
+        try:
+            os.link(from_target, to_target)
+        except FileExistsError:
+            return "already_exists"
+        except OSError as exc:
+            if exc.errno in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+                with open(from_target, "rb") as src_f:
+                    data = src_f.read()
+                try:
+                    fd = os.open(to_target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                except FileExistsError:
+                    return "already_exists"
+                try:
+                    with os.fdopen(fd, "wb") as dst_f:
+                        dst_f.write(data)
+                        dst_f.flush()
+                except Exception:
+                    try:
+                        os.unlink(to_target)
+                    except OSError:
+                        pass
+                    raise
+                os.unlink(from_target)
+                return None
+            raise
+        try:
+            os.unlink(from_target)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                try:
+                    os.unlink(to_target)
+                except OSError:
+                    pass
+                raise
+        return None
+
+    try:
+        os.mkdir(to_target)
+    except FileExistsError:
+        return "already_exists"
+    moved = []
+    try:
+        for _ in range(3):
+            names = os.listdir(from_target)
+            if not names:
+                break
+            for name in names:
+                os.rename(os.path.join(from_target, name), os.path.join(to_target, name))
+                moved.append(name)
+        os.rmdir(from_target)
+    except Exception:
+        for name in reversed(moved):
+            try:
+                os.rename(os.path.join(to_target, name), os.path.join(from_target, name))
+            except OSError:
+                pass
+        try:
+            os.rmdir(to_target)
+        except OSError:
+            pass
+        raise
+    return None
+
+
 def op_move_entry(req):
     ws = req.get("workspaceRoot")
     if not ws or not os.path.isdir(ws):
@@ -3370,9 +3501,18 @@ def op_move_entry(req):
         raise PathTraversalError("path_traversal_rejected")
     from_real = os.path.realpath(from_target)
     _assert_canonical_mutable(real_ws, from_real)
+    if _is_protected_target(real_ws, from_real, req.get("protectedRels")):
+        return {"ok": False, "error": "active_document_protected"}
     is_dir = os.path.isdir(from_target)
 
-    to_target_cand = resolve_contained(real_ws, to_rel, allow_empty=False, allow_missing=True)
+    to_parent_rel = posixpath.dirname(to_rel)
+    to_base = posixpath.basename(to_rel)
+    if to_parent_rel:
+        to_parent_cand = resolve_contained(real_ws, to_parent_rel, allow_empty=False, allow_missing=True)
+        _assert_canonical_mutable(real_ws, to_parent_cand)
+    else:
+        to_parent_cand = real_ws
+    to_target_cand = os.path.join(to_parent_cand, to_base)
     _assert_canonical_mutable(real_ws, to_target_cand)
     is_case_only_same_dir = (
         os.path.dirname(from_target) == os.path.dirname(to_target_cand)
@@ -3381,7 +3521,7 @@ def op_move_entry(req):
     )
     if not is_case_only_same_dir and (to_target_cand == from_real or inside_dir(to_target_cand, from_real)):
         return {"ok": False, "error": "invalid_move_target"}
-    to_parent = os.path.dirname(to_target_cand)
+    to_parent = to_parent_cand
     if to_parent != real_ws:
         _assert_canonical_mutable(real_ws, to_parent)
     os.makedirs(to_parent, exist_ok=True)
@@ -3392,8 +3532,8 @@ def op_move_entry(req):
         _assert_canonical_mutable(real_ws, real_to_parent)
     to_target = os.path.join(real_to_parent, os.path.basename(to_target_cand))
     _assert_canonical_mutable(real_ws, to_target)
+    same_inode_case = False
     if os.path.lexists(to_target):
-        same_inode_case = False
         if is_case_only_same_dir:
             try:
                 same_inode_case = os.path.samefile(from_target, to_target)
@@ -3401,7 +3541,12 @@ def op_move_entry(req):
                 same_inode_case = False
         if not same_inode_case:
             return {"ok": False, "error": "already_exists"}
-    os.rename(from_target, to_target)
+    if same_inode_case:
+        os.rename(from_target, to_target)
+    else:
+        err_code = _move_no_clobber_posix(from_target, to_target, is_dir)
+        if err_code:
+            return {"ok": False, "error": err_code}
     return {"ok": True, "fromRel": from_rel, "toRel": to_rel, "kind": "dir" if is_dir else "file"}
 
 
@@ -3427,6 +3572,8 @@ def op_delete_entry(req):
         return {"ok": True, "rel": rel_clean, "kind": "file"}
     real_target = os.path.realpath(target)
     _assert_canonical_mutable(real_ws, real_target)
+    if _is_protected_target(real_ws, real_target, req.get("protectedRels")):
+        return {"ok": False, "error": "active_document_protected"}
     if os.path.isdir(target):
         if not recursive and os.listdir(target):
             return {"ok": False, "error": "dir_not_empty"}

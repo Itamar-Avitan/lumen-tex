@@ -1348,4 +1348,74 @@ test('remote-helper.py list_files dirs + create_folder/create_file/move_entry/de
   assert.equal(delRec.ok, true)
   assert.equal(delRec.kind, 'dir')
   assert.equal(await fs.lstat(path.join(ws, 'chapters')).catch(() => null), null)
+
+  // R8 regressions: atomic no-clobber against empty dir, case-only rename, and canonical active-root protection
+  await fs.mkdir(path.join(ws, 'dir_a'), { recursive: true })
+  await fs.mkdir(path.join(ws, 'dir_empty_dst'), { recursive: true })
+  await fs.writeFile(path.join(ws, 'dir_a', 'inside.tex'), 'ok\n')
+  const clobberEmptyDir = runHelper<{ ok: boolean; error?: string }>({
+    op: 'move_entry',
+    workspaceRoot: ws,
+    fromRel: 'dir_a',
+    toRel: 'dir_empty_dst'
+  })
+  assert.equal(clobberEmptyDir.ok, false)
+  assert.equal(clobberEmptyDir.error, 'already_exists')
+  assert.equal(await fs.readFile(path.join(ws, 'dir_a', 'inside.tex'), 'utf8'), 'ok\n')
+
+  await fs.writeFile(path.join(ws, 'RemoteCase.tex'), 'case-body\n')
+  const caseMv = runHelper<{ ok: boolean; toRel?: string }>({
+    op: 'move_entry',
+    workspaceRoot: ws,
+    fromRel: 'RemoteCase.tex',
+    toRel: 'remotecase.tex'
+  })
+  assert.equal(caseMv.ok, true)
+  assert.equal(await fs.readFile(path.join(ws, 'remotecase.tex'), 'utf8'), 'case-body\n')
+
+  await fs.mkdir(path.join(ws, 'active_dir'), { recursive: true })
+  await fs.writeFile(path.join(ws, 'active_dir', 'root.tex'), '\\documentclass{article}\n')
+  await fs.symlink(path.join(ws, 'active_dir'), path.join(ws, 'active_alias'))
+  const protMoveAlias = runHelper<{ ok: boolean; error?: string }>({
+    op: 'move_entry',
+    workspaceRoot: ws,
+    fromRel: 'active_alias/root.tex',
+    toRel: 'moved_root.tex',
+    protectedRels: ['active_dir/root.tex']
+  })
+  assert.equal(protMoveAlias.ok, false)
+  assert.equal(protMoveAlias.error, 'active_document_protected')
+
+  const protDelParent = runHelper<{ ok: boolean; error?: string }>({
+    op: 'delete_entry',
+    workspaceRoot: ws,
+    rel: 'active_dir',
+    recursive: true,
+    protectedRels: ['active_dir/root.tex']
+  })
+  assert.equal(protDelParent.ok, false)
+  assert.equal(protDelParent.error, 'active_document_protected')
+  assert.equal(await fs.readFile(path.join(ws, 'active_dir', 'root.tex'), 'utf8'), '\\documentclass{article}\n')
+
+  // Direct test of atomic _move_no_clobber_posix against competing file and competing empty dir
+  await fs.writeFile(path.join(ws, 'atomic_src.tex'), 'src')
+  await fs.writeFile(path.join(ws, 'atomic_dst.tex'), 'winner')
+  const atomicPy = [
+    'import json',
+    `p = ${JSON.stringify(helperPath)}`,
+    'ns = {"__name__": "helper_mod"}',
+    'exec(compile(open(p, "rb").read(), p, "exec"), ns)',
+    `r_file = ns["_move_no_clobber_posix"](${JSON.stringify(path.join(ws, 'atomic_src.tex'))}, ${JSON.stringify(path.join(ws, 'atomic_dst.tex'))}, False)`,
+    `r_dir = ns["_move_no_clobber_posix"](${JSON.stringify(path.join(ws, 'dir_a'))}, ${JSON.stringify(path.join(ws, 'dir_empty_dst'))}, True)`,
+    'print(json.dumps({"file": r_file, "dir": r_dir}))'
+  ].join('\n')
+  const atomicProc = spawnSync('python3', ['-B', '-c', atomicPy], {
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+  })
+  assert.equal(atomicProc.status, 0, atomicProc.stderr)
+  const atomicRes = JSON.parse(atomicProc.stdout.trim()) as { file: string | null; dir: string | null }
+  assert.equal(atomicRes.file, 'already_exists')
+  assert.equal(atomicRes.dir, 'already_exists')
+  assert.equal(await fs.readFile(path.join(ws, 'atomic_dst.tex'), 'utf8'), 'winner')
 })

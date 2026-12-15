@@ -87,6 +87,7 @@ export interface FilesDeps {
     hostId?: string | null
   }>
   takeText?(input: { text?: string; textId?: string }): string | undefined
+  getProtectedPaths?(target: ResolvedTarget): Promise<string[]> | string[]
   onProjectEntryMutated?(
     event:
       | { target: ResolvedTarget; kind: 'move'; fromRel: string; toRel: string }
@@ -474,10 +475,93 @@ export async function createFileLocal(
   return { ok: true, rel: relPosix, sha256, size: st.size, mtimeMs: st.mtimeMs }
 }
 
+async function assertNotProtectedTarget(
+  realRoot: string,
+  targetReal: string,
+  protectedPaths?: ReadonlyArray<string>
+): Promise<void> {
+  if (!protectedPaths || protectedPaths.length === 0) return
+  for (const rawProt of protectedPaths) {
+    if (typeof rawProt !== 'string' || !rawProt.trim()) continue
+    const candidate = path.isAbsolute(rawProt) ? rawProt : path.resolve(realRoot, rawProt)
+    const protReal = await fs.realpath(candidate).catch(() => path.resolve(candidate))
+    if (protReal === targetReal || isInside(targetReal, protReal)) {
+      fail('not_permitted', 'cannot move or delete an active open document or its parent folder')
+    }
+  }
+}
+
+async function moveFileNoClobber(fromTarget: string, toTarget: string, toPosix: string): Promise<void> {
+  try {
+    await fs.link(fromTarget, toTarget)
+  } catch (error) {
+    const code = errorCode(error)
+    if (code === 'EEXIST') fail('already_exists', `destination already exists: ${toPosix}`)
+    if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP' || code === 'EOPNOTSUPP') {
+      const data = await fs.readFile(fromTarget)
+      let handle: fs.FileHandle
+      try {
+        handle = await fs.open(toTarget, 'wx')
+      } catch (openErr) {
+        if (errorCode(openErr) === 'EEXIST') fail('already_exists', `destination already exists: ${toPosix}`)
+        throw openErr
+      }
+      try {
+        await handle.writeFile(data)
+        await handle.close()
+      } catch (writeErr) {
+        await handle.close().catch(() => undefined)
+        await fs.rm(toTarget, { force: true }).catch(() => undefined)
+        throw writeErr
+      }
+      await fs.unlink(fromTarget)
+      return
+    }
+    throw error
+  }
+  try {
+    await fs.unlink(fromTarget)
+  } catch (unlinkErr) {
+    if (errorCode(unlinkErr) !== 'ENOENT') {
+      await fs.unlink(toTarget).catch(() => undefined)
+      throw unlinkErr
+    }
+  }
+}
+
+async function moveDirNoClobber(fromTarget: string, toTarget: string, toPosix: string): Promise<void> {
+  try {
+    await fs.mkdir(toTarget)
+  } catch (error) {
+    if (errorCode(error) === 'EEXIST') fail('already_exists', `destination already exists: ${toPosix}`)
+    throw error
+  }
+  const moved: string[] = []
+  try {
+    for (let pass = 0; pass < 3; pass += 1) {
+      const names = await fs.readdir(fromTarget)
+      if (names.length === 0) break
+      for (const name of names) {
+        await fs.rename(path.join(fromTarget, name), path.join(toTarget, name))
+        moved.push(name)
+      }
+    }
+    await fs.rmdir(fromTarget)
+  } catch (err) {
+    for (let i = moved.length - 1; i >= 0; i -= 1) {
+      const name = moved[i]!
+      await fs.rename(path.join(toTarget, name), path.join(fromTarget, name)).catch(() => undefined)
+    }
+    await fs.rmdir(toTarget).catch(() => undefined)
+    throw err
+  }
+}
+
 export async function moveEntryLocal(
   projectDir: string,
   fromRel: string,
-  toRel: string
+  toRel: string,
+  opts: { protectedPaths?: ReadonlyArray<string>; _beforeCommit?: () => Promise<void> | void } = {}
 ): Promise<{ ok: true; fromRel: string; toRel: string; kind: 'file' | 'dir' }> {
   const fromPosix = validateMutableProjectRel(fromRel)
   const toPosix = validateMutableProjectRel(toRel)
@@ -498,8 +582,13 @@ export async function moveEntryLocal(
   if (fromLst.isSymbolicLink()) fail('not_permitted', 'cannot move symbolic links')
   const fromReal = await fs.realpath(fromTarget).catch(() => fail('not_permitted', 'cannot resolve source path'))
   assertCanonicalSafeRel(realRoot, fromReal)
+  await assertNotProtectedTarget(realRoot, fromReal, opts.protectedPaths)
 
-  const resolvedToCand = await resolveSafeMutableCandidate(realRoot, toCand)
+  const toCandParent = path.dirname(toCand)
+  const resolvedToParent =
+    toCandParent === realRoot ? realRoot : await resolveSafeMutableCandidate(realRoot, toCandParent)
+  const resolvedToCand = path.join(resolvedToParent, path.basename(toCand))
+  assertCanonicalSafeRel(realRoot, resolvedToCand)
   const isCaseOnlySameDir =
     path.dirname(fromTarget) === path.dirname(resolvedToCand) &&
     path.basename(fromTarget).toLowerCase() === path.basename(resolvedToCand).toLowerCase() &&
@@ -508,24 +597,33 @@ export async function moveEntryLocal(
     fail('invalid_params', 'cannot move a folder inside itself')
   }
 
-  const toParentReal = await makeSafeMutableFolder(realRoot, path.dirname(resolvedToCand))
+  const toParentReal = await makeSafeMutableFolder(realRoot, resolvedToParent)
   const toTarget = path.join(toParentReal, path.basename(resolvedToCand))
   assertCanonicalSafeRel(realRoot, toTarget)
   const existingDest = await fs.lstat(toTarget).catch(() => null)
+  let sameInodeCaseRename = false
   if (existingDest) {
-    const sameInodeCaseRename =
+    sameInodeCaseRename =
       isCaseOnlySameDir && existingDest.dev === fromLst.dev && existingDest.ino === fromLst.ino
     if (!sameInodeCaseRename) fail('already_exists', `destination already exists: ${toPosix}`)
   }
 
-  await fs.rename(fromTarget, toTarget)
+  if (opts._beforeCommit) await opts._beforeCommit()
+
+  if (sameInodeCaseRename) {
+    await fs.rename(fromTarget, toTarget)
+  } else if (fromLst.isDirectory()) {
+    await moveDirNoClobber(fromTarget, toTarget, toPosix)
+  } else {
+    await moveFileNoClobber(fromTarget, toTarget, toPosix)
+  }
   return { ok: true, fromRel: fromPosix, toRel: toPosix, kind: fromLst.isDirectory() ? 'dir' : 'file' }
 }
 
 export async function deleteEntryLocal(
   projectDir: string,
   rel: string,
-  { recursive = false }: { recursive?: boolean } = {}
+  { recursive = false, protectedPaths }: { recursive?: boolean; protectedPaths?: ReadonlyArray<string> } = {}
 ): Promise<{ ok: true; rel: string; kind: 'file' | 'dir' }> {
   const relPosix = validateMutableProjectRel(rel)
   const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
@@ -543,6 +641,7 @@ export async function deleteEntryLocal(
   }
   const realTarget = await fs.realpath(target).catch(() => fail('action_failed', `not found: ${relPosix}`))
   assertCanonicalSafeRel(realRoot, realTarget)
+  await assertNotProtectedTarget(realRoot, realTarget, protectedPaths)
   if (lst.isDirectory()) {
     if (!recursive) {
       const children = await fs.readdir(target).catch(() => [])
@@ -604,6 +703,15 @@ export function sanitizeProjectTreePrefs(raw: unknown): ProjectTreePrefs {
   }
 }
 
+export async function canonicalProjectDirPath(projectDir: string, isRemote = false): Promise<string> {
+  if (!projectDir) return ''
+  if (isRemote) {
+    const norm = path.posix.normalize(projectDir.replace(/\\/g, '/'))
+    return norm.length > 1 ? norm.replace(/\/+$/, '') : norm
+  }
+  return fs.realpath(projectDir).catch(() => path.resolve(projectDir))
+}
+
 export function projectTreePrefsStorageKey(hostKey: string, workspaceId: string | null | undefined, projectDir: string): string {
   return `${TREE_PREFS_PREFIX}${projectIdentityKey(normalizeHostKey(hostKey), workspaceId ?? null, projectDir)}`
 }
@@ -612,10 +720,12 @@ export async function readProjectTreePrefs(
   orca: OrcaWorkerApi,
   hostKey: string,
   workspaceId: string | null | undefined,
-  projectDir: string
+  projectDir: string,
+  isRemote = false
 ): Promise<ProjectTreePrefs> {
   try {
-    const raw = await orca.storage.get(projectTreePrefsStorageKey(hostKey, workspaceId, projectDir))
+    const canonDir = await canonicalProjectDirPath(projectDir, isRemote)
+    const raw = await orca.storage.get(projectTreePrefsStorageKey(hostKey, workspaceId, canonDir))
     return sanitizeProjectTreePrefs(raw)
   } catch {
     return { viewMode: 'categories', hiddenPaths: [], customGroups: [] }
@@ -683,16 +793,16 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
   const roots = deps.roots ?? new RootFinder()
   const pdfs = new PdfDrawings(() => deps.toolchains.get())
 
-  function targetIdentityKey(target: ResolvedTarget): string {
-    const hKey = normalizeHostKey(
-      target.hostKey ?? target.workspace?.hostId ?? (target.transport.kind === 'ssh' ? 'ssh' : 'local')
-    )
+  async function targetIdentityKey(target: ResolvedTarget): Promise<string> {
+    const isRemote = target.transport.kind === 'ssh'
+    const hKey = normalizeHostKey(target.hostKey ?? target.workspace?.hostId ?? (isRemote ? 'ssh' : 'local'))
     const wsId = target.workspaceId ?? target.workspace?.id ?? null
-    return projectIdentityKey(hKey, wsId, target.projectDir)
+    const canonDir = await canonicalProjectDirPath(target.projectDir, isRemote)
+    return projectIdentityKey(hKey, wsId, canonDir)
   }
 
-  function rememberRead(target: ResolvedTarget, rel: string, sha256: string, text: string): void {
-    const key = `${targetIdentityKey(target)}\0${rel}`
+  async function rememberRead(target: ResolvedTarget, rel: string, sha256: string, text: string): Promise<void> {
+    const key = `${await targetIdentityKey(target)}\0${rel}`
     lastReadText.delete(key)
     lastReadText.set(key, { sha256, text })
     if (lastReadText.size > 128) lastReadText.delete(lastReadText.keys().next().value as string)
@@ -730,14 +840,14 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
 
   async function saveTreePrefsForTarget(target: ResolvedTarget, next: ProjectTreePrefs): Promise<ProjectTreePrefs> {
     const clean = sanitizeProjectTreePrefs(next)
-    const key = `${TREE_PREFS_PREFIX}${targetIdentityKey(target)}`
+    const key = `${TREE_PREFS_PREFIX}${await targetIdentityKey(target)}`
     await orca.storage.set(key, clean as unknown as import('orca/worker').JsonValue)
     return clean
   }
 
   async function loadTreePrefsForTarget(target: ResolvedTarget): Promise<ProjectTreePrefs> {
     try {
-      const raw = await orca.storage.get(`${TREE_PREFS_PREFIX}${targetIdentityKey(target)}`)
+      const raw = await orca.storage.get(`${TREE_PREFS_PREFIX}${await targetIdentityKey(target)}`)
       return sanitizeProjectTreePrefs(raw)
     } catch {
       return { viewMode: 'categories', hiddenPaths: [], customGroups: [] }
@@ -817,7 +927,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
         text
       })
       if (!res.ok) fail(res.error === 'path_traversal_rejected' ? 'not_permitted' : res.error === 'already_exists' ? 'already_exists' : 'action_failed', res.error ?? 'create file failed')
-      rememberRead(target, res.rel ?? relPosix, res.sha256 ?? '', text)
+      await rememberRead(target, res.rel ?? relPosix, res.sha256 ?? '', text)
       return {
         ok: true as const,
         rel: res.rel ?? relPosix,
@@ -827,9 +937,29 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
       }
     }
     const created = await createFileLocal(target.projectDir, relPosix, text)
-    rememberRead(target, created.rel, created.sha256, text)
+    await rememberRead(target, created.rel, created.sha256, text)
     return created
   })
+
+  async function protectedPathsForTarget(target: ResolvedTarget): Promise<string[]> {
+    return deps.getProtectedPaths ? await deps.getProtectedPaths(target) : []
+  }
+
+  function toRemoteProtectedRels(projectDir: string, protectedPaths: ReadonlyArray<string>): string[] {
+    const rootPosix = path.posix.normalize(projectDir.replace(/\\/g, '/')).replace(/\/+$/, '') || '/'
+    const out: string[] = []
+    for (const p of protectedPaths) {
+      if (typeof p !== 'string' || !p.trim()) continue
+      const norm = path.posix.normalize(p.replace(/\\/g, '/'))
+      if (norm.startsWith('/')) {
+        const rel = path.posix.relative(rootPosix, norm)
+        if (rel && rel !== '.' && !rel.startsWith('..')) out.push(rel)
+      } else {
+        out.push(norm.replace(/^\.\//, ''))
+      }
+    }
+    return out
+  }
 
   orca.panels.handle('project.moveEntry', async (input) => {
     const raw = fields(input) as {
@@ -847,6 +977,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     if (toPosix.startsWith(`${fromPosix}/`)) fail('invalid_params', 'cannot move a folder inside itself')
     const target = await deps.resolveTarget(raw)
     if (!target) fail('invalid_location', 'no workspace or project is active')
+    const protectedPaths = await protectedPathsForTarget(target)
 
     let result: { ok: true; fromRel: string; toRel: string; kind: 'file' | 'dir' }
     if (target.transport.kind === 'ssh' && target.transport.execHelper) {
@@ -859,16 +990,26 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
       }>('move_entry', {
         workspaceRoot: target.projectDir,
         fromRel: fromPosix,
-        toRel: toPosix
+        toRel: toPosix,
+        protectedRels: toRemoteProtectedRels(target.projectDir, protectedPaths)
       })
-      if (!res.ok) fail(res.error === 'path_traversal_rejected' ? 'not_permitted' : res.error === 'already_exists' ? 'already_exists' : 'action_failed', res.error ?? 'move failed')
+      if (!res.ok) {
+        fail(
+          res.error === 'path_traversal_rejected' || res.error === 'active_document_protected'
+            ? 'not_permitted'
+            : res.error === 'already_exists'
+              ? 'already_exists'
+              : 'action_failed',
+          res.error ?? 'move failed'
+        )
+      }
       result = { ok: true, fromRel: res.fromRel ?? fromPosix, toRel: res.toRel ?? toPosix, kind: res.kind ?? 'file' }
     } else {
-      result = await moveEntryLocal(target.projectDir, fromPosix, toPosix)
+      result = await moveEntryLocal(target.projectDir, fromPosix, toPosix, { protectedPaths })
     }
 
     // Keep lastReadText cache, hiddenPaths, and customGroups in sync when moved/renamed
-    const prefixKey = `${targetIdentityKey(target)}\0`
+    const prefixKey = `${await targetIdentityKey(target)}\0`
     for (const [k, v] of [...lastReadText.entries()]) {
       if (!k.startsWith(prefixKey)) continue
       const cachedRel = k.slice(prefixKey.length)
@@ -903,6 +1044,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     const recursive = Boolean(raw.recursive)
     const target = await deps.resolveTarget(raw)
     if (!target) fail('invalid_location', 'no workspace or project is active')
+    const protectedPaths = await protectedPathsForTarget(target)
 
     let result: { ok: true; rel: string; kind: 'file' | 'dir' }
     if (target.transport.kind === 'ssh' && target.transport.execHelper) {
@@ -914,15 +1056,25 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
       }>('delete_entry', {
         workspaceRoot: target.projectDir,
         rel: relPosix,
-        recursive
+        recursive,
+        protectedRels: toRemoteProtectedRels(target.projectDir, protectedPaths)
       })
-      if (!res.ok) fail(res.error === 'path_traversal_rejected' ? 'not_permitted' : res.error === 'dir_not_empty' ? 'dir_not_empty' : 'action_failed', res.error ?? 'delete failed')
+      if (!res.ok) {
+        fail(
+          res.error === 'path_traversal_rejected' || res.error === 'active_document_protected'
+            ? 'not_permitted'
+            : res.error === 'dir_not_empty'
+              ? 'dir_not_empty'
+              : 'action_failed',
+          res.error ?? 'delete failed'
+        )
+      }
       result = { ok: true, rel: res.rel ?? relPosix, kind: res.kind ?? 'file' }
     } else {
-      result = await deleteEntryLocal(target.projectDir, relPosix, { recursive })
+      result = await deleteEntryLocal(target.projectDir, relPosix, { recursive, protectedPaths })
     }
 
-    const prefixKey = `${targetIdentityKey(target)}\0`
+    const prefixKey = `${await targetIdentityKey(target)}\0`
     for (const k of [...lastReadText.keys()]) {
       if (!k.startsWith(prefixKey)) continue
       const cachedRel = k.slice(prefixKey.length)
@@ -962,12 +1114,12 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
         mtimeMs: number
       }>('read_file', { workspaceRoot: target.projectDir, rel: relPosix, maxBytes: MAX_TEXT_FILE_BYTES })
       if (!res.ok) fail(res.error === 'path_traversal_rejected' ? 'not_permitted' : 'action_failed', res.error ?? 'read failed')
-      rememberRead(target, res.rel, res.sha256, res.text)
+      await rememberRead(target, res.rel, res.sha256, res.text)
       return { rel: res.rel, text: res.text, sha256: res.sha256, size: res.size, mtimeMs: res.mtimeMs }
     }
 
     const res = await readProjectFileLocal(target.projectDir, relPosix)
-    rememberRead(target, res.rel, res.sha256, res.text)
+    await rememberRead(target, res.rel, res.sha256, res.text)
     return res
   })
 
@@ -1011,7 +1163,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
       let merged = false
       let conflict = false
       if (current?.ok && typeof baseSha256 === 'string' && current.sha256 && current.sha256 !== baseSha256) {
-        const knownBase = lastReadText.get(`${targetIdentityKey(target)}\0${relPosix}`)
+        const knownBase = lastReadText.get(`${await targetIdentityKey(target)}\0${relPosix}`)
         if (knownBase && knownBase.sha256 === baseSha256) {
           finalText = mergeText(knownBase.text, current.text ?? '', text)
           merged = true
@@ -1037,7 +1189,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
         mtimeMs: number
       }>('write_file', { workspaceRoot: target.projectDir, rel: relPosix, text: finalText, atomic: true })
       if (!written.ok) fail(written.error === 'path_traversal_rejected' ? 'not_permitted' : 'action_failed', written.error ?? 'write failed')
-      rememberRead(target, relPosix, written.sha256, finalText)
+      await rememberRead(target, relPosix, written.sha256, finalText)
       return {
         ok: true,
         rel: relPosix,
@@ -1057,7 +1209,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
       const diskSha = createHash('sha256').update(existingBuf).digest('hex')
       if (diskSha !== baseSha256) {
         const diskText = assertValidTextBuffer(existingBuf, relPosix)
-        const knownBase = lastReadText.get(`${targetIdentityKey(target)}\0${relPosix}`)
+        const knownBase = lastReadText.get(`${await targetIdentityKey(target)}\0${relPosix}`)
         if (knownBase && knownBase.sha256 === baseSha256) {
           finalText = mergeText(knownBase.text, diskText, text)
           merged = true
@@ -1083,7 +1235,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     await fs.rename(tmp, absFile)
     const st = await fs.stat(absFile)
     const sha256 = createHash('sha256').update(finalBuf).digest('hex')
-    rememberRead(target, relPosix, sha256, finalText)
+    await rememberRead(target, relPosix, sha256, finalText)
     return {
       ok: true,
       rel: relPosix,

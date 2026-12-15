@@ -66,8 +66,9 @@ lumen-tex/
 Before opening a pull request, run the full local check suite:
 
 ```bash
-# 1. TypeScript typecheck & Python syntax check
+# 1. TypeScript typecheck (with Orca types and standalone CI config) & Python syntax check
 npm run typecheck
+npm run typecheck:ci
 python3 -B -c "import ast; ast.parse(open('worker/transport/remote-helper.py').read())"
 
 # 2. Build the editor bundle (and verify deterministic output)

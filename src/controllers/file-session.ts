@@ -178,6 +178,7 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
   const inFlightReads = new Map<string, Promise<ProjectReadFileResult>>()
   const saveQueues = new Map<string, Promise<void>>()
   let switchEpoch = 0
+  let mutationEpoch = 0
   let destroyed = false
   const draftDebounceMs = deps.draftDebounceMs ?? 350
 
@@ -267,9 +268,26 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     return null
   }
 
+  function readCacheKey(rel: string): string {
+    return `${canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir)}\0${normRel(rel)}`
+  }
+
+  function invalidatePendingReadsForPrefix(cleanPrefix: string): void {
+    const projPrefix = `${canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir)}\0`
+    for (const key of [...inFlightReads.keys()]) {
+      if (!key.startsWith(projPrefix)) continue
+      const rel = key.slice(projPrefix.length)
+      if (rel === cleanPrefix || rel.startsWith(`${cleanPrefix}/`)) {
+        inFlightReads.delete(key)
+      }
+    }
+    switchEpoch += 1
+    mutationEpoch += 1
+  }
+
   function deduplicatedReadFile(sessionId: string, rel: string): Promise<ProjectReadFileResult> {
     const clean = normRel(rel)
-    const cacheKey = `${canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir)}\0${clean}`
+    const cacheKey = readCacheKey(clean)
     const existing = inFlightReads.get(cacheKey)
     if (existing) return existing
     const req = deps.readFile(sessionId, clean).finally(() => {
@@ -292,6 +310,7 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
   async function switchToFile(rel: string): Promise<boolean> {
     if (destroyed) return false
     const epoch = ++switchEpoch
+    const startMutationEpoch = mutationEpoch
     const cleanRel = normRel(rel)
     if (cleanRel === activeRel) {
       deps.focusView()
@@ -313,6 +332,7 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
         if (
           destroyed ||
           epoch !== switchEpoch ||
+          mutationEpoch !== startMutationEpoch ||
           canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
         ) {
           return false
@@ -324,6 +344,7 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
         if (
           destroyed ||
           epoch !== switchEpoch ||
+          mutationEpoch !== startMutationEpoch ||
           canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
         ) {
           return false
@@ -360,6 +381,7 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     if (
       destroyed ||
       epoch !== switchEpoch ||
+      mutationEpoch !== startMutationEpoch ||
       !preparedTargetState ||
       canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
     ) {
@@ -511,13 +533,20 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     const legacyPrefix = `lt:draft:${loc.projectDir}:`
     const allowLegacy = isLocalHostIdentity(loc.hostId)
 
+    const startMutationEpoch = mutationEpoch
     let keys: string[] = []
     try {
       keys = await deps.storage.keys()
     } catch {
       return
     }
-    if (destroyed || canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey) return
+    if (
+      destroyed ||
+      mutationEpoch !== startMutationEpoch ||
+      canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
+    ) {
+      return
+    }
 
     const relToKey = new Map<string, { key: string; isLegacy: boolean }>()
     for (const key of keys) {
@@ -534,14 +563,33 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
 
     const editable = deps.getEditableProjectRels()
     for (const [rel, meta] of relToKey) {
-      if (destroyed || canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey) return
+      if (
+        destroyed ||
+        mutationEpoch !== startMutationEpoch ||
+        canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
+      ) {
+        return
+      }
       if (!rel || rel === loc.primaryRelPath || secondaryFiles.has(rel)) continue
       if (!editable.has(rel)) continue
       const draft = await readStoredDraft(rel)
-      if (!draft) continue
+      if (
+        !draft ||
+        destroyed ||
+        mutationEpoch !== startMutationEpoch ||
+        canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
+      ) {
+        return
+      }
       try {
         const disk = await deduplicatedReadFile(sessionId, rel)
-        if (destroyed || canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey) return
+        if (
+          destroyed ||
+          mutationEpoch !== startMutationEpoch ||
+          canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
+        ) {
+          return
+        }
         if (draft.text === disk.text) {
           await deps.storage.delete(meta.key).catch(() => undefined)
           continue
@@ -741,6 +789,14 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
       const remap = (p: string) =>
         p === cleanFrom ? cleanTo : p.startsWith(`${cleanFrom}/`) ? `${cleanTo}${p.slice(cleanFrom.length)}` : p
 
+      // Snapshot active view BEFORE remapping or persisting drafts so live edits are captured
+      snapshotActiveState()
+      invalidatePendingReadsForPrefix(cleanFrom)
+      invalidatePendingReadsForPrefix(cleanTo)
+
+      const prevActive = activeRel
+      const nextActive = remap(activeRel)
+      const toPersist: string[] = []
       let movedDirty = false
       const entries = [...secondaryFiles.entries()]
       for (const [rel, sec] of entries) {
@@ -749,7 +805,6 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
           secondaryFiles.delete(rel)
           sec.rel = nextRel
           secondaryFiles.set(nextRel, sec)
-          inFlightReads.delete(rel)
           const oldTimer = draftTimers.get(rel)
           if (oldTimer !== undefined) {
             clearTimeout(oldTimer)
@@ -762,13 +817,18 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
           }
           if (sec.dirty) {
             movedDirty = true
-            void persistSecondaryDraft(nextRel)
+            toPersist.push(nextRel)
           }
         }
       }
-      const nextActive = remap(activeRel)
-      if (nextActive !== activeRel) {
+      // Update activeRel BEFORE persisting drafts so persistSecondaryDraft reads live text consistently
+      if (nextActive !== prevActive) {
         activeRel = nextActive
+      }
+      for (const nextRel of toPersist) {
+        void persistSecondaryDraft(nextRel)
+      }
+      if (nextActive !== prevActive) {
         deps.onFileSwitched(activeRel)
       }
       if (movedDirty) deps.onOverlaySyncNeeded(80)
@@ -779,12 +839,12 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
       const clean = normRel(deletedRel)
       if (!clean) return
       const matches = (p: string) => p === clean || p.startsWith(`${clean}/`)
+      invalidatePendingReadsForPrefix(clean)
       let deletedDirty = false
       for (const rel of [...secondaryFiles.keys()]) {
         if (matches(rel)) {
           if (secondaryFiles.get(rel)?.dirty) deletedDirty = true
           secondaryFiles.delete(rel)
-          inFlightReads.delete(rel)
           const t = draftTimers.get(rel)
           if (t !== undefined) {
             clearTimeout(t)
