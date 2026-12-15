@@ -1,0 +1,4957 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
+"""
+Self-contained POSIX remote helper for Lumen TeX SshTransport.
+Zero third-party dependencies; runs via Python 3 stdin/exec bootstrap.
+"""
+import base64
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+import posixpath
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+MAX_SCAN_DEPTH = 6
+MAX_SCAN_ENTRIES = 20000
+MAX_SCAN_DOCS = 300
+MAX_TEX_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_LIST_FILES = 3000
+MAX_ENGINE_RUNS = 4
+STEP_TIMEOUT_S = 180
+DUMP_TIMEOUT_S = 120
+LOG_TAIL_BYTES = 12 * 1024
+
+SKIP_DIRS = {
+    "node_modules",
+    "build",
+    "dist",
+    "out",
+    "target",
+    "vendor",
+    "__pycache__",
+    ".git",
+    ".orca",
+    ".lumen-review",
+    ".lumen",
+}
+EXCLUDED_FILES = {".lumen-review.json", ".lumen-review.json.tmp"}
+TEX_EXTS = {".tex", ".ltx", ".latex"}
+BIB_EXTS = {".bib"}
+STYLE_EXTS = {".sty", ".cls", ".bst", ".clo", ".def", ".dtx"}
+IMAGE_EXTS_ORDER = ["png", "jpg", "jpeg", "gif", "webp", "svg", "pdf"]
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".pdf", ".eps", ".svg", ".gif", ".tif", ".tiff"}
+IMAGE_MIME = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "svg": "image/svg+xml",
+    "pdf": "application/pdf",
+}
+SENSITIVE_NAME_RE = re.compile(
+    r"^(?:\.env(?:\..*)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|id_ecdsa(?:\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.pfx|\.npmrc|\.netrc)$",
+    re.I,
+)
+SAFE_REV_RE = re.compile(r"^(WORKTREE|OVERLAY|[A-Za-z0-9._/~^-]+)$")
+
+TOOL_NAMES = [
+    "latexmk",
+    "latex",
+    "pdflatex",
+    "xelatex",
+    "lualatex",
+    "dvilualatex",
+    "bibtex",
+    "biber",
+    "kpsewhich",
+    "tlmgr",
+    "latexdiff",
+    "latexpand",
+    "git-latexdiff",
+    "git",
+    "gh",
+    "dvisvgm",
+    "pdftocairo",
+    "mutool",
+    "pdftoppm",
+]
+SYSTEM_RC = [
+    "/opt/local/share/latexmk/LatexMk",
+    "/usr/local/share/latexmk/LatexMk",
+    "/usr/local/lib/latexmk/LatexMk",
+    "/etc/LatexMk",
+    "/etc/latexmk/LatexMk",
+]
+
+DOCUMENTCLASS_RE = re.compile(r"^[^%\n]*\\documentclass\b", re.M)
+MAGIC_ROOT_RE = re.compile(r"^\s*%\s*!\s*TEX\s+root\s*=\s*(.+?)\s*$", re.I | re.M)
+MAGIC_PROGRAM_RE = re.compile(r"^\s*%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*(\w+)\s*$", re.I | re.M)
+UNICODE_PACKAGES_RE = re.compile(
+    r"^[^%\n]*\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{[^}]*\b(?:fontspec|unicode-math|polyglossia|xeCJK|luaotfload)\b",
+    re.M,
+)
+UNSAFE_PREAMBLE_RE = re.compile(
+    r"\\usepackage\s*(?:\[[^\]]*\])?\s*\{[^}]*\b(?:minted|pythontex|svg|epstopdf|currfile|standalone|subfiles|docmute|bibentry|tikzexternalize)\b"
+)
+LOCAL_INPUT_RE = re.compile(
+    r"\\(?:input|include|usepackage|RequirePackage|documentclass|LoadClass)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}"
+)
+RERUN_RE = re.compile(
+    r"Rerun to get|Label\(s\) may have changed|Please rerun|Package rerunfilecheck Warning|There were undefined references|Citation.*undefined|Table widths have changed",
+    re.I,
+)
+EMERGENCY_STOP_RE = re.compile(r"^! Emergency stop|Fatal error occurred", re.M)
+BIBDATA_RE = re.compile(r"\\bibdata\{")
+
+SECTION_RE = re.compile(r"\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\s*(?:\[[^\]]*\])?\s*\{")
+INCLUDE_RE = re.compile(r"\\(input|include|subfile|InputIfFileExists)\s*\{([^}]+)\}")
+IMPORT_RE = re.compile(r"\\(?:sub)?import\s*\{([^}]*)\}\s*\{([^}]+)\}")
+LABEL_RE = re.compile(r"\\label\s*\{([^}]+)\}")
+NEWCOMMAND_RE = re.compile(r"\\(?:new|renew|provide)command\*?\s*\{?\s*\\([A-Za-z@]+)\s*\}?\s*(?:\[(\d)\])?")
+DEF_RE = re.compile(r"\\(?:def|gdef|edef|let)\s*\\([A-Za-z@]+)")
+MATHOP_RE = re.compile(r"\\DeclareMathOperator\*?\s*\{\s*\\([A-Za-z]+)\s*\}")
+NEWENV_RE = re.compile(r"\\(?:new|renew)environment\s*\{([^}]+)\}\s*(?:\[(\d)\])?")
+NEWTHEOREM_RE = re.compile(r"\\newtheorem\*?\s*\{([^}]+)\}")
+BIBLIOGRAPHY_RE = re.compile(r"\\bibliography\s*\{([^}]+)\}")
+ADDBIB_RE = re.compile(r"\\addbibresource\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
+BIBITEM_RE = re.compile(r"\\bibitem\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
+USEPACKAGE_RE = re.compile(r"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
+SECTION_LEVELS = {"part": 0, "chapter": 1, "section": 2, "subsection": 3, "subsubsection": 4, "paragraph": 5}
+
+
+class PathTraversalError(Exception):
+    pass
+
+
+def is_safe_rel(rel, allow_empty=False):
+    if not isinstance(rel, str):
+        return False
+    if "\x00" in rel:
+        return False
+    if rel == "" or rel == ".":
+        return allow_empty
+    if rel.startswith("/") or rel.startswith("\\"):
+        return False
+    if len(rel) >= 2 and rel[1] == ":" and rel[0].isalpha():
+        return False
+    parts = rel.replace("\\", "/").split("/")
+    if any(part == ".." for part in parts):
+        return False
+    return True
+
+
+def is_review_sidecar_path(rel):
+    if not isinstance(rel, str) or not rel:
+        return False
+    norm = rel.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    for i, part in enumerate(parts):
+        lower = part.lower()
+        if lower == ".lumen-review" or lower.startswith(".lumen-review.tmp-"):
+            return True
+        if lower == ".lumen" and i + 1 < len(parts) and parts[i + 1].lower() == "agent-suggestions":
+            return True
+    base = parts[-1].lower()
+    return (
+        base in EXCLUDED_FILES
+        or base.startswith(".lumen-review.json.")
+        or base.startswith(".lumen-review.tmp-")
+    )
+
+
+def is_sensitive_rel(rel, allow_review_sidecar=False):
+    norm = rel.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if any(p in (".git", "..") for p in parts):
+        return True
+    if any(p == ".lumen-review" or p.startswith(".lumen-review.tmp-") for p in parts):
+        return True
+    base = parts[-1] if parts else ""
+    if allow_review_sidecar and norm == ".lumen-review.json":
+        return False
+    return bool(SENSITIVE_NAME_RE.match(base))
+
+
+def redact(text, extra_secrets=None):
+    if not text:
+        return ""
+    out = str(text)
+    if extra_secrets:
+        for secret in extra_secrets:
+            if isinstance(secret, str):
+                s = secret.strip()
+                if len(s) >= 4 and s in out:
+                    out = out.replace(s, "[REDACTED]")
+    out = re.sub(r"://[^/@\s]+@", "://***@", out)
+    out = re.sub(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b", "[REDACTED_GH_TOKEN]", out)
+    out = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "[REDACTED_GH_PAT]", out)
+    out = re.sub(r"overleaf_session2=[^;\s]+", "overleaf_session2=[REDACTED]", out, flags=re.I)
+    out = re.sub(r"Authorization:\s*[^\r\n]+", "Authorization: [REDACTED]", out, flags=re.I)
+    return out
+
+
+def _resolve_missing_target(real_ws, candidate):
+    parts = []
+    cur = candidate
+    while True:
+        if os.path.exists(cur) or os.path.islink(cur):
+            real_existing = os.path.realpath(cur)
+            if real_existing != real_ws and not real_existing.startswith(real_ws + os.sep):
+                raise PathTraversalError("path_traversal_rejected")
+            resolved = os.path.join(real_existing, *reversed(parts)) if parts else real_existing
+            if resolved != real_ws and not resolved.startswith(real_ws + os.sep):
+                raise PathTraversalError("path_traversal_rejected")
+            return resolved
+        parent, name = os.path.split(cur)
+        if not parent or parent == cur:
+            raise PathTraversalError("path_traversal_rejected")
+        parts.append(name)
+        cur = parent
+
+
+def resolve_contained(real_ws, rel, allow_empty=False, allow_missing=False):
+    if not is_safe_rel(rel, allow_empty=allow_empty):
+        raise PathTraversalError("path_traversal_rejected")
+    if rel in ("", "."):
+        return real_ws
+    rel_clean = rel.replace("\\", "/")
+    candidate = os.path.normpath(os.path.join(real_ws, rel_clean))
+    if candidate != real_ws and not candidate.startswith(real_ws + os.sep):
+        raise PathTraversalError("path_traversal_rejected")
+    if os.path.exists(candidate) or os.path.islink(candidate):
+        resolved = os.path.realpath(candidate)
+        if resolved != real_ws and not resolved.startswith(real_ws + os.sep):
+            raise PathTraversalError("path_traversal_rejected")
+        return resolved
+    if not allow_missing:
+        _resolve_missing_target(real_ws, candidate)
+        return candidate
+    return _resolve_missing_target(real_ws, candidate)
+
+
+def is_excluded_name(name):
+    lower = name.lower()
+    return (
+        lower in EXCLUDED_FILES
+        or lower == ".lumen-review"
+        or lower == ".lumen"
+        or lower.startswith(".lumen-review.json.")
+        or lower.startswith(".lumen-review.tmp-")
+    )
+
+
+def is_contained_dir_entry(real_ws, path):
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return False
+    return resolved == real_ws or resolved.startswith(real_ws + os.sep)
+
+
+def expand_home(p):
+    if not p:
+        return ""
+    if p == "~":
+        return os.path.expanduser("~")
+    if p.startswith("~/"):
+        return os.path.join(os.path.expanduser("~"), p[2:])
+    return p
+
+
+def search_dirs(extra_dir=""):
+    home = os.path.expanduser("~")
+    dirs = []
+    if extra_dir:
+        dirs.append(expand_home(str(extra_dir).strip()))
+    path_env = os.environ.get("PATH", "")
+    for d in path_env.split(os.pathsep):
+        if d:
+            dirs.append(d)
+    if sys.platform == "darwin":
+        dirs.extend(["/Library/TeX/texbin", "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"])
+    dirs.extend(["/usr/bin", "/usr/local/bin", "/bin"])
+    dirs.extend(
+        [
+            os.path.join(home, ".local", "bin"),
+            os.path.join(home, "bin"),
+            os.path.join(home, ".nix-profile", "bin"),
+            "/run/current-system/sw/bin",
+            "/nix/var/nix/profiles/default/bin",
+            os.path.join(home, ".guix-profile", "bin"),
+        ]
+    )
+    tl_roots = ["/usr/local/texlive", "/opt/texlive", os.path.join(home, "texlive"), os.path.join(home, ".local", "texlive")]
+    for tl_root in tl_roots:
+        try:
+            years = sorted([y for y in os.listdir(tl_root) if re.fullmatch(r"\d{4}", y)], reverse=True)
+        except OSError:
+            continue
+        for year in years:
+            bin_dir = os.path.join(tl_root, year, "bin")
+            try:
+                for arch in sorted(os.listdir(bin_dir)):
+                    dirs.append(os.path.join(bin_dir, arch))
+            except OSError:
+                pass
+    for base in [os.path.join(home, "Library", "TinyTeX", "bin"), os.path.join(home, ".TinyTeX", "bin")]:
+        try:
+            for arch in sorted(os.listdir(base)):
+                dirs.append(os.path.join(base, arch))
+        except OSError:
+            pass
+    seen = set()
+    unique = []
+    for d in dirs:
+        if d and d not in seen:
+            seen.add(d)
+            unique.append(d)
+    return unique
+
+
+def probe_tools(extra_dir=""):
+    dirs = search_dirs(extra_dir)
+    tools = {}
+    for name in TOOL_NAMES:
+        found = None
+        for d in dirs:
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                found = cand
+                break
+        tools[name] = found
+    tex = describe_tex(tools)
+    return {
+        "tools": tools,
+        "dirs": dirs,
+        "tex": tex,
+        "platform": sys.platform,
+        "home": os.path.expanduser("~"),
+    }
+
+
+def describe_tex(tools):
+    engine = tools.get("pdflatex") or tools.get("xelatex") or tools.get("lualatex") or tools.get("latexmk")
+    if not engine:
+        return {"kind": "none"}
+    where = engine.replace("\\", "/")
+    if "/tinytex/" in where.lower():
+        return {"kind": "tinytex", "bin": os.path.dirname(engine), "userWritable": True}
+    if "/Library/TeX/" in where or (sys.platform == "darwin" and "/texlive/" in where):
+        return {"kind": "mactex", "bin": os.path.dirname(engine), "userWritable": False}
+    if re.search(r"/texlive/\d{4}/", where):
+        return {"kind": "texlive", "bin": os.path.dirname(engine), "userWritable": os.access(os.path.dirname(engine), os.W_OK)}
+    if re.search(r"/nix/|/\.nix-profile/|/run/current-system/", where):
+        return {"kind": "nix", "bin": os.path.dirname(engine)}
+    return {"kind": "system", "bin": os.path.dirname(engine)}
+
+
+def scan_tex_files(real_ws, only_main=False):
+    docs = []
+    dirs = set()
+    visited = 0
+    queue = [(real_ws, 0)]
+    while queue and len(docs) < MAX_SCAN_DOCS and visited < MAX_SCAN_ENTRIES:
+        cur_dir, depth = queue.pop(0)
+        try:
+            entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            visited += 1
+            name = entry.name
+            if is_excluded_name(name):
+                continue
+            full = os.path.join(cur_dir, name)
+            if not is_contained_dir_entry(real_ws, full):
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=True)
+                is_file = entry.is_file(follow_symlinks=True)
+            except OSError:
+                continue
+            if is_dir:
+                if depth < MAX_SCAN_DEPTH and not name.startswith(".") and name not in SKIP_DIRS:
+                    queue.append((full, depth + 1))
+            elif is_file and os.path.splitext(name)[1].lower() in TEX_EXTS:
+                rel = posixpath.normpath(os.path.relpath(full, real_ws).replace(os.sep, "/"))
+                dir_rel = posixpath.dirname(rel)
+                dirs.add("" if dir_rel == "." else dir_rel)
+                if only_main:
+                    try:
+                        with open(full, "rb") as f:
+                            head = f.read(256 * 1024).decode("utf-8", errors="replace")
+                        if not DOCUMENTCLASS_RE.search(head):
+                            continue
+                    except OSError:
+                        continue
+                docs.append(rel)
+    return docs, sorted(dirs)
+
+
+def line_similarity(left_text, right_text):
+    left = left_text.split("\n")
+    right_lines = right_text.split("\n")
+    counts = {}
+    for line in right_lines:
+        counts[line] = counts.get(line, 0) + 1
+    shared = 0
+    for line in left:
+        c = counts.get(line, 0)
+        if c > 0:
+            shared += 1
+            counts[line] = c - 1
+    return shared / max(len(left), len(right_lines), 1)
+
+
+def op_ping(req):
+    info = probe_tools(req.get("extraTexBinDir", ""))
+    return {"ok": True, **info}
+
+
+def op_locate(req):
+    roots = req.get("workspaceRoots") or []
+    target_sha = req.get("sha256") or ""
+    target_sha_lf = req.get("sha256Lf") or target_sha
+    target_bytes = req.get("bytes")
+    target_text = req.get("text")
+    target_text_lf = target_text.replace("\r\n", "\n") if isinstance(target_text, str) else None
+    out = []
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            out.append({"root": root, "exact": [], "scored": [], "error": "workspace_not_found"})
+            continue
+        real_ws = os.path.realpath(root)
+        docs, _ = scan_tex_files(real_ws, only_main=False)
+        exact = []
+        scored = []
+        for rel in docs:
+            full = os.path.join(real_ws, rel)
+            if not is_contained_dir_entry(real_ws, full):
+                continue
+            try:
+                st = os.stat(full)
+                if st.st_size > MAX_TEX_BYTES:
+                    continue
+                with open(full, "rb") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            sha = hashlib.sha256(raw).hexdigest()
+            sha_lf = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+            if (target_bytes is not None and st.st_size == target_bytes and sha == target_sha) or (
+                target_sha_lf and sha_lf == target_sha_lf
+            ):
+                exact.append({"file": rel})
+            elif not exact and target_text_lf is not None:
+                content = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                score = line_similarity(target_text_lf, content)
+                if score > 0.05:
+                    scored.append({"file": rel, "score": score})
+        scored.sort(key=lambda item: item["score"], reverse=True)
+        out.append({"root": root, "exact": exact, "scored": scored[:25]})
+    return {"ok": True, "results": out}
+
+
+def op_list_tex(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    files, dirs = scan_tex_files(real_ws, only_main=not req.get("all", True))
+    return {"ok": True, "files": files, "dirs": dirs}
+
+
+def op_read_tex(req):
+    ws = req.get("workspaceRoot")
+    rel = req.get("rel")
+    max_bytes = int(req.get("maxBytes") or MAX_TEX_BYTES)
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    target = resolve_contained(real_ws, rel, allow_empty=False, allow_missing=False)
+    real_rel = os.path.relpath(target, real_ws).replace(os.sep, "/")
+    if is_sensitive_rel(real_rel, allow_review_sidecar=False) or is_review_sidecar_path(real_rel):
+        return {"ok": False, "error": "path_traversal_rejected"}
+    if not os.path.isfile(target):
+        return {"ok": True, "found": False}
+    st = os.stat(target)
+    if st.st_size > max_bytes:
+        return {"ok": False, "error": "file_too_large", "size": st.st_size}
+    with open(target, "rb") as f:
+        raw = f.read()
+    return {
+        "ok": True,
+        "found": True,
+        "size": len(raw),
+        "mtimeMs": st.st_mtime * 1000.0,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "sha256Lf": hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest(),
+        "text": raw.decode("utf-8", errors="replace"),
+    }
+
+
+def compute_review_digest(real_ws):
+    entries = []
+    max_mtime_ns = 0
+    total_size = 0
+    legacy_path = os.path.join(real_ws, ".lumen-review.json")
+    if os.path.isfile(legacy_path) and is_contained_dir_entry(real_ws, legacy_path):
+        try:
+            st = os.stat(legacy_path)
+            entries.append((".lumen-review.json", st.st_mtime_ns, st.st_size))
+            max_mtime_ns = max(max_mtime_ns, st.st_mtime_ns)
+            total_size += st.st_size
+        except OSError:
+            pass
+    rev_dir = os.path.join(real_ws, ".lumen-review")
+    if os.path.isdir(rev_dir) and is_contained_dir_entry(real_ws, rev_dir):
+        for dirpath, dirnames, filenames in os.walk(rev_dir, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            for fname in filenames:
+                if not fname.endswith(".json"):
+                    continue
+                full = os.path.join(dirpath, fname)
+                if os.path.islink(full) or not is_contained_dir_entry(real_ws, full):
+                    continue
+                try:
+                    st = os.stat(full)
+                    rel = os.path.relpath(full, real_ws).replace(os.sep, "/")
+                    entries.append((rel, st.st_mtime_ns, st.st_size))
+                    max_mtime_ns = max(max_mtime_ns, st.st_mtime_ns)
+                    total_size += st.st_size
+                except OSError:
+                    continue
+                if len(entries) >= 5000:
+                    break
+            if len(entries) >= 5000:
+                break
+    return f"{len(entries)}:{max_mtime_ns}:{total_size}"
+
+
+def list_agent_suggestions(real_ws):
+    sdir = os.path.join(real_ws, ".lumen", "agent-suggestions")
+    if not os.path.isdir(sdir) or os.path.islink(sdir) or not is_contained_dir_entry(real_ws, sdir):
+        return []
+    out = []
+    try:
+        names = sorted(os.listdir(sdir))
+    except OSError:
+        return []
+    for name in names:
+        if name.startswith(".") or not name.endswith(".json"):
+            continue
+        full = os.path.join(sdir, name)
+        if os.path.islink(full) or not is_contained_dir_entry(real_ws, full):
+            continue
+        try:
+            st = os.stat(full)
+            if not os.path.isfile(full):
+                continue
+            out.append({
+                "name": name,
+                "rel": f".lumen/agent-suggestions/{name}",
+                "size": st.st_size,
+                "mtimeMs": st.st_mtime * 1000.0,
+            })
+        except OSError:
+            continue
+    return out
+
+
+def op_stat_inputs(req):
+    ws = req.get("workspaceRoot")
+    rel_paths = req.get("relPaths") or []
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    stats = {}
+    for rel in rel_paths:
+        if not isinstance(rel, str):
+            continue
+        base = posixpath.basename(rel.replace("\\", "/"))
+        if is_excluded_name(base) or is_review_sidecar_path(rel):
+            stats[rel] = None
+            continue
+        target = resolve_contained(real_ws, rel, allow_empty=False, allow_missing=False)
+        try:
+            st = os.stat(target)
+            stats[rel] = {"size": st.st_size, "mtimeMs": st.st_mtime * 1000.0}
+        except OSError:
+            stats[rel] = None
+    out = {"ok": True, "stats": stats}
+    if req.get("reviewDigest"):
+        out["reviewDigest"] = compute_review_digest(real_ws)
+    if req.get("agentSuggestions"):
+        out["agentSuggestions"] = list_agent_suggestions(real_ws)
+    return out
+
+
+def is_main_tex(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(256 * 1024).decode("utf-8", errors="replace")
+        return bool(DOCUMENTCLASS_RE.search(head))
+    except OSError:
+        return False
+
+
+def op_resolve_root(req):
+    ws = req.get("workspaceRoot")
+    file_rel = req.get("fileRel")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    target = resolve_contained(real_ws, file_rel, allow_empty=False, allow_missing=False)
+    try:
+        with open(target, "rb") as f:
+            head = f.read(64 * 1024).decode("utf-8", errors="replace")
+    except OSError:
+        return {"ok": True, "rootRel": file_rel.replace("\\", "/")}
+
+    magic = MAGIC_ROOT_RE.search(head)
+    if magic:
+        cand = os.path.normpath(os.path.join(os.path.dirname(target), magic.group(1)))
+        if is_contained_dir_entry(real_ws, cand) and os.path.isfile(cand):
+            return {"ok": True, "rootRel": os.path.relpath(os.path.realpath(cand), real_ws).replace(os.sep, "/")}
+
+    if DOCUMENTCLASS_RE.search(head):
+        return {"ok": True, "rootRel": os.path.relpath(target, real_ws).replace(os.sep, "/")}
+
+    preferred = {"main.tex", "thesis.tex", "paper.tex", "report.tex"}
+    cur_dir = os.path.dirname(target)
+    while True:
+        try:
+            names = sorted(n for n in os.listdir(cur_dir) if os.path.splitext(n)[1].lower() in TEX_EXTS)
+        except OSError:
+            names = []
+        names.sort(key=lambda n: (0 if n in preferred else 1, n))
+        for name in names:
+            cand = os.path.join(cur_dir, name)
+            if cand != target and is_contained_dir_entry(real_ws, cand) and is_main_tex(cand):
+                return {"ok": True, "rootRel": os.path.relpath(os.path.realpath(cand), real_ws).replace(os.sep, "/")}
+        if cur_dir == real_ws or os.path.dirname(cur_dir) == cur_dir:
+            break
+        cur_dir = os.path.dirname(cur_dir)
+
+    return {"ok": True, "rootRel": os.path.relpath(target, real_ws).replace(os.sep, "/")}
+
+
+def op_choose_engine(req):
+    ws = req.get("workspaceRoot")
+    root_rel = req.get("rootRel")
+    setting = req.get("setting") or "auto"
+    if setting and setting != "auto":
+        return {"ok": True, "engine": setting}
+    if not ws or not os.path.isdir(ws):
+        return {"ok": True, "engine": "pdflatex"}
+    real_ws = os.path.realpath(ws)
+    target = resolve_contained(real_ws, root_rel, allow_empty=False, allow_missing=False)
+    try:
+        with open(target, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return {"ok": True, "engine": "pdflatex"}
+    magic = MAGIC_PROGRAM_RE.search(text)
+    if magic:
+        name = magic.group(1).lower()
+        if name.startswith("xe"):
+            return {"ok": True, "engine": "xelatex"}
+        if name.startswith("lua"):
+            return {"ok": True, "engine": "lualatex"}
+        if name.startswith("pdf"):
+            return {"ok": True, "engine": "pdflatex"}
+    preamble = re.split(r"\\begin\s*\{document\}", text, maxsplit=1)[0]
+    return {"ok": True, "engine": "xelatex" if UNICODE_PACKAGES_RE.search(preamble) else "pdflatex"}
+
+
+def trusted_rc_files():
+    home = os.path.expanduser("~")
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    user = [os.path.join(config, "latexmk", "latexmkrc"), os.path.join(home, ".latexmkrc")]
+    return [f for f in SYSTEM_RC + user if os.path.isfile(f)]
+
+
+def latexmk_rc_args(main_dir, trust_project_rc):
+    if trust_project_rc:
+        return []
+    if not any(os.path.exists(os.path.join(main_dir, name)) for name in ("latexmkrc", ".latexmkrc")):
+        return []
+    args = ["-norc"]
+    for f in trusted_rc_files():
+        args.extend(["-r", f])
+    return args
+
+
+def preamble_of(text):
+    idx = text.find("\\begin{document}")
+    if idx < 0:
+        return None
+    preamble = text[:idx]
+    code = re.sub(r"(^|[^\\])%.*$", r"\1", preamble, flags=re.M)
+    if "\\documentclass" not in code or UNSAFE_PREAMBLE_RE.search(code) or "\\endofdump" in code:
+        return None
+    return preamble
+
+
+_ACTIVE_PGIDS = set()
+_PGID_LOCK = threading.Lock()
+_ABORT_EVENT = threading.Event()
+_STDIN_STOP_EVENT = threading.Event()
+_STDIN_THREAD = None
+_WATCHERS_INSTALLED = False
+
+
+def _kill_pgid(pgid):
+    if pgid is None:
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _kill_all_active():
+    with _PGID_LOCK:
+        pgids = list(_ACTIVE_PGIDS)
+    for pgid in pgids:
+        _kill_pgid(pgid)
+
+
+def _install_cancel_watchers():
+    global _WATCHERS_INSTALLED, _STDIN_THREAD
+    if _WATCHERS_INSTALLED:
+        return
+    _WATCHERS_INSTALLED = True
+
+    def _on_sig(_signum, _frame):
+        _ABORT_EVENT.set()
+        _kill_all_active()
+        os._exit(143)
+
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_sig)
+            except (ValueError, OSError):
+                pass
+
+    if globals().get("STDIN_WATCH") is True:
+        def _watch_stdin():
+            try:
+                while not _ABORT_EVENT.is_set() and not _STDIN_STOP_EVENT.is_set():
+                    try:
+                        readable, _, _ = select.select([0], [], [], 0.25)
+                    except (OSError, ValueError):
+                        readable = [0]
+                    if _ABORT_EVENT.is_set() or _STDIN_STOP_EVENT.is_set():
+                        break
+                    if not readable:
+                        continue
+                    chunk = os.read(0, 1)
+                    if not chunk:
+                        _ABORT_EVENT.set()
+                        _kill_all_active()
+                        break
+            except OSError:
+                _ABORT_EVENT.set()
+                _kill_all_active()
+            except Exception:
+                if not _STDIN_STOP_EVENT.is_set():
+                    _ABORT_EVENT.set()
+                    _kill_all_active()
+
+        _STDIN_THREAD = threading.Thread(target=_watch_stdin, daemon=True)
+        _STDIN_THREAD.start()
+
+
+def _safe_tex_input_arg(name):
+    return f"./{name}" if name.startswith("-") else name
+
+
+def _extract_input_tokens(tex_text):
+    tokens = []
+    stripped = re.sub(r"(^|[^\\])%.*$", r"\1", tex_text, flags=re.M)
+    for match in LOCAL_INPUT_RE.finditer(stripped):
+        for raw_name in match.group(1).split(","):
+            base = raw_name.strip()
+            if base and not re.search(r"#\d", base):
+                tokens.append(base)
+    return tokens
+
+
+def _resolve_local_dep(cand, roots):
+    if not is_safe_rel(cand, allow_empty=False):
+        return None
+    clean_rel = posixpath.normpath(cand.replace("\\", "/"))
+    for root in roots:
+        real_root = os.path.realpath(root)
+        p = os.path.normpath(os.path.join(real_root, clean_rel))
+        if not inside_dir(p, real_root):
+            continue
+        real_p = os.path.realpath(p)
+        if not inside_dir(real_p, real_root):
+            continue
+        try:
+            st = os.stat(real_p)
+            if os.path.isfile(real_p) and st.st_size <= 1024 * 1024:
+                with open(real_p, "rb") as fp:
+                    return clean_rel, fp.read()
+        except OSError:
+            pass
+    return None
+
+
+def prepare_preamble(main_file, main_dir, cwd_dir, out_dir, overlay_dir, engine, tools, env, main_text, shell_escape=False):
+    if engine != "pdflatex" or not tools.get("pdflatex") or not tools.get("kpsewhich"):
+        return None
+    preamble = preamble_of(main_text)
+    if not preamble:
+        return None
+    kp = run_step([tools["kpsewhich"], "mylatexformat.ltx"], cwd_dir, env, 15)
+    if kp["code"] != 0 or not kp["output"].strip():
+        return None
+
+    engine_bin = tools["pdflatex"]
+    norm_preamble = preamble.replace("\r\n", "\n")
+    h = hashlib.sha256()
+    h.update(engine.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(norm_preamble.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(b"shell1" if shell_escape else b"shell0")
+    h.update(b"\x00")
+    h.update(engine_bin.encode("utf-8"))
+    h.update(b"\x00")
+    h.update((env.get("TEXINPUTS") or "").encode("utf-8"))
+    h.update(b"\x00")
+    h.update(out_dir.encode("utf-8"))
+    h.update(b"\x00")
+    try:
+        bst = os.stat(engine_bin)
+        h.update(f"bin:{bst.st_size}:{bst.st_mtime_ns}\x00".encode("utf-8"))
+    except OSError:
+        pass
+
+    search_roots = [d for d in (overlay_dir, main_dir) if d]
+    seen_deps = set()
+    queue = [(preamble, 0)]
+    while queue and len(seen_deps) < 64:
+        cur_text, depth = queue.pop(0)
+        if depth >= 8:
+            continue
+        for base in _extract_input_tokens(cur_text):
+            if len(seen_deps) >= 64:
+                break
+            has_ext = bool(re.search(r"\.[A-Za-z0-9]{1,8}$", base))
+            cands = (base,) if has_ext else (base, f"{base}.tex", f"{base}.sty", f"{base}.cls", f"{base}.def")
+            for cand in cands:
+                resolved = _resolve_local_dep(cand, search_roots)
+                if not resolved:
+                    continue
+                key_path, content = resolved
+                if key_path in seen_deps:
+                    break
+                seen_deps.add(key_path)
+                digest = hashlib.sha256(content).hexdigest()
+                h.update(f"dep:{key_path}:{digest}\x00".encode("utf-8"))
+                queue.append((content.decode("utf-8", errors="replace"), depth + 1))
+                break
+
+    key = h.hexdigest()[:16]
+    fmt_name = f"ltxfmt-{key}"
+    fmt_path = os.path.join(out_dir, f"{fmt_name}.fmt")
+    meta_path = os.path.join(out_dir, f"{fmt_name}.fmt.meta.json")
+    try:
+        if os.path.isfile(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            if meta.get("key") == key:
+                if meta.get("state") == "failed":
+                    return None
+                if os.path.isfile(fmt_path) and os.path.getsize(fmt_path) > 0:
+                    return {"name": fmt_name, "fresh": False, "key": key}
+    except Exception:
+        pass
+
+    dumped = run_step(
+        [
+            engine_bin,
+            "-ini",
+            "-interaction=nonstopmode",
+            "-halt-on-error",
+            "-shell-escape" if shell_escape else "-no-shell-escape",
+            f"-jobname={fmt_name}",
+            f"-output-directory={out_dir}",
+            "--",
+            "&pdflatex",
+            "mylatexformat.ltx",
+            _safe_tex_input_arg(main_file),
+        ],
+        cwd_dir,
+        env,
+        DUMP_TIMEOUT_S,
+    )
+    if _ABORT_EVENT.is_set():
+        return None
+    ok = dumped["code"] == 0 and os.path.isfile(fmt_path) and os.path.getsize(fmt_path) > 0
+
+    try:
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump({"key": key, "state": "ready" if ok else "failed"}, f)
+    except OSError:
+        pass
+    return {"name": fmt_name, "fresh": True, "key": key} if ok else None
+
+
+def run_step(cmd, cwd, env, timeout_s=STEP_TIMEOUT_S):
+    max_capture = 24 * 1024
+    if _ABORT_EVENT.is_set():
+        return {"code": -1, "output": "Aborted", "timedOut": False}
+    proc = None
+    pgid = None
+    timer = None
+    timed_out = [False]
+    buf = bytearray()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        pgid = proc.pid
+        with _PGID_LOCK:
+            _ACTIVE_PGIDS.add(pgid)
+
+        if _ABORT_EVENT.is_set():
+            _kill_pgid(pgid)
+
+        def _on_timeout():
+            timed_out[0] = True
+            _kill_pgid(pgid)
+
+        timer = threading.Timer(timeout_s, _on_timeout)
+        timer.daemon = True
+        timer.start()
+
+        if proc.stdout is not None:
+            while True:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > max_capture * 2:
+                    del buf[: len(buf) - max_capture]
+
+        rc = proc.wait()
+        out = bytes(buf[-max_capture:]).decode("utf-8", errors="replace")
+        return {"code": rc, "output": out, "timedOut": timed_out[0] and not _ABORT_EVENT.is_set()}
+    except OSError as exc:
+        return {"code": -1, "output": str(exc), "timedOut": False}
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if pgid is not None:
+            with _PGID_LOCK:
+                _ACTIVE_PGIDS.discard(pgid)
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+
+def recorded_inputs(fls_text):
+    pwd = ""
+    inputs = []
+    seen = set()
+    for line in fls_text.splitlines():
+        if line.startswith("PWD "):
+            pwd = line[4:]
+        elif line.startswith("INPUT "):
+            f = line[6:]
+            full = os.path.normpath(f if os.path.isabs(f) else os.path.join(pwd, f))
+            if full not in seen:
+                seen.add(full)
+                inputs.append(full)
+    return inputs
+
+
+def inside_dir(file_path, dir_path):
+    if not dir_path:
+        return False
+    return file_path == dir_path or file_path.startswith(dir_path + os.sep)
+
+
+def compute_inputs_digest(fls_path, real_ws, main_dir, overlay_dir, work_dir, out_dir, engine):
+    if not os.path.isfile(fls_path):
+        return None, []
+    try:
+        with open(fls_path, "r", encoding="utf-8", errors="replace") as f:
+            fls_text = f.read()
+    except OSError:
+        return None, []
+    raw_inputs = recorded_inputs(fls_text)
+    entries = []
+    mapped_inputs = []
+    for f in raw_inputs:
+        name = None
+        if inside_dir(f, overlay_dir):
+            name = os.path.join(main_dir, os.path.relpath(f, overlay_dir))
+        elif work_dir and inside_dir(f, work_dir):
+            name = os.path.join(main_dir, os.path.relpath(f, work_dir))
+        elif f.endswith(".fmt"):
+            name = os.path.basename(f)
+        elif inside_dir(f, out_dir):
+            continue
+        elif inside_dir(f, real_ws):
+            name = f
+        else:
+            continue
+        try:
+            with open(f, "rb") as fp:
+                content = fp.read()
+        except OSError:
+            continue
+        label = name if name.endswith(".fmt") else os.path.relpath(name, real_ws).replace(os.sep, "/")
+        mapped_inputs.append(label)
+        digest = hashlib.sha256(content).hexdigest()
+        entries.append(f"{label}\x00{digest}")
+    entries.sort()
+    payload = f"{engine}\n" + "\n".join(entries)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest(), sorted(set(mapped_inputs))
+
+
+def _sync_overlay_dir(overlay_dir, staged):
+    os.makedirs(overlay_dir, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(overlay_dir, topdown=False, followlinks=False):
+        for fname in filenames:
+            full = os.path.join(dirpath, fname)
+            rel = os.path.relpath(full, overlay_dir).replace(os.sep, "/")
+            if rel not in staged:
+                try:
+                    os.unlink(full)
+                except OSError:
+                    pass
+        for dname in dirnames:
+            dfull = os.path.join(dirpath, dname)
+            try:
+                if os.path.islink(dfull):
+                    os.unlink(dfull)
+                elif not os.listdir(dfull):
+                    os.rmdir(dfull)
+            except OSError:
+                pass
+    for rel, content_bytes in staged.items():
+        stage_path = os.path.join(overlay_dir, rel)
+        new_sha = hashlib.sha256(content_bytes).hexdigest()
+        existing_sha = None
+        if os.path.isfile(stage_path) and not os.path.islink(stage_path):
+            try:
+                with open(stage_path, "rb") as f:
+                    existing_sha = hashlib.sha256(f.read()).hexdigest()
+            except OSError:
+                pass
+        if existing_sha == new_sha:
+            continue
+        os.makedirs(os.path.dirname(stage_path), exist_ok=True)
+        with open(stage_path, "wb") as f:
+            f.write(content_bytes)
+
+
+def _remove_entry(p):
+    try:
+        if os.path.islink(p) or os.path.isfile(p):
+            os.unlink(p)
+        elif os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def build_work_dir(work_dir, main_dir, overlay_dir, staged_rels):
+    overlaid_set = set(posixpath.normpath(r.replace("\\", "/")) for r in staged_rels)
+    ancestor_dirs = {""}
+    for rel in overlaid_set:
+        cur = posixpath.dirname(rel)
+        while cur and cur != ".":
+            ancestor_dirs.add(cur)
+            cur = posixpath.dirname(cur)
+
+    if os.path.islink(work_dir):
+        os.unlink(work_dir)
+    os.makedirs(work_dir, exist_ok=True)
+
+    # Sort ancestor directories top-down so real dirs are materialized before children
+    for rel_dir in sorted(ancestor_dirs, key=lambda d: (len(d.split("/")) if d else 0, d)):
+        dst_dir = os.path.join(work_dir, rel_dir) if rel_dir else work_dir
+        src_dir = os.path.join(main_dir, rel_dir) if rel_dir else main_dir
+        if os.path.islink(dst_dir) or os.path.isfile(dst_dir):
+            _remove_entry(dst_dir)
+        os.makedirs(dst_dir, exist_ok=True)
+
+        expected_names = set()
+        if os.path.isdir(src_dir):
+            for entry in os.listdir(src_dir):
+                expected_names.add(entry)
+                entry_rel = posixpath.join(rel_dir, entry) if rel_dir else entry
+                src = os.path.join(src_dir, entry)
+                dst = os.path.join(dst_dir, entry)
+                if entry_rel in ancestor_dirs:
+                    if os.path.islink(dst) or os.path.isfile(dst):
+                        _remove_entry(dst)
+                    os.makedirs(dst, exist_ok=True)
+                elif entry_rel in overlaid_set:
+                    ov_file = os.path.join(overlay_dir, entry_rel)
+                    if os.path.islink(dst) or os.path.isdir(dst):
+                        _remove_entry(dst)
+                    shutil.copy2(ov_file, dst)
+                else:
+                    if os.path.islink(dst) and os.readlink(dst) == src:
+                        continue
+                    _remove_entry(dst)
+                    try:
+                        os.symlink(src, dst)
+                    except OSError:
+                        pass
+
+        # Materialize overlaid files in rel_dir that don't yet exist on disk in src_dir
+        for ov_rel in overlaid_set:
+            ov_parent = posixpath.dirname(ov_rel)
+            if ov_parent == ".":
+                ov_parent = ""
+            if ov_parent == rel_dir:
+                name = posixpath.basename(ov_rel)
+                expected_names.add(name)
+                if not os.path.isdir(src_dir) or not os.path.exists(os.path.join(src_dir, name)):
+                    dst = os.path.join(dst_dir, name)
+                    ov_file = os.path.join(overlay_dir, ov_rel)
+                    if os.path.islink(dst) or os.path.isdir(dst):
+                        _remove_entry(dst)
+                    shutil.copy2(ov_file, dst)
+
+        # Prune stale entries in dst_dir
+        for existing in os.listdir(dst_dir):
+            if existing not in expected_names:
+                _remove_entry(os.path.join(dst_dir, existing))
+
+
+def _hash_bib_search_file(search_dirs, clean_rel):
+    for d in search_dirs:
+        if not d:
+            continue
+        norm_d = os.path.normpath(d)
+        cand = os.path.normpath(os.path.join(norm_d, clean_rel))
+        if not inside_dir(cand, norm_d):
+            continue
+        if os.path.isfile(cand):
+            try:
+                with open(cand, "rb") as f:
+                    return hashlib.sha256(f.read()).hexdigest()
+            except OSError:
+                return None
+    return "missing"
+
+
+def _compute_bib_fingerprint(bib_tool, search_dirs, out_dir, main_base, aux_text, tool_cmd=None):
+    if not tool_cmd or not isinstance(tool_cmd, str):
+        return None
+    try:
+        st_tool = os.stat(tool_cmd)
+    except OSError:
+        return None
+
+    h = hashlib.sha256()
+    h.update(bib_tool.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(tool_cmd.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(f"tool:{st_tool.st_size}:{st_tool.st_mtime_ns}\x00".encode("utf-8"))
+
+    bib_names = set()
+    bst_names = set()
+    biber_style_files = set()
+
+    if bib_tool == "biber":
+        bcf_path = os.path.join(out_dir, f"{main_base}.bcf")
+        try:
+            with open(bcf_path, "rb") as f:
+                bcf_bytes = f.read()
+        except OSError:
+            return None
+        if not bcf_bytes:
+            return None
+        h.update(bcf_bytes)
+        h.update(b"\x00")
+        bcf_text = bcf_bytes.decode("utf-8", errors="replace")
+        for m in re.finditer(r"<bcf:datasource\b([^>]*)>([^<]*)</bcf:datasource>", bcf_text, re.I):
+            attrs, raw_name = m.group(1), m.group(2).strip()
+            if re.search(r'\btype\s*=\s*["\']remote["\']', attrs, re.I):
+                return None
+            if not re.search(r'\btype\s*=\s*["\']file["\']', attrs, re.I):
+                return None
+            if raw_name:
+                if not is_safe_rel(raw_name, allow_empty=False):
+                    return None
+                bib_names.add(raw_name)
+        style_names = set()
+        for m in re.finditer(r"<bcf:(?:bibstyle|citestyle)\b[^>]*>([^<]+)</bcf:(?:bibstyle|citestyle)>", bcf_text, re.I):
+            s = m.group(1).strip()
+            if s:
+                style_names.add(s)
+        for m in re.finditer(
+            r"<bcf:key>\s*(?:bibstyle|citestyle|datamodel)\s*</bcf:key>\s*<bcf:value>([^<]+)</bcf:value>",
+            bcf_text,
+            re.I,
+        ):
+            s = m.group(1).strip()
+            if s:
+                style_names.add(s)
+        for s in style_names:
+            if not is_safe_rel(s, allow_empty=False):
+                return None
+            if s.endswith((".bbx", ".cbx", ".dbx")):
+                biber_style_files.add(s)
+            else:
+                biber_style_files.add(f"{s}.bbx")
+                biber_style_files.add(f"{s}.cbx")
+                biber_style_files.add(f"{s}.dbx")
+        biber_style_files.add("biber.conf")
+        biber_style_files.add("biblatex.cfg")
+        for d in search_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            try:
+                for entry in os.scandir(d):
+                    if entry.is_file(follow_symlinks=True) and entry.name.endswith((".bbx", ".cbx", ".dbx")):
+                        biber_style_files.add(entry.name)
+            except OSError:
+                pass
+    else:
+        real_out_dir = os.path.realpath(out_dir)
+        max_aux_depth = 16
+        max_aux_files = 256
+        root_aux_rel = f"{main_base}.aux"
+        visited = set()
+        queue = [(root_aux_rel, 0)]
+        aux_records = []
+
+        while queue:
+            rel_aux, depth = queue.pop(0)
+            if depth > max_aux_depth:
+                return None
+            if not is_safe_rel(rel_aux, allow_empty=False):
+                return None
+            clean_aux_rel = posixpath.normpath(rel_aux.replace("\\", "/"))
+            if clean_aux_rel in visited:
+                continue
+            if len(visited) >= max_aux_files:
+                return None
+            visited.add(clean_aux_rel)
+
+            cand_aux = os.path.normpath(os.path.join(real_out_dir, clean_aux_rel))
+            if not inside_dir(cand_aux, real_out_dir):
+                return None
+            real_aux = os.path.realpath(cand_aux)
+            if not inside_dir(real_aux, real_out_dir):
+                return None
+
+            cur_aux_text = None
+            if os.path.isfile(cand_aux):
+                try:
+                    with open(cand_aux, "r", encoding="utf-8", errors="replace") as f:
+                        cur_aux_text = f.read()
+                except OSError:
+                    return None
+            elif depth == 0 and isinstance(aux_text, str) and aux_text:
+                cur_aux_text = aux_text
+            else:
+                return None
+
+            rel_lines = [ln for ln in cur_aux_text.splitlines() if re.match(r"^\\(?:bibdata|citation|bibstyle)\{", ln)]
+            aux_records.append((clean_aux_rel, rel_lines))
+
+            for m in re.finditer(r"\\bibdata\{([^}]+)\}", cur_aux_text):
+                for raw in m.group(1).split(","):
+                    n = raw.strip()
+                    if n:
+                        bib_names.add(n if n.endswith(".bib") else f"{n}.bib")
+            for m in re.finditer(r"\\bibstyle\{([^}]+)\}", cur_aux_text):
+                n = m.group(1).strip()
+                if n:
+                    bst_names.add(n)
+            for m in re.finditer(r"\\@input\{([^}]+)\}", cur_aux_text):
+                child_rel = m.group(1).strip()
+                if child_rel:
+                    queue.append((child_rel, depth + 1))
+
+        for clean_aux_rel, rel_lines in aux_records:
+            h.update(f"aux:{clean_aux_rel}\n".encode("utf-8"))
+            h.update("\n".join(rel_lines).encode("utf-8"))
+            h.update(b"\x00")
+
+    for name in sorted(bib_names):
+        if not is_safe_rel(name, allow_empty=False):
+            return None
+        clean_rel = posixpath.normpath(name.replace("\\", "/"))
+        digest = _hash_bib_search_file(search_dirs, clean_rel)
+        if digest is None:
+            return None
+        h.update(f"bib:{clean_rel}:{digest}\x00".encode("utf-8"))
+
+    for name in sorted(bst_names):
+        if not is_safe_rel(name, allow_empty=False):
+            return None
+        clean_rel = posixpath.normpath(name.replace("\\", "/"))
+        cands = (clean_rel,) if clean_rel.endswith(".bst") else (f"{clean_rel}.bst", clean_rel)
+        digest = "missing"
+        for cand_rel in cands:
+            d_res = _hash_bib_search_file(search_dirs, cand_rel)
+            if d_res is None:
+                return None
+            if d_res != "missing":
+                digest = d_res
+                break
+        h.update(f"bst:{clean_rel}:{digest}\x00".encode("utf-8"))
+
+    for name in sorted(biber_style_files):
+        if not is_safe_rel(name, allow_empty=False):
+            return None
+        clean_rel = posixpath.normpath(name.replace("\\", "/"))
+        digest = _hash_bib_search_file(search_dirs, clean_rel)
+        if digest is None:
+            return None
+        h.update(f"style:{clean_rel}:{digest}\x00".encode("utf-8"))
+
+    return h.hexdigest()
+
+
+def op_compile(req):
+    started = time.time()
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+
+    main_tex_rel = req.get("mainTexRel")
+    main_path = resolve_contained(real_ws, main_tex_rel, allow_empty=False, allow_missing=False)
+    if not os.path.isfile(main_path):
+        return {"ok": False, "error": "main_tex_not_found"}
+
+    main_dir = os.path.dirname(main_path)
+    main_file = os.path.basename(main_path)
+    main_base = os.path.splitext(main_file)[0]
+    main_dir_rel = posixpath.normpath(os.path.relpath(main_dir, real_ws).replace(os.sep, "/"))
+
+    host_key = str(req.get("hostKey") or "ssh")
+    build_key_src = f"{host_key}\x00{real_ws}/{posixpath.normpath(main_tex_rel.replace(os.sep, '/'))}"
+    build_hash = hashlib.sha256(build_key_src.encode("utf-8")).hexdigest()[:16]
+    cache_base = os.path.expanduser(f"~/.cache/lumen-tex/remote-builds/{build_hash}")
+    overlay_dir = os.path.join(cache_base, "overlay")
+    work_dir = os.path.join(cache_base, "work")
+
+    out_dir_rel = (req.get("outDirRel") or "").strip()
+    if out_dir_rel:
+        if not is_safe_rel(out_dir_rel, allow_empty=True):
+            raise PathTraversalError("path_traversal_rejected")
+        combined_rel = posixpath.normpath(posixpath.join(main_dir_rel, out_dir_rel.replace("\\", "/")))
+        out_dir = resolve_contained(real_ws, combined_rel, allow_empty=True, allow_missing=True)
+    else:
+        out_dir = os.path.join(cache_base, "out")
+
+    os.makedirs(cache_base, exist_ok=True)
+    real_out_dir = os.path.realpath(out_dir)
+    out_target_key = hashlib.sha256(f"{real_out_dir}\x00{main_base}".encode("utf-8")).hexdigest()[:16]
+    lock_path = os.path.expanduser(f"~/.cache/lumen-tex/remote-locks/compile-{out_target_key}.lock")
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _op_compile_locked(
+            req,
+            started,
+            real_ws,
+            main_path,
+            main_dir,
+            main_file,
+            main_base,
+            build_hash,
+            cache_base,
+            overlay_dir,
+            work_dir,
+            out_dir,
+        )
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def _op_compile_locked(
+    req,
+    started,
+    real_ws,
+    main_path,
+    main_dir,
+    main_file,
+    main_base,
+    build_hash,
+    cache_base,
+    overlay_dir,
+    work_dir,
+    out_dir,
+):
+    os.makedirs(out_dir, exist_ok=True)
+
+    main_overlaid = False
+    staged = {}
+    overlays = req.get("overlays") or []
+    for ov in overlays:
+        ov_rel = ov.get("rel")
+        ov_target = resolve_contained(real_ws, ov_rel, allow_empty=False, allow_missing=True)
+        content_b64 = ov.get("contentB64") or ""
+        content_bytes = base64.b64decode(content_b64)
+        rel_to_main = os.path.relpath(ov_target, main_dir)
+        if rel_to_main.startswith("..") or os.path.isabs(rel_to_main):
+            continue
+        norm_rel = posixpath.normpath(rel_to_main.replace(os.sep, "/"))
+        staged[norm_rel] = content_bytes
+        if norm_rel == main_file:
+            main_overlaid = True
+
+    _sync_overlay_dir(overlay_dir, staged)
+
+    _, tex_dirs = scan_tex_files(main_dir, only_main=False)
+    for d in tex_dirs:
+        if d:
+            os.makedirs(os.path.join(out_dir, d), exist_ok=True)
+
+    if staged:
+        build_work_dir(work_dir, main_dir, overlay_dir, list(staged.keys()))
+        cwd_dir = work_dir
+    else:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir = None
+        cwd_dir = main_dir
+
+    extra_tex_bin = req.get("extraTexBinDir") or ""
+    tool_info = probe_tools(extra_tex_bin)
+    tools = tool_info["tools"]
+    search_path = tool_info["dirs"]
+
+    engine = req.get("engine") or "pdflatex"
+    if engine not in ("pdflatex", "xelatex", "lualatex"):
+        engine = "pdflatex"
+    use_latexmk = bool(req.get("useLatexmk", True))
+    shell_escape = bool(req.get("shellEscape", False))
+    trust_rc = bool(req.get("trustProjectLatexmkrc", False))
+    precompile = bool(req.get("precompilePreamble", True))
+    disable_preamble = bool(req.get("disablePreamble", False))
+    force_rebuild_req = bool(req.get("forceRebuild", False))
+    known_pdf_sha = req.get("knownPdfSha256")
+
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join(search_path + ([env.get("PATH", "")] if env.get("PATH") else []))
+    env["max_print_line"] = "10000"
+    env["error_line"] = "254"
+    env["half_error_line"] = "238"
+    tex_inputs = []
+    for p in (work_dir, overlay_dir, out_dir, main_dir):
+        if p and p not in tex_inputs:
+            tex_inputs.append(p)
+    env["TEXINPUTS"] = ":".join(tex_inputs) + ":"
+    bib_inputs = [p for p in (work_dir, overlay_dir, main_dir) if p]
+    env["BIBINPUTS"] = ":".join(bib_inputs) + ":"
+    env["BSTINPUTS"] = ":".join(bib_inputs) + ":"
+    env["TEXFORMATS"] = f"{out_dir}:"
+
+    effective_main = os.path.join(overlay_dir, main_file) if main_overlaid else main_path
+    try:
+        with open(effective_main, "r", encoding="utf-8", errors="replace") as f:
+            main_text = f.read()
+    except OSError:
+        main_text = ""
+
+    fmt = None
+    if precompile and not disable_preamble:
+        fmt = prepare_preamble(
+            main_file, main_dir, cwd_dir, out_dir, overlay_dir, engine, tools, env, main_text, shell_escape=shell_escape
+        )
+
+    pdf_path = os.path.join(out_dir, f"{main_base}.pdf")
+    log_path = os.path.join(out_dir, f"{main_base}.log")
+    synctex_path = os.path.join(out_dir, f"{main_base}.synctex.gz")
+    fls_path = os.path.join(out_dir, f"{main_base}.fls")
+
+    before_exists = os.path.isfile(pdf_path)
+    before_mtime_ns = 0
+    before_sha256 = None
+    if before_exists:
+        try:
+            before_mtime_ns = os.stat(pdf_path).st_mtime_ns
+            with open(pdf_path, "rb") as f:
+                before_sha256 = hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            pass
+    common = ["-interaction=nonstopmode", "-file-line-error", "-synctex=1", "-recorder"]
+    common.append("-shell-escape" if shell_escape else "-no-shell-escape")
+    if out_dir != cwd_dir:
+        common.append(f"-output-directory={out_dir}")
+
+    steps = []
+    tool_error = None
+    engine_cmd = tools.get(engine)
+    missing_engine = None if engine_cmd else engine
+    used_latexmk = bool(use_latexmk and tools.get("latexmk"))
+    safe_main_file = _safe_tex_input_arg(main_file)
+
+    if missing_engine:
+        tool_error = f"{engine} is not installed."
+    elif used_latexmk:
+        flag = {"pdflatex": "-pdf", "xelatex": "-pdfxe", "lualatex": "-pdflua"}[engine]
+        rc = latexmk_rc_args(main_dir, trust_rc)
+        shell_opt = "-shell-escape" if shell_escape else "-no-shell-escape"
+        compile_meta_path = os.path.join(cache_base, "compile.meta.json")
+        compile_meta_key = hashlib.sha256(
+            json.dumps(
+                {
+                    "engine": engine,
+                    "engineCmd": engine_cmd,
+                    "latexmk": tools.get("latexmk"),
+                    "shellEscape": shell_escape,
+                    "trustRc": trust_rc,
+                    "rc": rc,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        prev_meta_key = None
+        try:
+            with open(compile_meta_path, "r", encoding="utf-8") as f:
+                prev_meta_key = json.load(f).get("key")
+        except Exception:
+            pass
+        force_rebuild = force_rebuild_req or (prev_meta_key != compile_meta_key)
+
+        latexmk_args = [
+            tools["latexmk"],
+            *rc,
+            flag,
+            "-bibtex",
+            "-f",
+            *(["-g"] if force_rebuild else []),
+            "-interaction=nonstopmode",
+            "-file-line-error",
+            "-synctex=1",
+            "-recorder",
+            f"-latexoption={shell_opt}",
+        ]
+        if fmt:
+            fmt_name = fmt["name"]
+            if not re.fullmatch(r"ltxfmt-[0-9a-f]{16}", fmt_name):
+                raise ValueError(f"Unsafe format name: {fmt_name}")
+            latexmk_args.append(f"-{engine}={shlex.quote(engine_cmd)} -fmt={fmt_name} {shell_opt} %O %S")
+        if out_dir != cwd_dir:
+            latexmk_args.append(f"-outdir={out_dir}")
+        latexmk_args.append(safe_main_file)
+        res = run_step(latexmk_args, cwd_dir, env, STEP_TIMEOUT_S)
+        steps.append({"tool": "latexmk", "code": res["code"], "timedOut": res["timedOut"]})
+        if not _ABORT_EVENT.is_set():
+            try:
+                with open(compile_meta_path, "w", encoding="utf-8") as f:
+                    json.dump({"key": compile_meta_key}, f)
+            except OSError:
+                pass
+        if res["code"] != 0 and not os.path.isfile(log_path):
+            tool_error = res["output"].strip()[-2000:]
+    else:
+        runs = 0
+        bib_done = False
+        while True:
+            if _ABORT_EVENT.is_set():
+                break
+            cmd = [engine_cmd, *common]
+            if fmt:
+                cmd.append(f"-fmt={fmt['name']}")
+            cmd.extend(["--", safe_main_file])
+            res = run_step(cmd, cwd_dir, env, STEP_TIMEOUT_S)
+            runs += 1
+            steps.append({"tool": engine, "code": res["code"], "timedOut": res["timedOut"]})
+            if _ABORT_EVENT.is_set():
+                break
+            if res["timedOut"]:
+                tool_error = f"{engine} took longer than {STEP_TIMEOUT_S} s and was stopped."
+                break
+            if res["code"] == -1 and not os.path.isfile(log_path):
+                tool_error = res["output"].strip()[-2000:]
+                break
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                    log_now = f.read()
+            except OSError:
+                log_now = ""
+            if EMERGENCY_STOP_RE.search(log_now) and not os.path.isfile(pdf_path):
+                break
+            if not bib_done:
+                bib_done = True
+                bcf = os.path.join(out_dir, f"{main_base}.bcf")
+                aux_path = os.path.join(out_dir, f"{main_base}.aux")
+                try:
+                    with open(aux_path, "r", encoding="utf-8", errors="replace") as f:
+                        aux_text = f.read()
+                except OSError:
+                    aux_text = ""
+                bib_tool = None
+                bib_args = []
+                if os.path.isfile(bcf):
+                    bib_tool = "biber"
+                    bib_args = [f"--input-directory={cwd_dir}", f"--output-directory={out_dir}", "--", main_base]
+                elif BIBDATA_RE.search(aux_text):
+                    bib_tool = "bibtex"
+                    bib_args = [_safe_tex_input_arg(main_base)]
+                if bib_tool:
+                    if not tools.get(bib_tool):
+                        steps.append({"tool": bib_tool, "code": -1, "missing": True})
+                    else:
+                        bbl_path = os.path.join(out_dir, f"{main_base}.bbl")
+                        bib_meta_path = os.path.join(cache_base, "bib.meta.json")
+                        bib_fp = _compute_bib_fingerprint(
+                            bib_tool,
+                            [d for d in (work_dir, overlay_dir, main_dir) if d],
+                            out_dir,
+                            main_base,
+                            aux_text,
+                            tools.get(bib_tool),
+                        )
+                        prev_bib_fp = None
+                        if os.path.isfile(bbl_path):
+                            try:
+                                with open(bib_meta_path, "r", encoding="utf-8") as f:
+                                    prev_bib_fp = json.load(f).get("key")
+                            except Exception:
+                                pass
+                        if not os.path.isfile(bbl_path) or bib_fp is None or prev_bib_fp != bib_fp:
+                            bib_res = run_step([tools[bib_tool], *bib_args], out_dir, env, STEP_TIMEOUT_S)
+                            steps.append({"tool": bib_tool, "code": bib_res["code"], "output": bib_res["output"][-2000:]})
+                            if bib_fp is not None and bib_res["code"] == 0 and not _ABORT_EVENT.is_set():
+                                try:
+                                    with open(bib_meta_path, "w", encoding="utf-8") as f:
+                                        json.dump({"key": bib_fp}, f)
+                                except OSError:
+                                    pass
+                            if runs < MAX_ENGINE_RUNS:
+                                continue
+            if runs >= MAX_ENGINE_RUNS or not RERUN_RE.search(log_now):
+                break
+
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            log_text = f.read()
+    except OSError:
+        log_text = ""
+
+    pdf_b64 = None
+    pdf_size = 0
+    pdf_mtime = 0.0
+    after_mtime_ns = 0
+    after_sha256 = None
+    pdf_unchanged = False
+    if os.path.isfile(pdf_path):
+        try:
+            st_pdf = os.stat(pdf_path)
+            after_mtime_ns = st_pdf.st_mtime_ns
+            pdf_mtime = st_pdf.st_mtime * 1000.0
+            pdf_size = st_pdf.st_size
+            if pdf_size > 0:
+                with open(pdf_path, "rb") as f:
+                    pdf_raw = f.read()
+                after_sha256 = hashlib.sha256(pdf_raw).hexdigest()
+                if not (known_pdf_sha and after_sha256 == known_pdf_sha):
+                    pdf_b64 = base64.b64encode(pdf_raw).decode("ascii")
+        except OSError:
+            pass
+
+    newly_produced = pdf_size > 0 and (
+        not before_exists or after_mtime_ns > before_mtime_ns or after_sha256 != before_sha256
+    )
+    up_to_date_reuse = (
+        pdf_size > 0
+        and before_exists
+        and not newly_produced
+        and not _ABORT_EVENT.is_set()
+        and not tool_error
+        and used_latexmk
+        and bool(steps)
+        and steps[-1].get("tool") == "latexmk"
+        and steps[-1].get("code") == 0
+        and not steps[-1].get("timedOut")
+    )
+    produced = newly_produced or up_to_date_reuse
+    pdf_unchanged = bool(up_to_date_reuse or (known_pdf_sha and after_sha256 == known_pdf_sha))
+
+    synctex_gz_b64 = None
+    if os.path.isfile(synctex_path):
+        try:
+            with open(synctex_path, "rb") as f:
+                synctex_gz_b64 = base64.b64encode(f.read()).decode("ascii")
+        except OSError:
+            pass
+
+    digest, fls_inputs = compute_inputs_digest(fls_path, real_ws, main_dir, overlay_dir, work_dir, out_dir, engine)
+
+    return {
+        "ok": True,
+        "produced": produced,
+        "newlyProduced": newly_produced,
+        "pdfB64": pdf_b64,
+        "pdfSha256": after_sha256,
+        "pdfUnchanged": pdf_unchanged,
+        "buildHash": build_hash,
+        "pdfSize": pdf_size,
+        "pdfMtime": pdf_mtime,
+        "synctexGzB64": synctex_gz_b64,
+        "logText": log_text,
+        "logTail": log_text[-LOG_TAIL_BYTES:],
+        "steps": steps,
+        "toolError": tool_error,
+        "missingEngine": missing_engine,
+        "tools": tools,
+        "tex": tool_info["tex"],
+        "usedLatexmk": used_latexmk,
+        "usedPreamble": bool(fmt),
+        "preambleFresh": bool(fmt and fmt.get("fresh")),
+        "preambleKey": fmt.get("key") if fmt else None,
+        "durationMs": int((time.time() - started) * 1000),
+        "flsInputs": fls_inputs,
+        "inputsDigest": digest,
+        "overlayDir": overlay_dir,
+        "workDir": work_dir,
+        "mainDir": main_dir,
+        "outDir": out_dir,
+        "realWs": real_ws,
+        "platform": sys.platform,
+    }
+
+
+def op_invalidate_preamble(req):
+    ws = req.get("workspaceRoot")
+    out_dir = req.get("outDir")
+    key = req.get("key")
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{16}", key):
+        return {"ok": False, "error": "invalid_key"}
+    if not isinstance(out_dir, str) or not out_dir or "\x00" in out_dir:
+        return {"ok": False, "error": "invalid_out_dir"}
+    real_out = os.path.realpath(out_dir)
+    cache_builds_root = os.path.realpath(os.path.expanduser("~/.cache/lumen-tex/remote-builds"))
+    in_cache = is_contained_dir_entry(cache_builds_root, real_out)
+    in_ws = bool(ws and os.path.isdir(ws) and is_contained_dir_entry(os.path.realpath(ws), real_out))
+    if not in_cache and not in_ws:
+        raise PathTraversalError("path_traversal_rejected")
+    os.makedirs(real_out, exist_ok=True)
+    fmt_name = f"ltxfmt-{key}"
+    meta_path = os.path.join(real_out, f"{fmt_name}.fmt.meta.json")
+    _atomic_write_text(meta_path, json.dumps({"key": key, "state": "failed"}))
+    return {"ok": True}
+
+
+def op_upload_pdf(req):
+    ws = req.get("workspaceRoot")
+    rel = req.get("rel")
+    content_b64 = req.get("contentB64") or ""
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    target = resolve_contained(real_ws, rel, allow_empty=False, allow_missing=True)
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    data = base64.b64decode(content_b64)
+    tmp_name = f".{os.path.basename(target)}.lumen-tex-upload.{os.getpid()}"
+    tmp_path = os.path.join(parent, tmp_name)
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return {"ok": True, "size": len(data)}
+
+
+# ------------------------------------------------------------------ scan_project
+
+
+def strip_comments(text):
+    return re.sub(r"(^|[^\\])%.*$", r"\1", text, flags=re.M)
+
+
+def group_at(text, open_idx):
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i]
+        if ch == "\n" and i + 1 < n and text[i + 1] == "\n":
+            return None
+        i += 1
+    return None
+
+
+def plain_title(title):
+    t = re.sub(r"\\(?:label|index|footnote|cite\w*)\s*\{[^}]*\}", "", title)
+    t = re.sub(r"\\[a-zA-Z@]+\*?\s*(?:\[[^\]]*\])?", "", t)
+    t = re.sub(r"[{}]", "", t)
+    t = t.replace("~", " ")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def line_at(text, idx):
+    return text.count("\n", 0, idx) + 1
+
+
+def label_context(text, idx):
+    before = text[max(0, idx - 3000) : idx]
+    last_heading = None
+    for m in SECTION_RE.finditer(before):
+        last_heading = m
+    stack = []
+    for m in re.finditer(r"\\(begin|end)\s*\{([^}]+)\}", before):
+        if m.group(1) == "begin":
+            stack.append((m.group(2), m.start()))
+        elif stack and stack[-1][0] == m.group(2):
+            stack.pop()
+    env = [e for e in stack if e[0] != "document"]
+    top_env = env[-1] if env else None
+    if last_heading and (not top_env or last_heading.start() > top_env[1]) and len(before) - last_heading.start() < 400:
+        t = group_at(before, last_heading.end() - 1)
+        if t is not None:
+            return f"{last_heading.group(1)}: {plain_title(t)}"
+    if top_env:
+        start = max(0, idx - 3000) + top_env[1]
+        close = text.find(f"\\end{{{top_env[0]}}}", idx)
+        body = text[start : idx + 1500 if close == -1 else close]
+        cap = re.search(r"\\caption\*?\s*(?:\[[^\]]*\])?\s*\{", body)
+        t = group_at(body, cap.end() - 1) if cap else None
+        return f"{top_env[0]}: {plain_title(t)}" if t else top_env[0]
+    line_start = text.rfind("\n", 0, idx) + 1
+    line_end = text.find("\n", idx)
+    line_slice = text[line_start:] if line_end == -1 else text[line_start:line_end]
+    return plain_title(line_slice)[:120]
+
+
+ACCENTS = {
+    "`": "\u0300",
+    "'": "\u0301",
+    "^": "\u0302",
+    "~": "\u0303",
+    "=": "\u0304",
+    "u": "\u0306",
+    ".": "\u0307",
+    '"': "\u0308",
+    "H": "\u030b",
+    "v": "\u030c",
+    "c": "\u0327",
+    "k": "\u0328",
+}
+LETTERS = {
+    "i": "ı",
+    "j": "ȷ",
+    "ss": "ß",
+    "o": "ø",
+    "O": "Ø",
+    "aa": "å",
+    "AA": "Å",
+    "ae": "æ",
+    "AE": "Æ",
+    "oe": "œ",
+    "OE": "Œ",
+    "l": "ł",
+    "L": "Ł",
+}
+
+
+def bib_text(val):
+    import unicodedata
+
+    val = re.sub(r"\\(ss|aa|AA|ae|AE|oe|OE|[ijoOlL])(?![A-Za-z])\s*(?:\{\})?", lambda m: LETTERS[m.group(1)], val)
+    val = re.sub(
+        r"""\\([`'^~=".]|[uHvck](?![A-Za-z]))\s*(?:\{\s*([A-Za-zıȷ])\s*\}|([A-Za-zıȷ]))""",
+        lambda m: unicodedata.normalize(
+            "NFC", f"{(m.group(2) or m.group(3)).replace('ı', 'i').replace('ȷ', 'j')}{ACCENTS[m.group(1)]}"
+        ),
+        val,
+    )
+    val = re.sub(r"\\([&%$#_])", r"\1", val)
+    val = re.sub(
+        r"\\([A-Za-z]+)\s*",
+        lambda m: m.group(1) if m.group(1) in ("TeX", "LaTeX", "BibTeX", "XeTeX", "LuaTeX") else "",
+        val,
+    )
+    val = re.sub(r"[{}]", "", val).replace("~", " ")
+    return re.sub(r"\s+", " ", val).strip()
+
+
+def bib_raw_field(val):
+    val = re.sub(r"\\([&%$#_~])", r"\1", val)
+    return re.sub(r"[{}]", "", val).strip()
+
+
+def extract_bib_field(body, name):
+    m = re.search(rf"(?:^|[,\s]){name}\s*=\s*", body, re.I)
+    if not m:
+        return None
+    i = m.end()
+    n = len(body)
+    while i < n and body[i].isspace():
+        i += 1
+    if i >= n:
+        return None
+    delim = body[i]
+    if delim == "{":
+        depth = 0
+        j = i
+        while j < n:
+            ch = body[j]
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return body[i + 1 : j]
+            j += 1
+        return body[i + 1 :]
+    if delim == '"':
+        depth = 0
+        j = i + 1
+        while j < n:
+            ch = body[j]
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}" and depth > 0:
+                depth -= 1
+            elif ch == '"' and depth == 0:
+                return body[i + 1 : j]
+            j += 1
+        return body[i + 1 :]
+    bm = re.match(r"([^,\s}]+)", body[i:])
+    return bm.group(1) if bm else None
+
+
+def read_bib(path, overlay_map):
+    text = overlay_map.get(path)
+    if text is None:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return None
+    entries = []
+    entry_re = re.compile(r"@(\w+)\s*[{(]\s*([^,\s{}]+)\s*,")
+    for m in entry_re.finditer(text):
+        etype = m.group(1).lower()
+        if etype in ("comment", "string", "preamble"):
+            continue
+        start = m.end()
+        chunk = text[start : start + 16384]
+        nxt = re.search(r"\n\s*@\w+\s*[{(]", chunk)
+        body = chunk if not nxt else chunk[: nxt.start()]
+
+        def field(name):
+            val = extract_bib_field(body, name)
+            return bib_text(val) if val is not None else ""
+
+        def raw_field(name):
+            val = extract_bib_field(body, name)
+            return bib_raw_field(val) if val is not None else ""
+
+        doi = re.sub(r"^doi:\s*", "", re.sub(r"^https?://(?:dx\.)?doi\.org/", "", raw_field("doi"), flags=re.I), flags=re.I).strip()
+        url = raw_field("url")
+        eprint = raw_field("eprint") or raw_field("arxiv") or raw_field("arxivid")
+        arch = raw_field("archiveprefix")
+        etype_f = raw_field("eprinttype")
+        arxiv = ""
+        if eprint and (re.search(r"arxiv", arch, re.I) or re.search(r"arxiv", etype_f, re.I) or re.match(r"^(?:\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v\d+)?$", eprint, re.I)):
+            arxiv = re.sub(r"^arXiv:\s*", "", eprint, flags=re.I).strip()
+        else:
+            um = re.search(r"arxiv\.org/(?:abs|pdf|html)/([A-Za-z-]+/\d{7}(?:v\d+)?|\d{4}\.\d{4,5}(?:v\d+)?)", url, re.I)
+            if um:
+                arxiv = um.group(1)
+            else:
+                dm = re.match(r"^10\.48550/arXiv\.([A-Za-z-]+/\d{7}(?:v\d+)?|\d{4}\.\d{4,5}(?:v\d+)?)$", doi, re.I)
+                if dm:
+                    arxiv = dm.group(1)
+        abstract = field("abstract")
+        line = line_at(text, m.start())
+        ent = {
+            "key": m.group(2),
+            "type": etype,
+            "title": field("title"),
+            "author": field("author"),
+            "year": field("year") or field("date")[:4],
+            "venue": field("journal")
+            or field("journaltitle")
+            or field("booktitle")
+            or field("publisher")
+            or field("school")
+            or field("institution")
+            or field("howpublished"),
+            "file": path,
+            "line": line,
+        }
+        if doi:
+            ent["doi"] = doi
+        if arxiv:
+            ent["arxiv"] = arxiv
+        if url:
+            ent["url"] = url
+        if abstract:
+            ent["abstract"] = abstract
+        entries.append(ent)
+    return entries
+
+
+def list_project_files_for_scan(main_dir, real_ws):
+    tex = []
+    images = []
+    bib = []
+    queue = [(main_dir, 0)]
+    seen = 0
+    while queue and seen < MAX_LIST_FILES:
+        cur_dir, depth = queue.pop(0)
+        try:
+            entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            seen += 1
+            name = entry.name
+            if name.startswith(".") or name in SKIP_DIRS or is_excluded_name(name):
+                continue
+            full = os.path.join(cur_dir, name)
+            if not is_contained_dir_entry(real_ws, full):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=True):
+                    if depth < 4:
+                        queue.append((full, depth + 1))
+                    continue
+            except OSError:
+                continue
+            rel = os.path.relpath(full, main_dir).replace(os.sep, "/")
+            ext = os.path.splitext(name)[1].lower()
+            if ext == ".tex":
+                tex.append(re.sub(r"\.tex$", "", rel, flags=re.I))
+            elif ext == ".bib":
+                bib.append(rel)
+            elif ext in IMAGE_EXTS:
+                images.append(rel)
+    return {"tex": tex, "images": images, "bib": bib}
+
+
+def read_aux(out_dir):
+    labels = {}
+    cites = {}
+    if not out_dir or not os.path.isdir(out_dir):
+        return labels, cites
+    queue = [(out_dir, 0)]
+    while queue:
+        cur_dir, depth = queue.pop(0)
+        try:
+            entries = os.scandir(cur_dir)
+        except OSError:
+            continue
+        for entry in entries:
+            full = os.path.join(cur_dir, entry.name)
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if depth < 4:
+                        queue.append((full, depth + 1))
+                    continue
+            except OSError:
+                continue
+            if not entry.name.endswith(".aux"):
+                continue
+            try:
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            for m in re.finditer(r"\\newlabel\{([^}]+)\}\{\{((?:[^{}]|\{[^{}]*\})*)\}\{((?:[^{}]|\{[^{}]*\})*)\}", text):
+                if m.group(1).endswith("@cref"):
+                    continue
+                labels[m.group(1)] = {"number": plain_title(m.group(2)) or None, "page": plain_title(m.group(3)) or None}
+            for m in re.finditer(r"\\bibcite\{([^}]+)\}\{(\{?)([^{}]*)", text):
+                cites[m.group(1)] = m.group(3)
+    return labels, cites
+
+
+def count_words_snippet(text):
+    body = strip_comments(text)
+    body = re.sub(r"\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\$[^$]*\$|\\\([\s\S]*?\\\)", " ", body)
+    body = re.sub(
+        r"\\begin\{(equation|align|gather|multline|eqnarray|displaymath|math|verbatim|lstlisting|minted|tikzpicture)\*?\}[\s\S]*?\\end\{\1\*?\}",
+        " ",
+        body,
+    )
+    body = re.sub(
+        r"\\(?:label|ref|eqref|cref|Cref|cite\w*|includegraphics|input|include|bibliography\w*|usepackage|documentclass|begin|end|vspace|hspace|newcommand|renewcommand|setlength|addcontentsline)\*?\s*(?:\[[^\]]*\])*\s*(?:\{[^}]*\})*",
+        " ",
+        body,
+    )
+    body = re.sub(r"\\[a-zA-Z@]+\*?", " ", body)
+    body = re.sub(r"[{}[\]&~\\#^_]", " ", body)
+    return len(re.findall(r"[^\W_](?:[^\W_]|['’-])*", body, re.UNICODE))
+
+
+def count_words(texts):
+    words = 0
+    for text in texts:
+        body = strip_comments(text)
+        start = body.find("\\begin{document}")
+        if start >= 0:
+            body = body[start + 16 :]
+        end = body.find("\\end{document}")
+        if end >= 0:
+            body = body[:end]
+        words += count_words_snippet(body)
+    return words
+
+
+VENUE_SEEDS = [
+    (re.compile(r"^icml(?:20\d{2})?$", re.I), {"venue": "ICML", "unit": "pages", "limit": 8, "cameraReadyBonus": 1}),
+    (re.compile(r"^neurips(?:_?20\d{2})?$", re.I), {"venue": "NeurIPS", "unit": "pages", "limit": 9}),
+    (re.compile(r"^iclr(?:20\d{2})?(?:_conference)?$", re.I), {"venue": "ICLR", "unit": "pages", "limit": 9}),
+    (re.compile(r"^cvpr$", re.I), {"venue": "CVPR", "unit": "pages", "limit": 8}),
+    (re.compile(r"^iccv$", re.I), {"venue": "ICCV", "unit": "pages", "limit": 8}),
+    (re.compile(r"^eccv$", re.I), {"venue": "ECCV", "unit": "pages", "limit": 14}),
+    (re.compile(r"^acl(?:_latex|20\d{2})?$", re.I), {"venue": "ACL", "unit": "pages", "limit": 8}),
+    (re.compile(r"^emnlp(?:20\d{2})?$", re.I), {"venue": "EMNLP", "unit": "pages", "limit": 8}),
+    (re.compile(r"^naacl(?:20\d{2})?$", re.I), {"venue": "NAACL", "unit": "pages", "limit": 8}),
+    (re.compile(r"^eacl(?:20\d{2})?$", re.I), {"venue": "EACL", "unit": "pages", "limit": 8}),
+    (re.compile(r"^aaai(?:20\d{2}|\d{2})?$", re.I), {"venue": "AAAI", "unit": "pages", "limit": 7, "cameraReadyBonus": 1}),
+    (re.compile(r"^nature(?:mag)?$", re.I), {"venue": "Nature", "unit": "words", "limit": 3000, "abstractLimit": 150}),
+    (re.compile(r"^revtex(?:4-[12])?$", re.I), {"venue": "Physical Review", "unit": "words", "limit": 3750}),
+]
+
+
+def detect_venue_budget(raw_main, doc_class, packages):
+    class_match = None
+    source = "class"
+    if doc_class:
+        key = re.sub(r"\.cls$", "", doc_class.strip().lower())
+        for pat, cfg in VENUE_SEEDS:
+            if pat.match(key):
+                class_match = cfg
+                source = "class"
+                break
+    if not class_match:
+        for pkg in packages:
+            key = re.sub(r"\.sty$", "", pkg.strip().lower())
+            for pat, cfg in VENUE_SEEDS:
+                if pat.match(key):
+                    class_match = cfg
+                    source = "package"
+                    break
+            if class_match:
+                break
+    m = re.search(r"^\s*%\s*!\s*LUMEN\s+budget\s*=\s*(\d+(?:\.\d+)?)\s*(pages?|words?|pp|p|w)\b", raw_main, re.I | re.M)
+    if m:
+        limit = float(m.group(1))
+        if limit.is_integer():
+            limit = int(limit)
+        unit = "words" if m.group(2).lower().startswith("w") else "pages"
+        res = {"venue": class_match["venue"] if class_match else "custom", "unit": unit, "limit": limit, "source": "magic"}
+        if class_match and "abstractLimit" in class_match:
+            res["abstractLimit"] = class_match["abstractLimit"]
+        if class_match and "cameraReadyBonus" in class_match:
+            res["cameraReadyBonus"] = class_match["cameraReadyBonus"]
+        return res
+    return {**class_match, "source": source} if class_match else None
+
+
+def extract_author_names(text):
+    names = []
+    for m in re.finditer(r"\\author\s*(?:\[[^\]]*\])?\s*\{", text):
+        content = group_at(text, m.end() - 1)
+        if not content:
+            continue
+        # Strip nested \thanks{...}, \footnote{...}, \affil{...}, \email{...}, \inst{...}
+        cleaned = re.sub(r"\\(?:thanks|footnote|affil|affiliation|email|orcidlink|inst)\s*(?:\[[^\]]*\])?\s*\{(?:[^{}]|\{[^{}]*\})*\}", "", content)
+        cleaned = re.sub(r"\$\^\{?[^}$]*\}?\$", "", cleaned)
+        cleaned = re.sub(r"\\(?:textbf|textit|emph|textsuperscript|IEEEauthorblockN|IEEEauthorblockA)\s*\{([^}]*)\}", r"\1", cleaned)
+        for part in re.split(r"\\and\b|\\\\|,", cleaned):
+            p = plain_title(part).strip()
+            if p and len(p) >= 2 and not re.match(r"^(?:and|or)$", p, re.I):
+                names.append(p)
+    return names
+
+
+LAYOUT_WRAPPERS = {
+    "center",
+    "centering",
+    "flushleft",
+    "flushright",
+    "minipage",
+    "adjustbox",
+    "tabular",
+    "tabular*",
+    "tabularx",
+    "array",
+    "footnotesize",
+    "small",
+    "large",
+    "normalsize",
+    "sloppypar",
+}
+FIGURE_FLOATS = {"figure", "figure*", "wrapfigure", "SCfigure"}
+
+
+def _group_at_multiline(text, open_idx, max_len=8192):
+    depth = 0
+    limit = min(len(text), open_idx + max_len)
+    i = open_idx
+    while i < limit:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i]
+        i += 1
+    return None
+
+
+def _clean_caption_prose(prose):
+    out = re.sub(r"\\(?:label|index)\s*\{[^}]*\}", "", prose)
+    for _ in range(3):
+        nxt = re.sub(
+            r"\\(?:textbf|textit|emph|textrm|textsf|texttt|underline|textsc|textnormal|mbox)\s*\{([^{}]*)\}",
+            r"\1",
+            out,
+        )
+        if nxt == out:
+            break
+        out = nxt
+    out = re.sub(
+        r"\\(?:protect|centering|raggedright|raggedleft|smallskip|medskip|bigskip|newline)\b\s*", " ", out
+    )
+    out = re.sub(r"\\(?:cite\w*|ref|eqref|autoref|cref|Cref)\*?\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}", r"[\1]", out)
+    out = re.sub(r"\\\\\s*(?:\[[^\]]*\])?", " ", out)
+    out = out.replace("~", " ").replace("\\ ", " ")
+    out = re.sub(r"\\([&%#_])", r"\1", out)
+    out = re.sub(r"[{}]", "", out)
+    return re.sub(r"\s+", " ", out)
+
+
+def _clean_caption_text(raw):
+    without_comments = strip_comments(raw)
+    parts = []
+    math_re = re.compile(r"\$\$[\s\S]*?\$\$|\$[^$]*\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]")
+    last = 0
+    for m in math_re.finditer(without_comments):
+        if m.start() > last:
+            parts.append(_clean_caption_prose(without_comments[last : m.start()]))
+        parts.append(re.sub(r"\s+", " ", m.group(0)))
+        last = m.end()
+    if last < len(without_comments):
+        parts.append(_clean_caption_prose(without_comments[last:]))
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+def _collect_env_spans(text):
+    stack = []
+    spans = []
+    for m in re.finditer(r"\\(begin|end)\s*\{([^}]+)\}", text):
+        kind = m.group(1)
+        name = m.group(2).strip()
+        if name == "document":
+            continue
+        if kind == "begin":
+            stack.append((name, m.start(), line_at(text, m.start())))
+        else:
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i][0] == name:
+                    env_name, start_idx, start_line = stack.pop(i)
+                    spans.append({
+                        "name": env_name,
+                        "startIdx": start_idx,
+                        "endIdx": m.end(),
+                        "startLine": start_line,
+                        "endLine": line_at(text, m.start()),
+                    })
+                    break
+    end_line = line_at(text, len(text))
+    for env_name, start_idx, start_line in stack:
+        spans.append({
+            "name": env_name,
+            "startIdx": start_idx,
+            "endIdx": len(text),
+            "startLine": start_line,
+            "endLine": end_line,
+        })
+    return spans
+
+
+def _extract_label_float_meta(text, idx, spans):
+    enclosing = sorted([s for s in spans if s["startIdx"] <= idx <= s["endIdx"]], key=lambda s: -s["startIdx"])
+    non_wrappers = [s for s in enclosing if s["name"] not in LAYOUT_WRAPPERS]
+    chosen = non_wrappers[0] if non_wrappers else (enclosing[0] if enclosing else None)
+    if not chosen:
+        return None
+    if chosen["name"] == "tikzpicture":
+        outer_fig = next((s for s in non_wrappers[1:] if s["name"] in FIGURE_FLOATS), None)
+        if outer_fig:
+            chosen = outer_fig
+    body = text[chosen["startIdx"] : chosen["endIdx"]]
+    cap_m = re.search(r"\\caption\*?\s*(?:\[[^\]]*\])?\s*\{", body)
+    caption = None
+    if cap_m:
+        raw_cap = _group_at_multiline(body, cap_m.end() - 1)
+        if raw_cap is not None:
+            cleaned = _clean_caption_text(raw_cap)
+            if cleaned:
+                caption = cleaned
+    graphics = []
+    seen_graphics = set()
+    for gm in re.finditer(r"\\(?:includegraphics|includesvg)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", body):
+        ref = gm.group(1).strip()
+        if not ref or re.search(r"#\d", ref) or ref in seen_graphics:
+            continue
+        seen_graphics.add(ref)
+        graphics.append(ref)
+    return {
+        "env": chosen["name"],
+        "envStartLine": chosen["startLine"],
+        "envEndLine": chosen["endLine"],
+        "caption": caption,
+        "graphics": graphics,
+    }
+
+
+def op_scan_project(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    main_tex_rel = req.get("mainTexRel")
+    main_path = resolve_contained(real_ws, main_tex_rel, allow_empty=False, allow_missing=False)
+    main_dir = os.path.dirname(main_path)
+    main_dir_rel = posixpath.normpath(os.path.relpath(main_dir, real_ws).replace(os.sep, "/"))
+
+    host_key = str(req.get("hostKey") or "ssh")
+    build_key_src = f"{host_key}\x00{real_ws}/{posixpath.normpath(main_tex_rel.replace(os.sep, '/'))}"
+    build_hash = hashlib.sha256(build_key_src.encode("utf-8")).hexdigest()[:16]
+    cache_base = os.path.expanduser(f"~/.cache/lumen-tex/remote-builds/{build_hash}")
+    out_dir_rel = (req.get("outDirRel") or "").strip()
+    if out_dir_rel:
+        if not is_safe_rel(out_dir_rel, allow_empty=True):
+            raise PathTraversalError("path_traversal_rejected")
+        combined_rel = posixpath.normpath(posixpath.join(main_dir_rel, out_dir_rel.replace("\\", "/")))
+        out_dir = resolve_contained(real_ws, combined_rel, allow_empty=True, allow_missing=True)
+    else:
+        out_dir = os.path.join(cache_base, "out")
+
+    overlay_map = {}
+    for ov in req.get("overlays") or []:
+        ov_path = resolve_contained(real_ws, ov.get("rel"), allow_empty=False, allow_missing=True)
+        overlay_map[ov_path] = base64.b64decode(ov.get("contentB64") or "").decode("utf-8", errors="replace")
+
+    def read_text(p):
+        if p in overlay_map:
+            return overlay_map[p]
+        if not is_contained_dir_entry(real_ws, p):
+            return None
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    outline = []
+    labels = []
+    commands = {}
+    environments = {}
+    packages = set()
+    bib_files = []
+    bib_files_seen = set()
+    visited = []
+    visited_set = set()
+    texts = []
+    file_texts = {}
+    bib_items = []
+    author_names = []
+    has_thanks = False
+    beamer_notes = []
+    slide_counter = [0]
+    body_end_location = [None]
+    abstract_words = [0]
+    body_words = [0]
+    seen_body_end = [False]
+
+    def resolve_tex(base, name):
+        cand = os.path.normpath(os.path.join(base, name.strip()))
+        return cand if os.path.splitext(cand)[1] else f"{cand}.tex"
+
+    BODY_END_RE = re.compile(
+        r"\\(?:bibliography\s*\{|printbibliography\b|appendix\b|begin\s*\{thebibliography\}|section\*?\s*\{References\})"
+    )
+
+    def walk(file_path, depth, base):
+        if file_path in visited_set or len(visited_set) >= 200 or depth > 12:
+            return
+        if not is_contained_dir_entry(real_ws, file_path) and file_path not in overlay_map:
+            return
+        visited_set.add(file_path)
+        visited.append(file_path)
+        raw = read_text(file_path)
+        if raw is None:
+            return
+        texts.append(raw)
+        file_texts[file_path] = raw
+        text = strip_comments(raw)
+        rel_file = os.path.relpath(file_path, main_dir).replace(os.sep, "/")
+
+        # Abstract words
+        for am in re.finditer(r"\\begin\{abstract\}([\s\S]*?)\\end\{abstract\}", text):
+            abstract_words[0] += count_words_snippet(am.group(1))
+
+        # Body end & body words
+        if not seen_body_end[0]:
+            btext = text
+            bstart = btext.find("\\begin{document}")
+            if bstart >= 0:
+                btext = btext[bstart + 16 :]
+            btext = re.sub(r"\\begin\{abstract\}[\s\S]*?\\end\{abstract\}", " ", btext)
+            bend_m = BODY_END_RE.search(text)
+            if bend_m:
+                seen_body_end[0] = True
+                body_end_location[0] = {
+                    "file": file_path,
+                    "rel": rel_file,
+                    "line": line_at(text, bend_m.start()),
+                }
+                cutoff = text[: bend_m.start()]
+                cstart = cutoff.find("\\begin{document}")
+                if cstart >= 0:
+                    cutoff = cutoff[cstart + 16 :]
+                cutoff = re.sub(r"\\begin\{abstract\}[\s\S]*?\\end\{abstract\}", " ", cutoff)
+                body_words[0] += count_words_snippet(cutoff)
+            else:
+                bend_doc = btext.find("\\end{document}")
+                if bend_doc >= 0:
+                    btext = btext[:bend_doc]
+                body_words[0] += count_words_snippet(btext)
+
+        # Author names & thanks
+        author_names.extend(extract_author_names(text))
+        if re.search(r"\\thanks\b|\\begin\{acks\}|\\section\*?\{Acknowledg(?:e)?ments?\}", text, re.I):
+            nonlocal has_thanks
+            has_thanks = True
+
+        # Beamer frames & notes
+        for bm in re.finditer(r"(\\begin\{frame\}|\\frame(?:\s*\[[^\]]*\])?\s*\{|\\note(?:\s*\[[^\]]*\])?\s*\{)", text):
+            tok = bm.group(1)
+            if tok.startswith("\\note"):
+                note_text = group_at(text, bm.end() - 1)
+                if note_text is not None:
+                    nt = re.sub(r"\\item\b", "- ", note_text)
+                    nt = re.sub(r"[{}]", "", nt)
+                    nt = re.sub(r"\s+", " ", nt).strip()
+                    if nt:
+                        beamer_notes.append({
+                            "slide": max(1, slide_counter[0]),
+                            "line": line_at(text, bm.start()),
+                            "rel": rel_file,
+                            "text": nt,
+                        })
+            else:
+                slide_counter[0] += 1
+
+        events = []
+        for m in SECTION_RE.finditer(text):
+            events.append((m.start(), "section", m))
+        for m in INCLUDE_RE.finditer(text):
+            events.append((m.start(), "include", m))
+        for m in IMPORT_RE.finditer(text):
+            events.append((m.start(), "import", m))
+        events.sort(key=lambda e: e[0])
+        for idx, kind, m in events:
+            if kind == "section":
+                title = group_at(text, m.end() - 1)
+                if title is None or re.search(r"#\d", title):
+                    continue
+                outline.append(
+                    {
+                        "level": SECTION_LEVELS[m.group(1)],
+                        "kind": m.group(1),
+                        "title": plain_title(title) or "(untitled)",
+                        "file": file_path,
+                        "rel": rel_file,
+                        "line": line_at(text, idx),
+                    }
+                )
+            elif kind == "include":
+                for name in m.group(2).split(","):
+                    walk(resolve_tex(base, name), depth + 1, base)
+            else:
+                imp_dir = os.path.normpath(os.path.join(os.path.dirname(file_path), m.group(1)))
+                walk(resolve_tex(imp_dir, m.group(2)), depth + 1, imp_dir)
+
+        env_spans = _collect_env_spans(text)
+        for m in LABEL_RE.finditer(text):
+            lbl_entry = {
+                "name": m.group(1).strip(),
+                "file": file_path,
+                "rel": rel_file,
+                "line": line_at(text, m.start()),
+                "context": label_context(text, m.start()),
+            }
+            float_meta = _extract_label_float_meta(text, m.start(), env_spans)
+            if float_meta:
+                lbl_entry.update(float_meta)
+            labels.append(lbl_entry)
+        for m in BIBITEM_RE.finditer(text):
+            bib_items.append(
+                {
+                    "key": m.group(1).strip(),
+                    "type": "bibitem",
+                    "title": "",
+                    "author": "",
+                    "year": "",
+                    "venue": "",
+                    "file": file_path,
+                    "line": line_at(text, m.start()),
+                }
+            )
+        for m in NEWCOMMAND_RE.finditer(text):
+            commands[m.group(1)] = {"name": m.group(1), "args": int(m.group(2) or 0), "file": file_path}
+        for m in DEF_RE.finditer(text):
+            if m.group(1) not in commands:
+                commands[m.group(1)] = {"name": m.group(1), "args": 0, "file": file_path}
+        for m in MATHOP_RE.finditer(text):
+            commands[m.group(1)] = {"name": m.group(1), "args": 0, "file": file_path}
+        for m in NEWENV_RE.finditer(text):
+            n = m.group(1).strip()
+            environments[n] = {"name": n, "args": int(m.group(2) or 0)}
+        for m in NEWTHEOREM_RE.finditer(text):
+            n = m.group(1).strip()
+            environments[n] = {"name": n, "args": 0}
+        for m in USEPACKAGE_RE.finditer(text):
+            for n in m.group(1).split(","):
+                if n.strip():
+                    packages.add(n.strip())
+        for m in BIBLIOGRAPHY_RE.finditer(text):
+            for n in m.group(1).split(","):
+                b = os.path.normpath(os.path.join(main_dir, n.strip()))
+                b = b if os.path.splitext(b)[1] else f"{b}.bib"
+                if b not in bib_files_seen:
+                    bib_files_seen.add(b)
+                    bib_files.append(b)
+        for m in ADDBIB_RE.finditer(text):
+            b = os.path.normpath(os.path.join(main_dir, m.group(1).strip()))
+            if b not in bib_files_seen:
+                bib_files_seen.add(b)
+                bib_files.append(b)
+
+    walk(main_path, 0, main_dir)
+    files = list_project_files_for_scan(main_dir, real_ws)
+    own_pdf = f"{os.path.splitext(os.path.basename(main_path))[0]}.pdf"
+    files["images"] = [f for f in files["images"] if f != own_pdf]
+    if not bib_files:
+        for f in files["bib"]:
+            b = os.path.join(main_dir, f)
+            if b not in bib_files_seen:
+                bib_files_seen.add(b)
+                bib_files.append(b)
+
+    citations = []
+    bib_found = 0
+    for b in bib_files:
+        if not is_contained_dir_entry(real_ws, b) and b not in overlay_map:
+            continue
+        entries = read_bib(b, overlay_map)
+        if entries is not None:
+            bib_found += 1
+            citations.extend(entries)
+    citations.extend(bib_items)
+
+    aux_labels, aux_cites = read_aux(out_dir)
+    for lbl in labels:
+        if lbl["name"] in aux_labels:
+            lbl.update(aux_labels[lbl["name"]])
+    for c in citations:
+        if c["key"] in aux_cites:
+            c["number"] = aux_cites[c["key"]]
+
+    # Compute OutlineEntry.endLine and OutlineEntry.words per file
+    by_file = {}
+    for idx, entry in enumerate(outline):
+        by_file.setdefault(entry["file"], []).append(idx)
+    for fp, indices in by_file.items():
+        raw = file_texts.get(fp, "")
+        lines = raw.splitlines()
+        total_lines = max(1, len(lines))
+        for j, idx in enumerate(indices):
+            start_line = outline[idx]["line"]
+            if j + 1 < len(indices):
+                end_line = max(start_line, outline[indices[j + 1]]["line"] - 1)
+            else:
+                end_line = total_lines
+            outline[idx]["endLine"] = end_line
+            slice_text = "\n".join(lines[start_line - 1 : end_line])
+            outline[idx]["words"] = count_words_snippet(slice_text)
+
+    raw_main = file_texts.get(main_path, "")
+    clean_main = strip_comments(raw_main)
+    dc_m = re.search(r"\\documentclass\s*(?:\[([^\]]*)\])?\s*\{([^}]+)\}", clean_main)
+    doc_class = dc_m.group(2).strip() if dc_m else None
+    doc_class_opts = [o.strip() for o in dc_m.group(1).split(",") if o.strip()] if (dc_m and dc_m.group(1)) else []
+    sorted_packages = sorted(packages)
+    venue_budget = detect_venue_budget(raw_main, doc_class, sorted_packages)
+
+    ws_norm = posixpath.normpath(ws.replace(os.sep, "/"))
+
+    def to_ws_path(p):
+        if real_ws != ws_norm and (p == real_ws or p.startswith(real_ws + os.sep)):
+            rel = os.path.relpath(p, real_ws).replace(os.sep, "/")
+            return ws_norm if rel == "." else posixpath.join(ws_norm, rel)
+        return p.replace(os.sep, "/")
+
+    for item in outline:
+        item["file"] = to_ws_path(item["file"])
+    for lbl in labels:
+        lbl["file"] = to_ws_path(lbl["file"])
+    if body_end_location[0]:
+        body_end_location[0]["file"] = to_ws_path(body_end_location[0]["file"])
+    cmds_out = [{**c, "file": to_ws_path(c["file"])} for c in commands.values()]
+    sources_out = [to_ws_path(s) for s in visited]
+
+    dedup_authors = []
+    seen_authors = set()
+    for a in author_names:
+        if a not in seen_authors:
+            seen_authors.add(a)
+            dedup_authors.append(a)
+
+    return {
+        "ok": True,
+        "project": {
+            "outline": outline,
+            "labels": labels,
+            "commands": cmds_out,
+            "environments": list(environments.values()),
+            "packages": sorted_packages,
+            "citations": citations,
+            "citationSources": bib_found + (1 if bib_items else 0),
+            "files": files,
+            "sources": sources_out,
+            "words": count_words(texts),
+            "documentClass": doc_class,
+            "documentClassOptions": doc_class_opts,
+            "venueBudget": venue_budget,
+            "bodyWordCount": body_words[0],
+            "abstractWordCount": abstract_words[0],
+            "bodyEndLocation": body_end_location[0],
+            "beamerNotes": beamer_notes,
+            "authorNames": dedup_authors,
+            "hasThanks": has_thanks,
+        },
+    }
+
+
+# ------------------------------------------------------------------ Phase 2: project files, images, pictures, git
+
+
+def categorize_file(name):
+    ext = os.path.splitext(name)[1].lower()
+    if ext in TEX_EXTS:
+        return "tex", True
+    if ext in BIB_EXTS:
+        return "bib", True
+    if ext in STYLE_EXTS:
+        return "style", True
+    if ext.lstrip(".") in IMAGE_EXTS_ORDER or ext == ".eps":
+        return "image", False
+    return "other", False
+
+
+def op_list_files(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    files = []
+    queue = [(real_ws, "", 0)]
+    seen = 0
+    while queue and seen < 5000 and len(files) < 1500:
+        cur_dir, rel_dir, depth = queue.pop(0)
+        try:
+            entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            seen += 1
+            if seen > 5000:
+                break
+            name = entry.name
+            if name.startswith(".") or name in SKIP_DIRS:
+                continue
+            full = os.path.join(cur_dir, name)
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if is_sensitive_rel(rel, allow_review_sidecar=False):
+                continue
+            if not is_contained_dir_entry(real_ws, full):
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=True)
+                is_file = entry.is_file(follow_symlinks=True)
+            except OSError:
+                continue
+            if is_dir:
+                if depth < 8:
+                    queue.append((full, rel, depth + 1))
+                continue
+            if not is_file:
+                continue
+            category, editable = categorize_file(name)
+            ext = os.path.splitext(name)[1].lower()
+            if not editable and category == "other" and ext not in (".txt", ".md", ".csv", ".json", ".yaml", ".yml"):
+                continue
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            files.append(
+                {
+                    "rel": rel,
+                    "name": name,
+                    "category": category,
+                    "size": st.st_size,
+                    "mtimeMs": st.st_mtime * 1000.0,
+                    "editable": editable,
+                }
+            )
+    order = {"tex": 0, "bib": 1, "style": 2, "image": 3, "other": 4}
+    files.sort(key=lambda item: (order.get(item["category"], 9), item["rel"]))
+    return {"ok": True, "files": files}
+
+
+def _is_canonical_sensitive_target(real_ws, target, allow_review_sidecar=True):
+    real_rel = os.path.relpath(target, real_ws).replace(os.sep, "/")
+    if is_sensitive_rel(real_rel, allow_review_sidecar=allow_review_sidecar):
+        return True
+    if is_review_sidecar_path(real_rel) and not (allow_review_sidecar and real_rel == ".lumen-review.json"):
+        return True
+    return False
+
+
+def op_read_file(req):
+    ws = req.get("workspaceRoot")
+    rel = req.get("rel")
+    allow_missing = bool(req.get("allowMissing", False))
+    max_bytes = int(req.get("maxBytes") or MAX_TEX_BYTES)
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    if not is_safe_rel(rel, allow_empty=False):
+        raise PathTraversalError("path_traversal_rejected")
+    rel_clean = rel.replace("\\", "/")
+    if is_sensitive_rel(rel_clean, allow_review_sidecar=True) or (
+        is_review_sidecar_path(rel_clean) and rel_clean != ".lumen-review.json"
+    ):
+        return {"ok": False, "error": "path_traversal_rejected"}
+    real_ws = os.path.realpath(ws)
+    target = resolve_contained(real_ws, rel_clean, allow_empty=False, allow_missing=allow_missing)
+    if _is_canonical_sensitive_target(real_ws, target, allow_review_sidecar=True):
+        return {"ok": False, "error": "path_traversal_rejected"}
+    if not os.path.isfile(target):
+        if allow_missing:
+            return {"ok": True, "found": False, "rel": rel_clean}
+        return {"ok": False, "error": f"file not found: {rel_clean}"}
+    st = os.stat(target)
+    if st.st_size > max_bytes:
+        return {"ok": False, "error": "file_too_large"}
+    with open(target, "rb") as f:
+        raw = f.read()
+    if b"\x00" in raw:
+        return {"ok": False, "error": "binary_file_rejected"}
+    return {
+        "ok": True,
+        "found": True,
+        "rel": rel_clean,
+        "text": raw.decode("utf-8"),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": len(raw),
+        "mtimeMs": st.st_mtime * 1000.0,
+    }
+
+
+def op_read_files(req):
+    ws = req.get("workspaceRoot")
+    rels = req.get("rels") or []
+    max_bytes = int(req.get("maxBytes") or MAX_TEX_BYTES)
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    files = {}
+    for rel in rels[:500]:
+        if not isinstance(rel, str) or not is_safe_rel(rel, allow_empty=False):
+            continue
+        rel_clean = rel.replace("\\", "/")
+        if is_sensitive_rel(rel_clean, allow_review_sidecar=True) or (
+            is_review_sidecar_path(rel_clean) and rel_clean != ".lumen-review.json"
+        ):
+            files[rel] = None
+            continue
+        try:
+            target = resolve_contained(real_ws, rel_clean, allow_empty=False, allow_missing=False)
+        except PathTraversalError:
+            files[rel] = None
+            continue
+        if _is_canonical_sensitive_target(real_ws, target, allow_review_sidecar=True):
+            files[rel] = None
+            continue
+        if not os.path.isfile(target):
+            files[rel] = None
+            continue
+        try:
+            st = os.stat(target)
+            if st.st_size > max_bytes:
+                files[rel] = None
+                continue
+            with open(target, "rb") as f:
+                raw = f.read()
+            if b"\x00" in raw:
+                files[rel] = None
+                continue
+            files[rel] = raw.decode("utf-8", errors="replace")
+        except OSError:
+            files[rel] = None
+    return {"ok": True, "files": files}
+
+
+def op_write_file(req):
+    ws = req.get("workspaceRoot")
+    rel = req.get("rel")
+    text = req.get("text")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    if not is_safe_rel(rel, allow_empty=False) or not isinstance(text, str):
+        raise PathTraversalError("path_traversal_rejected")
+    rel_clean = rel.replace("\\", "/")
+    if is_sensitive_rel(rel_clean, allow_review_sidecar=True) or (
+        is_review_sidecar_path(rel_clean) and rel_clean != ".lumen-review.json"
+    ):
+        return {"ok": False, "error": "path_traversal_rejected"}
+    raw = text.encode("utf-8")
+    if len(raw) > MAX_TEX_BYTES:
+        return {"ok": False, "error": "file_too_large"}
+    if b"\x00" in raw:
+        return {"ok": False, "error": "binary_file_rejected"}
+    real_ws = os.path.realpath(ws)
+    target = resolve_contained(real_ws, rel_clean, allow_empty=False, allow_missing=True)
+    if _is_canonical_sensitive_target(real_ws, target, allow_review_sidecar=True):
+        return {"ok": False, "error": "path_traversal_rejected"}
+    if "baseSha256" in req:
+        expected = req.get("baseSha256")
+        current_sha = None
+        if os.path.exists(target):
+            if not os.path.isfile(target):
+                return {"ok": False, "error": "not_a_file"}
+            with open(target, "rb") as cur_f:
+                current_sha = hashlib.sha256(cur_f.read()).hexdigest()
+        if current_sha != expected:
+            return {"ok": False, "conflict": True, "sha256": current_sha or ""}
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = os.path.join(parent, f".{os.path.basename(target)}.lumen-tex-write.{os.getpid()}")
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    st = os.stat(target)
+    return {
+        "ok": True,
+        "rel": rel_clean,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": len(raw),
+        "mtimeMs": st.st_mtime * 1000.0,
+    }
+
+
+def find_image_contained(real_ws, tex_dir, ref, graphics_path):
+    if not isinstance(ref, str) or not ref or "\x00" in ref:
+        return None
+    folders = [tex_dir]
+    for gp in (graphics_path or [])[:32]:
+        if isinstance(gp, str) and gp and "\x00" not in gp:
+            folders.append(os.path.normpath(os.path.join(tex_dir, gp)))
+    ext = os.path.splitext(ref)[1].lstrip(".").lower()
+    if ext in IMAGE_MIME:
+        names = [ref]
+    else:
+        names = [f"{ref}.{e}" for e in IMAGE_EXTS_ORDER] + [f"{ref}.{e.upper()}" for e in IMAGE_EXTS_ORDER]
+    for folder in folders:
+        for name in names:
+            cand = os.path.normpath(os.path.join(folder, name))
+            if not is_contained_dir_entry(real_ws, cand):
+                continue
+            real_file = os.path.realpath(cand)
+            fext = os.path.splitext(real_file)[1].lstrip(".").lower()
+            if fext not in IMAGE_MIME or not os.path.isfile(real_file):
+                continue
+            try:
+                st = os.stat(real_file)
+            except OSError:
+                continue
+            if st.st_size > MAX_IMAGE_BYTES:
+                continue
+            rel_path = os.path.relpath(cand, tex_dir).replace(os.sep, "/")
+            return real_file, rel_path, IMAGE_MIME[fext], st
+    return None
+
+
+def op_stat_binary(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": True, "found": False}
+    real_ws = os.path.realpath(ws)
+    tex_dir_rel = req.get("texDirRel") or ""
+    tex_dir = resolve_contained(real_ws, tex_dir_rel, allow_empty=True, allow_missing=False)
+    found = find_image_contained(real_ws, tex_dir, req.get("ref"), req.get("graphicsPath") or [])
+    if not found:
+        return {"ok": True, "found": False}
+    _, rel_path, _, st = found
+    return {"ok": True, "found": True, "path": rel_path, "size": st.st_size, "mtimeMs": st.st_mtime * 1000.0}
+
+
+def op_read_binary(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": True, "found": False}
+    real_ws = os.path.realpath(ws)
+    tex_dir_rel = req.get("texDirRel") or ""
+    tex_dir = resolve_contained(real_ws, tex_dir_rel, allow_empty=True, allow_missing=False)
+    found = find_image_contained(real_ws, tex_dir, req.get("ref"), req.get("graphicsPath") or [])
+    if not found:
+        return {"ok": True, "found": False}
+    real_file, rel_path, mime, st = found
+    offset = int(req.get("offset") or 0)
+    chunk_bytes = int(req.get("chunkBytes") or (700 * 1024))
+    draw_pdf = bool(req.get("drawPdf", False))
+
+    if mime == "application/pdf" and draw_pdf:
+        tools = probe_tools()["tools"]
+        conv = tools.get("pdftocairo") or tools.get("mutool")
+        if conv:
+            tmp = tempfile.mkdtemp(prefix="lumen-tex-pdf-")
+            try:
+                out_svg = os.path.join(tmp, "page.svg")
+                if tools.get("pdftocairo"):
+                    args = [tools["pdftocairo"], "-svg", "-f", "1", "-l", "1", real_file, out_svg]
+                else:
+                    args = [tools["mutool"], "draw", "-F", "svg", "-o", out_svg, real_file, "1"]
+                subprocess.run(args, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+                if os.path.isfile(out_svg) and os.path.getsize(out_svg) <= 16 * 1024 * 1024:
+                    with open(out_svg, "rb") as f:
+                        svg_bytes = f.read()
+                    end = min(len(svg_bytes), offset + chunk_bytes)
+                    return {
+                        "ok": True,
+                        "found": True,
+                        "path": rel_path,
+                        "mime": "image/svg+xml",
+                        "size": st.st_size,
+                        "mtimeMs": st.st_mtime * 1000.0,
+                        "data": base64.b64encode(svg_bytes[offset:end]).decode("ascii"),
+                        "next": end if end < len(svg_bytes) else None,
+                    }
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    if mime == "application/pdf":
+        return {"ok": True, "found": True, "path": rel_path, "mime": mime, "size": st.st_size, "mtimeMs": st.st_mtime * 1000.0, "data": "", "next": None}
+    if offset > st.st_size:
+        return {"ok": False, "error": "offset_past_end"}
+    with open(real_file, "rb") as f:
+        f.seek(offset)
+        chunk = f.read(chunk_bytes)
+    end = offset + len(chunk)
+    return {
+        "ok": True,
+        "found": True,
+        "path": rel_path,
+        "mime": mime,
+        "size": st.st_size,
+        "mtimeMs": st.st_mtime * 1000.0,
+        "data": base64.b64encode(chunk).decode("ascii"),
+        "next": end if end < st.st_size else None,
+    }
+
+
+def op_write_binary(req):
+    ws = req.get("workspaceRoot")
+    rel_dir = req.get("relDir") or ""
+    stem = re.sub(r"[^A-Za-z0-9._-]", "-", str(req.get("stem") or "image")).strip("-.") or "image"
+    ext = str(req.get("ext") or "").lower()
+    data = base64.b64decode(req.get("dataB64") or "")
+    if ext not in IMAGE_MIME or len(data) > MAX_IMAGE_BYTES:
+        return {"ok": False, "error": "invalid_image"}
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    target_dir = resolve_contained(real_ws, rel_dir, allow_empty=True, allow_missing=True)
+    os.makedirs(target_dir, exist_ok=True)
+    for n in range(1000):
+        name = f"{stem}.{ext}" if n == 0 else f"{stem}-{n}.{ext}"
+        cand = os.path.join(target_dir, name)
+        try:
+            fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            return {"ok": True, "fileName": name}
+        except Exception:
+            try:
+                os.unlink(cand)
+            except OSError:
+                pass
+            raise
+    return {"ok": False, "error": "no_free_name"}
+
+
+def sanitize_svg_basic(svg):
+    svg = re.sub(r"<script\b[\s\S]*?</script>", "", svg, flags=re.I)
+    svg = re.sub(r"<foreignObject\b[\s\S]*?</foreignObject>", "", svg, flags=re.I)
+    svg = re.sub(r"\son[a-z]+\s*=\s*([\"']).*?\1", "", svg, flags=re.I | re.S)
+    return svg
+
+
+def op_render_picture(req):
+    ws = req.get("workspaceRoot")
+    preamble = str(req.get("preamble") or "")
+    snippet = str(req.get("snippet") or "")
+    mode = str(req.get("mode") or "block")
+    tex_dir_rel = str(req.get("texDirRel") or "")
+    graphics_path = req.get("graphicsPath") or []
+    allow_lua = bool(req.get("allowLua", False))
+
+    tool_info = probe_tools()
+    tools = tool_info["tools"]
+    if not tools.get("latex") and not tools.get("pdflatex") and not tools.get("xelatex") and not tools.get("lualatex"):
+        return {"ok": True, "status": "unavailable", "message": "No TeX installation found on remote host"}
+    if not tools.get("dvisvgm") and not tools.get("pdftocairo"):
+        return {"ok": True, "status": "unavailable", "message": "dvisvgm / pdftocairo not found on remote host"}
+
+    tex_inputs = []
+    if ws and os.path.isdir(ws):
+        real_ws = os.path.realpath(ws)
+        try:
+            tdir = resolve_contained(real_ws, tex_dir_rel, allow_empty=True, allow_missing=False)
+            tex_inputs.append(tdir)
+            for gp in graphics_path[:32]:
+                if isinstance(gp, str) and gp and "\x00" not in gp:
+                    cand = os.path.normpath(os.path.join(tdir, gp))
+                    if is_contained_dir_entry(real_ws, cand) and os.path.isdir(cand):
+                        tex_inputs.append(os.path.realpath(cand))
+        except Exception:
+            pass
+
+    use_xe = bool(UNICODE_PACKAGES_RE.search(preamble))
+    wants_lua = bool(re.search(r"\\directlua\b|luacode", preamble)) and not allow_lua
+    if use_xe and tools.get("xelatex") and tools.get("dvisvgm"):
+        engine_cmd = tools["xelatex"]
+        route = "xdv"
+        eng_args = ["-no-pdf", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-no-shell-escape"]
+        label = "XeLaTeX (remote)"
+    elif tools.get("latex") and tools.get("dvisvgm"):
+        engine_cmd = tools["latex"]
+        route = "dvi"
+        eng_args = ["-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-no-shell-escape"]
+        label = "pdfLaTeX (remote)"
+    elif tools.get("pdflatex") and tools.get("pdftocairo"):
+        engine_cmd = tools["pdflatex"]
+        route = "pdf"
+        eng_args = ["-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-no-shell-escape"]
+        label = "pdfLaTeX (remote)"
+    else:
+        return {"ok": True, "status": "unavailable", "message": "No compatible engine + SVG converter on remote host"}
+
+    if not preamble.strip() or "\\documentclass" not in preamble:
+        eff_preamble = "\\documentclass{article}\n\\usepackage{amsmath,amssymb}\n\\usepackage{tikz}\n\\usetikzlibrary{arrows.meta,positioning,calc}"
+    else:
+        eff_preamble = preamble
+    if route != "pdf":
+        eff_preamble = re.sub(r"\\documentclass(\s*\[)?", lambda m: f"\\documentclass{m.group(1)}dvisvgm," if m.group(1) else "\\documentclass[dvisvgm]", eff_preamble, count=1)
+
+    ship = [
+        "\\makeatletter",
+        "\\newsavebox\\rte@box",
+        "\\newenvironment{rtesnippet}{\\begin{lrbox}{\\rte@box}}{\\end{lrbox}\\rte@ship}",
+    ]
+    if route == "pdf":
+        ship.extend([
+            "\\def\\rte@ship{\\typeout{RTE-BOX:\\the\\wd\\rte@box:\\the\\ht\\rte@box:\\the\\dp\\rte@box}%",
+            "\\hoffset=-1in\\voffset=-1in\\ifdefined\\pagewidth\\pagewidth=\\wd\\rte@box\\pageheight=\\dimexpr\\ht\\rte@box+\\dp\\rte@box\\relax\\else\\pdfpagewidth=\\wd\\rte@box\\pdfpageheight=\\dimexpr\\ht\\rte@box+\\dp\\rte@box\\relax\\fi",
+            "\\shipout\\vbox{\\hbox{\\usebox\\rte@box}}}",
+        ])
+    else:
+        ship.extend([
+            "\\def\\rte@ship{\\typeout{RTE-BOX:\\the\\wd\\rte@box:\\the\\ht\\rte@box:\\the\\dp\\rte@box}%",
+            "\\shipout\\hbox{\\special{dvisvgm:bbox rel \\the\\wd\\rte@box\\space\\the\\ht\\rte@box\\space\\the\\dp\\rte@box}\\special{dvisvgm:bbox lock}\\special{dvisvgm:raw <g class='rte-base' data-y='{?y}'/>}\\usebox\\rte@box}}",
+        ])
+    ship.extend(["\\AtBeginDocument{\\typeout{RTE-FONTSIZE:\\f@size}}", "\\makeatother"])
+
+    is_math = mode in ("display-math", "inline-math")
+    open_env = "\\begin{rtesnippet}$\\displaystyle" if mode == "display-math" else "\\begin{rtesnippet}$" if mode == "inline-math" else "\\begin{rtesnippet}%"
+    snip_lines = ["%" if (is_math and not ln.strip()) else ln for ln in snippet.split("\n")]
+    doc_lines = [
+        "%rte" if route == "pdf" else "\\def\\pgfsysdriver{pgfsys-dvisvgm.def}",
+        eff_preamble,
+        "\\makeatletter\\@ifpackageloaded{tikz}{\\makeatother}{\\makeatother\\usepackage{tikz}}\\makeatother",
+        *ship,
+        "\\begin{document}",
+        open_env,
+        *snip_lines,
+        "$%" if is_math else "%",
+        "\\end{rtesnippet}",
+        "\\end{document}",
+    ]
+
+    cwd = tempfile.mkdtemp(prefix="lumen-tex-pic-")
+    try:
+        with open(os.path.join(cwd, "snippet.tex"), "w", encoding="utf-8") as f:
+            f.write("\n".join(doc_lines))
+        env = dict(os.environ)
+        env["PATH"] = os.pathsep.join(tool_info["dirs"] + ([env.get("PATH", "")] if env.get("PATH") else []))
+        if tex_inputs:
+            env["TEXINPUTS"] = ":".join(tex_inputs) + ":"
+        env["openout_any"] = "p"
+        env["openin_any"] = "p"
+        env["shell_escape"] = "f"
+        env["TEXMFOUTPUT"] = cwd
+
+        res = run_step([engine_cmd, *eng_args, "snippet.tex"], cwd, env, 30)
+        log_path = os.path.join(cwd, "snippet.log")
+        log_text = ""
+        if os.path.isfile(log_path):
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                log_text = f.read()
+        if res["timedOut"]:
+            return {"ok": True, "status": "failed", "key": "", "reason": "timeout", "message": "Remote picture compile timed out", "where": "other", "line": None, "file": None, "context": "", "label": label, "notes": [], "wantsLua": wants_lua}
+        if res["code"] != 0:
+            err_line = next((ln for ln in log_text.splitlines() if ln.startswith("! ") or "Error:" in ln), "TeX error")
+            return {"ok": True, "status": "failed", "key": "", "reason": "error", "message": err_line[:240], "where": "picture", "line": None, "file": None, "context": "", "label": label, "notes": [], "wantsLua": wants_lua}
+
+        depth_pt = None
+        font_size = None
+        bm = re.search(r"^RTE-BOX:[\d.]+pt:[\d.]+pt:(-?[\d.]+)pt", log_text, re.M)
+        if bm:
+            depth_pt = float(bm.group(1))
+        fm = re.search(r"^RTE-FONTSIZE:([\d.]+)", log_text, re.M)
+        if fm:
+            font_size = float(fm.group(1))
+
+        svg_raw = None
+        if route == "pdf":
+            c_res = run_step([tools["pdftocairo"], "-svg", "-f", "1", "-l", "1", "snippet.pdf", "rte.svg"], cwd, env, 20)
+            if c_res["code"] == 0 and os.path.isfile(os.path.join(cwd, "rte.svg")):
+                with open(os.path.join(cwd, "rte.svg"), "r", encoding="utf-8", errors="replace") as f:
+                    svg_raw = f.read()
+        else:
+            in_file = "snippet.xdv" if route == "xdv" else "snippet.dvi"
+            c_res = run_step([tools["dvisvgm"], "--no-fonts", "--page=1-", "--output=rte-%p.svg", "--no-specials=ps,pdf,html,em,tpic", in_file], cwd, env, 20)
+            if c_res["code"] == 0:
+                pages = sorted([n for n in os.listdir(cwd) if re.fullmatch(r"rte-\d+\.svg", n)])
+                for p in pages:
+                    with open(os.path.join(cwd, p), "r", encoding="utf-8", errors="replace") as f:
+                        cand = f.read()
+                    if "rte-base" in cand or p == pages[0]:
+                        svg_raw = cand
+                        if "rte-base" in cand:
+                            break
+        if not svg_raw:
+            return {"ok": True, "status": "failed", "key": "", "reason": "error", "message": "SVG conversion produced no output", "where": "other", "line": None, "file": None, "context": "", "label": label, "notes": [], "wantsLua": wants_lua}
+
+        m_svg = re.search(r"<svg\b[^>]*>", svg_raw, re.I)
+        m_vb = re.search(r"viewBox\s*=\s*[\"']\s*([-\d.eE]+)[\s,]+([-\d.eE]+)[\s,]+([-\d.eE]+)[\s,]+([-\d.eE]+)\s*[\"']", m_svg.group(0)) if m_svg else None
+        if not m_svg or not m_vb:
+            return {"ok": True, "status": "failed", "key": "", "reason": "error", "message": "SVG missing viewBox", "where": "other", "line": None, "file": None, "context": "", "label": label, "notes": [], "wantsLua": wants_lua}
+        x, y, w, h = float(m_vb.group(1)), float(m_vb.group(2)), float(m_vb.group(3)), float(m_vb.group(4))
+        baseline = None
+        m_base = re.search(r"<g\s+class=['\"]rte-base['\"]\s+data-y=['\"]([-\d.eE]+)['\"]\s*/>", svg_raw)
+        if m_base:
+            baseline = float(m_base.group(1))
+            svg_raw = svg_raw.replace(m_base.group(0), "")
+        if baseline is None:
+            depth_bp = 0.0 if depth_pt is None else (depth_pt * 72.0) / 72.27
+            baseline = y + h - depth_bp
+        depth = max(0.0, y + h - baseline)
+        pad = 1.5
+        x -= pad
+        y -= pad
+        w += 2 * pad
+        h += 2 * pad
+        tag = m_svg.group(0)
+        new_tag = re.sub(r"\s(?:width|height|viewBox)\s*=\s*([\"'])[^\"']*\1", "", tag, flags=re.I)
+        new_tag = re.sub(r"<svg\b", f"<svg width='{round(w, 3)}' height='{round(h, 3)}' viewBox='{round(x, 3)} {round(y, 3)} {round(w, 3)} {round(h, 3)}'", new_tag, flags=re.I)
+        clean_svg = sanitize_svg_basic(svg_raw.replace(tag, new_tag, 1))
+        return {
+            "ok": True,
+            "status": "drawn",
+            "key": "",
+            "svg": None,
+            "svgFull": clean_svg,
+            "length": len(clean_svg),
+            "width": round(w, 3),
+            "height": round(h, 3),
+            "depth": round(depth + pad, 3),
+            "fontSize": font_size,
+            "label": label,
+            "notes": [],
+            "wantsLua": wants_lua,
+        }
+    finally:
+        shutil.rmtree(cwd, ignore_errors=True)
+
+
+TRAVERSAL_SEG_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
+
+
+def validate_git_rev(rev):
+    if (
+        not isinstance(rev, str)
+        or not rev
+        or rev.startswith("-")
+        or re.search(r"[\x00\s]", rev)
+        or TRAVERSAL_SEG_RE.search(rev)
+        or not SAFE_REV_RE.match(rev)
+    ):
+        raise ValueError(f"invalid_git_rev: {rev}")
+    return rev
+
+
+def op_git_log(req):
+    ws = req.get("workspaceRoot")
+    limit = max(1, min(100, int(req.get("limit") or 30)))
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    chk = run_step([git_bin, "-C", real_ws, "rev-parse", "--is-inside-work-tree"], real_ws, os.environ, 10)
+    if chk["code"] != 0 or chk["output"].strip() != "true":
+        return {"ok": True, "isGitRepo": False, "branch": None, "head": None, "commits": []}
+
+    br = run_step([git_bin, "-C", real_ws, "branch", "--show-current"], real_ws, os.environ, 10)
+    hd = run_step([git_bin, "-C", real_ws, "rev-parse", "HEAD"], real_ws, os.environ, 10)
+    lg = run_step(
+        [git_bin, "-C", real_ws, "log", f"-n{limit}", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1f%D%x1e"],
+        real_ws,
+        os.environ,
+        15,
+    )
+    commits = []
+    for rec in lg["output"].split("\x1e"):
+        rec = rec.strip()
+        if not rec:
+            continue
+        parts = rec.split("\x1f")
+        if len(parts) < 5:
+            continue
+        refs = [r.strip() for r in (parts[5] if len(parts) > 5 else "").split(",") if r.strip()]
+        commits.append(
+            {
+                "hash": parts[0],
+                "shortHash": parts[1],
+                "subject": parts[2],
+                "author": parts[3],
+                "date": parts[4],
+                "refs": refs,
+            }
+        )
+    return {
+        "ok": True,
+        "isGitRepo": True,
+        "branch": br["output"].strip() or None if br["code"] == 0 else None,
+        "head": hd["output"].strip() or None if hd["code"] == 0 else None,
+        "commits": commits,
+    }
+
+
+def parse_unified_diff(diff_text):
+    files = []
+    cur = None
+    cur_hunk = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            m = re.match(r"^diff --git a/(.*?) b/(.*)$", line)
+            fname = m.group(2) if m else line[11:]
+            cur = {"file": fname, "status": "modified", "hunks": []}
+            files.append(cur)
+            cur_hunk = None
+        elif cur and line.startswith("new file"):
+            cur["status"] = "added"
+        elif cur and line.startswith("deleted file"):
+            cur["status"] = "deleted"
+        elif cur and line.startswith("@@ "):
+            hm = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$", line)
+            if hm:
+                cur_hunk = {
+                    "header": line,
+                    "oldStart": int(hm.group(1)),
+                    "oldLines": int(hm.group(2) or 1),
+                    "newStart": int(hm.group(3)),
+                    "newLines": int(hm.group(4) or 1),
+                    "lines": [],
+                }
+                cur["hunks"].append(cur_hunk)
+        elif cur_hunk is not None and (line.startswith("+") or line.startswith("-") or line.startswith(" ") or line == "\\ No newline at end of file"):
+            cur_hunk["lines"].append(line)
+    return files
+
+
+def op_git_diff(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    base_rev = validate_git_rev(req.get("baseRev") or "HEAD")
+    target_rev = validate_git_rev(req.get("targetRev") or "WORKTREE")
+    file_rel = req.get("file")
+    if file_rel:
+        resolve_contained(real_ws, file_rel, allow_empty=False, allow_missing=True)
+
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    chk = run_step([git_bin, "-C", real_ws, "rev-parse", "--is-inside-work-tree"], real_ws, os.environ, 10)
+    if chk["code"] != 0 or chk["output"].strip() != "true":
+        return {"ok": True, "isGitRepo": False, "baseRev": base_rev, "targetRev": target_rev, "files": []}
+
+    args = [git_bin, "-C", real_ws, "diff", "--no-color", "-U3"]
+    if target_rev in ("WORKTREE", "OVERLAY"):
+        if base_rev not in ("WORKTREE", "OVERLAY"):
+            args.append(base_rev)
+    else:
+        args.extend([base_rev, target_rev])
+    if file_rel:
+        args.extend(["--", file_rel.replace("\\", "/")])
+
+    if target_rev in ("WORKTREE", "OVERLAY") and base_rev in ("WORKTREE", "OVERLAY"):
+        files = []
+    else:
+        proc = subprocess.run(args, cwd=real_ws, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        diff_text = proc.stdout.decode("utf-8", errors="replace")
+        files = parse_unified_diff(diff_text)
+
+    overlays = req.get("overlays") or []
+    if target_rev == "OVERLAY" and overlays:
+        tmp_dir = tempfile.mkdtemp(prefix="lumen-git-overlay-")
+        try:
+            filter_rel = file_rel.replace("\\", "/") if file_rel else None
+            for ov in overlays:
+                ov_rel = ov.get("rel")
+                if not is_safe_rel(ov_rel, allow_empty=False):
+                    continue
+                ov_target = resolve_contained(real_ws, ov_rel, allow_empty=False, allow_missing=True)
+                ov_clean = os.path.relpath(ov_target, real_ws).replace(os.sep, "/")
+                if filter_rel and ov_clean != filter_rel:
+                    continue
+                ov_bytes = base64.b64decode(ov.get("contentB64") or "")
+                old_bytes = b""
+                old_exists = False
+                if base_rev in ("WORKTREE", "OVERLAY"):
+                    if os.path.isfile(ov_target):
+                        try:
+                            with open(ov_target, "rb") as f:
+                                old_bytes = f.read()
+                            old_exists = True
+                        except OSError:
+                            pass
+                else:
+                    show_proc = subprocess.run(
+                        [git_bin, "-C", real_ws, "show", f"{base_rev}:{ov_clean}"],
+                        cwd=real_ws,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=10,
+                    )
+                    if show_proc.returncode == 0:
+                        old_bytes = show_proc.stdout
+                        old_exists = True
+
+                files = [item for item in files if item.get("file") != ov_clean]
+                if old_bytes == ov_bytes:
+                    continue
+                old_path = os.path.join(tmp_dir, "old.tex")
+                new_path = os.path.join(tmp_dir, "new.tex")
+                with open(old_path, "wb") as f:
+                    f.write(old_bytes)
+                with open(new_path, "wb") as f:
+                    f.write(ov_bytes)
+                dproc = subprocess.run(
+                    [git_bin, "diff", "--no-index", "--no-color", "-U3", "--", old_path, new_path],
+                    cwd=tmp_dir,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=10,
+                )
+                if dproc.stdout:
+                    ov_parsed = parse_unified_diff(dproc.stdout.decode("utf-8", errors="replace"))
+                    if ov_parsed:
+                        ov_parsed[0]["file"] = ov_clean
+                        ov_parsed[0]["status"] = "modified" if old_exists else "added"
+                        files.append(ov_parsed[0])
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return {
+        "ok": True,
+        "isGitRepo": True,
+        "baseRev": base_rev,
+        "targetRev": target_rev,
+        "files": files,
+    }
+
+
+def op_git_latexdiff(req):
+    ws = req.get("workspaceRoot")
+    main_rel = req.get("mainTexRel")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    main_path = resolve_contained(real_ws, main_rel, allow_empty=False, allow_missing=False)
+    main_clean = os.path.relpath(main_path, real_ws).replace(os.sep, "/")
+    base_rev = validate_git_rev(req.get("baseRev") or "HEAD~1")
+    target_rev = validate_git_rev(req.get("targetRev") or "WORKTREE")
+    engine = req.get("engine") or "pdflatex"
+    if engine not in ("pdflatex", "xelatex", "lualatex"):
+        engine = "pdflatex"
+
+    tool_info = probe_tools()
+    tools = tool_info["tools"]
+    git_bin = tools.get("git") or "git"
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join(tool_info["dirs"] + ([env.get("PATH", "")] if env.get("PATH") else []))
+
+    tmp_dir = tempfile.mkdtemp(prefix="lumen-latexdiff-")
+    try:
+        out_pdf = os.path.join(tmp_dir, "diff.pdf")
+        if tools.get("git-latexdiff") and target_rev != "OVERLAY":
+            cmd = [
+                tools["git-latexdiff"],
+                "--no-view",
+                "--main",
+                main_clean,
+                "--latexopt",
+                "-interaction=nonstopmode",
+                "-o",
+                out_pdf,
+            ]
+            if engine == "xelatex":
+                cmd.append("--xelatex")
+            elif engine == "lualatex":
+                cmd.append("--lualatex")
+            if tools.get("biber") and os.path.exists(os.path.join(os.path.dirname(main_path), "references.bib")):
+                cmd.append("--bibtex")
+            cmd.append(base_rev)
+            cmd.append("--" if target_rev == "WORKTREE" else target_rev)
+            proc = subprocess.run(cmd, cwd=real_ws, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+            if proc.returncode == 0 and os.path.isfile(out_pdf) and os.path.getsize(out_pdf) > 0:
+                with open(out_pdf, "rb") as f:
+                    pdf_bytes = f.read()
+                return {"ok": True, "pdfB64": base64.b64encode(pdf_bytes).decode("ascii"), "pdfSize": len(pdf_bytes)}
+
+        # Fallback: archive base_rev + copy target/overlays + latexdiff + engine compile
+        if not tools.get("latexdiff"):
+            return {"ok": False, "error": "Neither git-latexdiff nor latexdiff is installed on the remote host."}
+        base_dir = os.path.join(tmp_dir, "base")
+        new_dir = os.path.join(tmp_dir, "new")
+        os.makedirs(base_dir, exist_ok=True)
+        os.makedirs(new_dir, exist_ok=True)
+
+        arch = subprocess.run([git_bin, "-C", real_ws, "archive", base_rev], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        if arch.returncode != 0:
+            return {"ok": False, "error": f"git archive {base_rev} failed: {arch.stderr.decode('utf-8', errors='replace')[:300]}"}
+        subprocess.run(["tar", "-x", "-C", base_dir], input=arch.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=True)
+
+        if target_rev in ("WORKTREE", "OVERLAY"):
+            shutil.copytree(
+                real_ws,
+                new_dir,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(".git", "node_modules", ".lumen-review", ".lumen-review.tmp-*", ".lumen", ".lumen-review.json*"),
+            )
+            for ov in req.get("overlays") or []:
+                ov_rel = ov.get("rel")
+                if is_safe_rel(ov_rel, allow_empty=False):
+                    dst = os.path.normpath(os.path.join(new_dir, ov_rel.replace("\\", "/")))
+                    if dst.startswith(new_dir + os.sep):
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        with open(dst, "wb") as f:
+                            f.write(base64.b64decode(ov.get("contentB64") or ""))
+        else:
+            arch2 = subprocess.run([git_bin, "-C", real_ws, "archive", target_rev], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            if arch2.returncode != 0:
+                return {"ok": False, "error": f"git archive {target_rev} failed"}
+            subprocess.run(["tar", "-x", "-C", new_dir], input=arch2.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, check=True)
+
+        old_main = os.path.join(base_dir, main_clean)
+        new_main = os.path.join(new_dir, main_clean)
+        if not os.path.isfile(old_main) or not os.path.isfile(new_main):
+            return {"ok": False, "error": f"Main file {main_clean} missing in one of the revisions."}
+
+        old_src = old_main
+        new_src = new_main
+        if tools.get("latexpand"):
+            exp_old = os.path.join(tmp_dir, "old_flat.tex")
+            exp_new = os.path.join(tmp_dir, "new_flat.tex")
+            r1 = subprocess.run([tools["latexpand"], os.path.basename(old_main)], cwd=os.path.dirname(old_main), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            r2 = subprocess.run([tools["latexpand"], os.path.basename(new_main)], cwd=os.path.dirname(new_main), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            if r1.returncode == 0 and r2.returncode == 0:
+                with open(exp_old, "wb") as f:
+                    f.write(r1.stdout)
+                with open(exp_new, "wb") as f:
+                    f.write(r2.stdout)
+                old_src = exp_old
+                new_src = exp_new
+
+        diff_tex = os.path.join(os.path.dirname(new_main), "_lumen_diff.tex")
+        ld = subprocess.run([tools["latexdiff"], old_src, new_src], cwd=os.path.dirname(new_main), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        if ld.returncode != 0 or not ld.stdout:
+            return {"ok": False, "error": f"latexdiff failed: {ld.stderr.decode('utf-8', errors='replace')[:400]}"}
+        with open(diff_tex, "wb") as f:
+            f.write(ld.stdout)
+
+        eng_cmd = tools.get(engine) or tools.get("pdflatex")
+        if not eng_cmd:
+            return {"ok": False, "error": f"{engine} not found on remote host."}
+        run_step([eng_cmd, "-interaction=nonstopmode", "-no-shell-escape", "_lumen_diff.tex"], os.path.dirname(new_main), env, 90)
+        if tools.get("bibtex"):
+            run_step([tools["bibtex"], "_lumen_diff"], os.path.dirname(new_main), env, 30)
+        run_step([eng_cmd, "-interaction=nonstopmode", "-no-shell-escape", "_lumen_diff.tex"], os.path.dirname(new_main), env, 90)
+        run_step([eng_cmd, "-interaction=nonstopmode", "-no-shell-escape", "_lumen_diff.tex"], os.path.dirname(new_main), env, 90)
+
+        gen_pdf = os.path.join(os.path.dirname(new_main), "_lumen_diff.pdf")
+        if not os.path.isfile(gen_pdf) or os.path.getsize(gen_pdf) == 0:
+            return {"ok": False, "error": "Diff PDF compilation failed."}
+        with open(gen_pdf, "rb") as f:
+            pdf_bytes = f.read()
+        return {"ok": True, "pdfB64": base64.b64encode(pdf_bytes).decode("ascii"), "pdfSize": len(pdf_bytes)}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+SAFE_REMOTE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+SAFE_OID_RE = re.compile(r"^[0-9a-f]{40}$")
+REVIEW_WRITE_REL_RE = re.compile(
+    r"^\.lumen-review/(?:manifest\.json|(?:threads|suggestions)/[A-Za-z0-9_-]{1,80}\.json|replies/[A-Za-z0-9_-]{1,80}/[A-Za-z0-9_-]{1,80}\.json)$"
+)
+SAFE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+SAFE_AGENT_SUGG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
+MAX_REVIEW_RECORD_BYTES = 256 * 1024
+MAX_REVIEW_FILES = 5000
+MAX_REVIEW_TREE_BYTES = 8 * 1024 * 1024
+MAX_GH_BODY_BYTES = 8 * 1024 * 1024
+
+_GH_O = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
+_GH_R = r"[A-Za-z0-9._][A-Za-z0-9._-]{0,99}"
+GH_ENDPOINT_RES = [
+    re.compile(r"^graphql$"),
+    re.compile(r"^user$"),
+    re.compile(rf"^repos/{_GH_O}/{_GH_R}$"),
+    re.compile(rf"^repos/{_GH_O}/{_GH_R}/pulls(?:\?.*)?$"),
+    re.compile(rf"^repos/{_GH_O}/{_GH_R}/pulls/\d+$"),
+    re.compile(rf"^repos/{_GH_O}/{_GH_R}/pulls/\d+/(?:comments|reviews|files)(?:\?.*)?$"),
+    re.compile(rf"^repos/{_GH_O}/{_GH_R}/pulls/\d+/comments/\d+/replies$"),
+    re.compile(rf"^repos/{_GH_O}/{_GH_R}/issues/\d+/comments(?:\?.*)?$"),
+    re.compile(rf"^repos/{_GH_O}/{_GH_R}/contents/[A-Za-z0-9._/%-]+\?ref=[0-9a-f]{{40}}$"),
+]
+
+
+def validate_gh_endpoint(endpoint):
+    if not isinstance(endpoint, str) or not endpoint or endpoint.startswith("-") or "\x00" in endpoint or "\r" in endpoint or "\n" in endpoint:
+        raise ValueError("invalid_gh_endpoint")
+    if ".." in endpoint:
+        raise ValueError("invalid_gh_endpoint")
+    if not any(pat.match(endpoint) for pat in GH_ENDPOINT_RES):
+        raise ValueError("gh_endpoint_not_allowlisted")
+    return endpoint
+
+
+def redact_remote_url(raw_url):
+    trimmed = str(raw_url or "").strip()
+    if not trimmed:
+        return "", False
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@(.*)$", trimmed)
+    if m:
+        scheme, userinfo, rest = m.group(1), m.group(2), m.group(3)
+        is_ssh_git = scheme.lower() == "ssh://" and userinfo == "git"
+        had_cred = (":" in userinfo) or (not is_ssh_git)
+        display = f"{scheme}git@{rest}" if is_ssh_git else f"{scheme}{rest}"
+        return display, had_cred
+    scp_pass = re.match(r"^([^/@:\s]+):([^/@\s]+)@([A-Za-z0-9._-]+):(.*)$", trimmed)
+    if scp_pass:
+        return f"{scp_pass.group(1)}@{scp_pass.group(3)}:{scp_pass.group(4)}", True
+    return trimmed, False
+
+
+def extract_ssh_alias(raw_url):
+    trimmed = str(raw_url or "").strip()
+    if re.match(r"^ssh://", trimmed, re.I):
+        m = re.match(r"^ssh://(?:[^/@\s]+@)?([^/:]+)", trimmed, re.I)
+        if m:
+            h = m.group(1).lower()
+            if h not in ("github.com", "gitlab.com", "bitbucket.org", "git.overleaf.com"):
+                return h
+        return None
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", trimmed) or trimmed.startswith("/") or trimmed.startswith("."):
+        return None
+    scp = re.match(r"^(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9._-]+):.+$", trimmed)
+    if scp:
+        h = scp.group(1).lower()
+        if h not in ("github.com", "gitlab.com", "bitbucket.org", "git.overleaf.com"):
+            return h
+    return None
+
+
+def resolve_ssh_alias_py(alias):
+    if not alias or not SAFE_REMOTE_RE.match(alias) or alias.startswith("-"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["ssh", "-G", alias],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        if proc.returncode != 0:
+            return None
+        for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+            m = re.match(r"^hostname\s+(\S+)$", line.strip(), re.I)
+            if m:
+                return m.group(1).lower()
+    except Exception:
+        return None
+    return None
+
+
+def validate_remote_name(remote):
+    if not isinstance(remote, str) or not SAFE_REMOTE_RE.match(remote) or remote.startswith("-"):
+        raise ValueError("invalid_remote_name")
+    return remote
+
+
+def validate_branch_name(git_bin, real_ws, branch):
+    if not isinstance(branch, str) or not branch or branch.startswith("-") or "\x00" in branch or re.search(r"\s", branch):
+        raise ValueError("invalid_branch_name")
+    chk = subprocess.run(
+        [git_bin, "check-ref-format", "--branch", branch],
+        cwd=real_ws,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
+    if chk.returncode != 0:
+        raise ValueError("invalid_branch_name")
+    return branch
+
+
+def run_git_sync_cmd(git_bin, real_ws, args, token=None, timeout_s=30):
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    env["SSH_ASKPASS_REQUIRE"] = "never"
+    askpass_dir = None
+    secrets = [token] if token else []
+    try:
+        prefix = []
+        if token:
+            askpass_dir = tempfile.mkdtemp(prefix="lumen-askpass-")
+            os.chmod(askpass_dir, 0o700)
+            script_path = os.path.join(askpass_dir, "askpass")
+            script_body = (
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                '  *[Uu]sername*) printf "%s\\n" "git" ;;\n'
+                '  *) printf "%s\\n" "$LUMEN_OL_GIT_TOKEN" ;;\n'
+                "esac\n"
+            )
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(script_body)
+            os.chmod(script_path, 0o700)
+            env["GIT_ASKPASS"] = script_path
+            env["LUMEN_OL_GIT_TOKEN"] = token
+            prefix = ["-c", "credential.helper=", "-c", "core.askPass="]
+        cmd = [git_bin, *prefix, "-C", real_ws, *args]
+        proc = subprocess.run(
+            cmd,
+            cwd=real_ws,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+        )
+        return {
+            "code": proc.returncode,
+            "stdout": redact(proc.stdout.decode("utf-8", errors="replace"), secrets),
+            "stderr": redact(proc.stderr.decode("utf-8", errors="replace"), secrets),
+        }
+    except subprocess.TimeoutExpired:
+        return {"code": -1, "stdout": "", "stderr": "git command timed out"}
+    finally:
+        if askpass_dir:
+            shutil.rmtree(askpass_dir, ignore_errors=True)
+
+
+def op_collab_probe(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    tools = probe_tools()["tools"]
+    git_bin = tools.get("git") or "git"
+    gh_path = tools.get("gh")
+
+    overleaf_sync_file = None
+    ol_sync_path = os.path.join(real_ws, ".overleaf-sync")
+    if os.path.isfile(ol_sync_path) and is_contained_dir_entry(real_ws, ol_sync_path):
+        try:
+            with open(ol_sync_path, "r", encoding="utf-8", errors="replace") as f:
+                overleaf_sync_file = f.read(64 * 1024)
+        except OSError:
+            pass
+
+    rev_legacy = os.path.isfile(os.path.join(real_ws, ".lumen-review.json"))
+    rev_v2 = os.path.isfile(os.path.join(real_ws, ".lumen-review", "manifest.json"))
+
+    rp = subprocess.run(
+        [git_bin, "-C", real_ws, "rev-parse", "--show-toplevel", "--git-dir", "HEAD"],
+        cwd=real_ws,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=8,
+    )
+    if rp.returncode != 0:
+        # Might be unborn repo (no HEAD yet)
+        chk = subprocess.run(
+            [git_bin, "-C", real_ws, "rev-parse", "--show-toplevel", "--git-dir"],
+            cwd=real_ws,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=8,
+        )
+        if chk.returncode != 0:
+            return {
+                "ok": True,
+                "isGitRepo": False,
+                "topLevel": None,
+                "projectRelToTop": "",
+                "branch": None,
+                "head": None,
+                "upstream": None,
+                "remotes": [],
+                "trackingCounts": None,
+                "fetchHeadMtimeMs": None,
+                "gitConfigMtimeMs": None,
+                "overleafSyncFile": overleaf_sync_file,
+                "review": {"legacy": rev_legacy, "v2": rev_v2, "tracked": False, "ignored": False, "uncommitted": 0},
+                "ghPath": gh_path,
+                "gitUserName": None,
+                "sshAliases": {},
+            }
+        rp_lines = chk.stdout.decode("utf-8", errors="replace").splitlines()
+        top_level = rp_lines[0].strip() if len(rp_lines) >= 1 else real_ws
+        git_dir_raw = rp_lines[1].strip() if len(rp_lines) >= 2 else ".git"
+        head = None
+    else:
+        rp_lines = rp.stdout.decode("utf-8", errors="replace").splitlines()
+        top_level = rp_lines[0].strip() if len(rp_lines) >= 1 else real_ws
+        git_dir_raw = rp_lines[1].strip() if len(rp_lines) >= 2 else ".git"
+        head = rp_lines[2].strip() if len(rp_lines) >= 3 else None
+
+    git_dir = git_dir_raw if os.path.isabs(git_dir_raw) else os.path.normpath(os.path.join(real_ws, git_dir_raw))
+    real_top = os.path.realpath(top_level)
+    rel_to_top = os.path.relpath(real_ws, real_top).replace(os.sep, "/")
+    project_rel_to_top = "" if rel_to_top == "." else rel_to_top
+
+    fetch_head_mtime = None
+    git_config_mtime = None
+    try:
+        fetch_head_mtime = os.stat(os.path.join(git_dir, "FETCH_HEAD")).st_mtime * 1000.0
+    except OSError:
+        pass
+    try:
+        git_config_mtime = os.stat(os.path.join(git_dir, "config")).st_mtime * 1000.0
+    except OSError:
+        pass
+
+    br_p = subprocess.run(
+        [git_bin, "-C", real_ws, "symbolic-ref", "-q", "--short", "HEAD"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    branch = br_p.stdout.decode("utf-8", errors="replace").strip() or None if br_p.returncode == 0 else None
+
+    cfg_p = subprocess.run(
+        [git_bin, "-C", real_ws, "config", "--get-regexp", r"^(remote\..*\.(url|pushurl)|branch\..*\.(remote|merge))$"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    remotes_map = {}
+    branch_cfg = {}
+    for line in cfg_p.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        k, v = parts[0], parts[1].strip()
+        rm = re.match(r"^remote\.([^.]+)\.(url|pushurl)$", k)
+        if rm:
+            rname, rfield = rm.group(1), rm.group(2)
+            ent = remotes_map.setdefault(rname, {"name": rname, "fetchUrl": "", "pushUrl": None, "hadEmbeddedCredential": False})
+            disp, had_cred = redact_remote_url(v)
+            if had_cred:
+                ent["hadEmbeddedCredential"] = True
+            if rfield == "url":
+                ent["fetchUrl"] = disp
+            else:
+                ent["pushUrl"] = disp
+            continue
+        bm = re.match(r"^branch\.(.+)\.(remote|merge)$", k)
+        if bm:
+            branch_cfg.setdefault(bm.group(1), {})[bm.group(2)] = v
+
+    remotes = []
+    ssh_aliases = {}
+    for ent in remotes_map.values():
+        if not ent["fetchUrl"] and ent["pushUrl"]:
+            ent["fetchUrl"] = ent["pushUrl"]
+        if not ent["hadEmbeddedCredential"]:
+            del ent["hadEmbeddedCredential"]
+        remotes.append(ent)
+        for u in (ent.get("fetchUrl"), ent.get("pushUrl")):
+            if u:
+                alias = extract_ssh_alias(u)
+                if alias and alias not in ssh_aliases:
+                    resolved = resolve_ssh_alias_py(alias)
+                    if resolved:
+                        ssh_aliases[alias] = resolved
+
+    upstream = None
+    if branch and branch in branch_cfg:
+        binfo = branch_cfg[branch]
+        if binfo.get("remote") and binfo.get("merge"):
+            upstream = {"remote": binfo["remote"], "mergeRef": binfo["merge"]}
+
+    tracking_counts = None
+    if head and upstream:
+        cnt_p = subprocess.run(
+            [git_bin, "-C", real_ws, "rev-list", "--left-right", "--count", "HEAD...@{u}"],
+            cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+        )
+        if cnt_p.returncode == 0:
+            cparts = cnt_p.stdout.decode("utf-8", errors="replace").strip().split()
+            if len(cparts) >= 2:
+                tracking_counts = {"ahead": int(cparts[0]), "behind": int(cparts[1])}
+
+    un_p = subprocess.run(
+        [git_bin, "-C", real_ws, "config", "--get", "user.name"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    git_user_name = un_p.stdout.decode("utf-8", errors="replace").strip() or None if un_p.returncode == 0 else None
+
+    ls_p = subprocess.run(
+        [git_bin, "-C", real_ws, "ls-files", "--", ".lumen-review", ".lumen-review.json"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    tracked = bool(ls_p.returncode == 0 and ls_p.stdout.strip())
+
+    ign_p = subprocess.run(
+        [git_bin, "-C", real_ws, "check-ignore", "-q", ".lumen-review/manifest.json"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+    )
+    ignored = ign_p.returncode == 0
+
+    st_p = subprocess.run(
+        [git_bin, "-C", real_ws, "status", "--porcelain=v1", "--", ".lumen-review", ".lumen-review.json"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    uncommitted = len([ln for ln in st_p.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]) if st_p.returncode == 0 else 0
+
+    return {
+        "ok": True,
+        "isGitRepo": True,
+        "topLevel": top_level,
+        "projectRelToTop": project_rel_to_top,
+        "branch": branch,
+        "head": head,
+        "upstream": upstream,
+        "remotes": remotes,
+        "trackingCounts": tracking_counts,
+        "fetchHeadMtimeMs": fetch_head_mtime,
+        "gitConfigMtimeMs": git_config_mtime,
+        "overleafSyncFile": overleaf_sync_file,
+        "review": {
+            "legacy": rev_legacy,
+            "v2": rev_v2,
+            "tracked": tracked,
+            "ignored": ignored,
+            "uncommitted": uncommitted,
+        },
+        "ghPath": gh_path,
+        "gitUserName": git_user_name,
+        "sshAliases": ssh_aliases,
+    }
+
+
+def _count_ahead_behind(git_bin, real_ws, remote, branch):
+    for ref in (f"{remote}/{branch}", f"{remote}/master"):
+        res = subprocess.run(
+            [git_bin, "-C", real_ws, "rev-list", "--left-right", "--count", f"HEAD...{ref}"],
+            cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
+        )
+        if res.returncode == 0:
+            parts = res.stdout.decode("utf-8", errors="replace").strip().split()
+            if len(parts) >= 2:
+                return int(parts[0]), int(parts[1])
+    return 0, 0
+
+
+def op_git_sync(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+
+    action = req.get("action")
+    if action not in ("fetch", "ls_remote", "pull_ff", "merge", "push", "counts"):
+        return {"ok": False, "error": "invalid_action"}
+    remote = validate_remote_name(req.get("remote"))
+    branch = validate_branch_name(git_bin, real_ws, req.get("branch") or "master")
+    target_branch = validate_branch_name(git_bin, real_ws, req.get("targetBranch") or branch)
+
+    cred = req.get("credential")
+    token = None
+    if isinstance(cred, dict) and cred.get("kind") == "askpass-token":
+        raw_tok = cred.get("token")
+        if isinstance(raw_tok, str) and raw_tok:
+            token = raw_tok
+
+    if action == "counts":
+        ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch)
+        return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
+
+    if action == "ls_remote":
+        res = run_git_sync_cmd(git_bin, real_ws, ["ls-remote", "--heads", "--", remote], token=token, timeout_s=25)
+        return {"ok": res["code"] == 0, "code": res["code"], "stderr": res["stderr"]}
+
+    if action == "fetch":
+        res = run_git_sync_cmd(git_bin, real_ws, ["fetch", "--prune", "--", remote], token=token, timeout_s=30)
+        ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch) if res["code"] == 0 else (0, 0)
+        return {"ok": res["code"] == 0, "code": res["code"], "ahead": ahead, "behind": behind, "stderr": res["stderr"]}
+
+    if action == "pull_ff":
+        res = run_git_sync_cmd(git_bin, real_ws, ["pull", "--ff-only", "--", remote, target_branch], token=token, timeout_s=45)
+        ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch)
+        return {"ok": res["code"] == 0, "code": res["code"], "ahead": ahead, "behind": behind, "stderr": res["stderr"]}
+
+    if action == "merge":
+        res = run_git_sync_cmd(git_bin, real_ws, ["merge", "--no-edit", f"{remote}/{target_branch}"], token=token, timeout_s=45)
+        conflicts = []
+        if res["code"] != 0:
+            cf = subprocess.run(
+                [git_bin, "-C", real_ws, "diff", "--name-only", "--diff-filter=U"],
+                cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
+            )
+            conflicts = [ln.strip() for ln in cf.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch)
+        return {"ok": res["code"] == 0, "code": res["code"], "ahead": ahead, "behind": behind, "conflicts": conflicts, "stderr": res["stderr"]}
+
+    if action == "push":
+        refspec = f"{branch}:{target_branch}"
+        res = run_git_sync_cmd(git_bin, real_ws, ["push", "--", remote, refspec], token=token, timeout_s=45)
+        ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch)
+        return {"ok": res["code"] == 0, "code": res["code"], "ahead": ahead, "behind": behind, "stderr": res["stderr"]}
+
+    return {"ok": False, "error": "unhandled_action"}
+
+
+def op_git_diff_stat(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    base = validate_git_rev(req.get("base") or "HEAD")
+    target = validate_git_rev(req.get("target") or "WORKTREE")
+    file_rel = req.get("file")
+    if file_rel:
+        resolve_contained(real_ws, file_rel, allow_empty=False, allow_missing=True)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+
+    rev_args = [base] if target == "WORKTREE" else [base, target]
+    tail = ["--", file_rel.replace("\\", "/")] if file_rel else []
+
+    ns_p = subprocess.run(
+        [git_bin, "-C", real_ws, "diff", "--numstat", "-M", *rev_args, *tail],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30
+    )
+    numstat = []
+    for line in ns_p.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        is_bin = parts[0] == "-" or parts[1] == "-"
+        numstat.append({
+            "rel": parts[-1],
+            "added": 0 if is_bin else int(parts[0]),
+            "deleted": 0 if is_bin else int(parts[1]),
+            "binary": is_bin,
+        })
+
+    w_p = subprocess.run(
+        [git_bin, "-C", real_ws, "diff", "-w", "--numstat", "-M", *rev_args, *tail],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30
+    )
+    w_map = {}
+    for line in w_p.stdout.decode("utf-8", errors="replace").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[0] != "-":
+            w_map[parts[-1]] = int(parts[0]) + int(parts[1])
+    eol = []
+    for item in numstat:
+        if item["binary"]:
+            continue
+        total_churn = item["added"] + item["deleted"]
+        non_ws = w_map.get(item["rel"], total_churn)
+        ws_only = max(0, total_churn - non_ws)
+        eol.append({"rel": item["rel"], "ratio": (ws_only / total_churn) if total_churn > 0 else 0.0})
+
+    out = {"ok": True, "numstat": numstat, "eol": eol}
+    if req.get("unified0"):
+        u0_p = subprocess.run(
+            [git_bin, "-C", real_ws, "diff", "--no-color", "-U0", *rev_args, *tail],
+            cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30
+        )
+        out["hunks"] = parse_unified_diff(u0_p.stdout.decode("utf-8", errors="replace"))
+    return out
+
+
+def op_git_show_file(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    rev = validate_git_rev(req.get("rev") or "HEAD")
+    rel = req.get("rel")
+    if not is_safe_rel(rel, allow_empty=False):
+        raise PathTraversalError("path_traversal_rejected")
+    rel_clean = rel.replace("\\", "/")
+    resolve_contained(real_ws, rel_clean, allow_empty=False, allow_missing=True)
+    max_bytes = int(req.get("maxBytes") or MAX_TEX_BYTES)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+
+    proc = subprocess.run(
+        [git_bin, "-C", real_ws, "show", f"{rev}:{rel_clean}"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+    )
+    if proc.returncode != 0:
+        return {"ok": True, "found": False, "text": "", "sha256": ""}
+    raw = proc.stdout
+    if len(raw) > max_bytes:
+        return {"ok": False, "error": "file_too_large"}
+    if b"\x00" in raw:
+        return {"ok": False, "error": "binary_file_rejected"}
+    return {
+        "ok": True,
+        "found": True,
+        "text": raw.decode("utf-8", errors="replace"),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def op_git_fetch_commit(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    remote = validate_remote_name(req.get("remote"))
+    oid = req.get("oid")
+    if not isinstance(oid, str) or not SAFE_OID_RE.match(oid):
+        raise ValueError("invalid_oid")
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    res = run_git_sync_cmd(git_bin, real_ws, ["fetch", "--", remote, oid], timeout_s=30)
+    return {"ok": res["code"] == 0, "stderr": res["stderr"]}
+
+
+def op_review_tree_read(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    max_files = min(MAX_REVIEW_FILES, int(req.get("maxFiles") or MAX_REVIEW_FILES))
+    max_bytes = min(MAX_REVIEW_TREE_BYTES, int(req.get("maxBytes") or MAX_REVIEW_TREE_BYTES))
+
+    legacy = None
+    legacy_path = os.path.join(real_ws, ".lumen-review.json")
+    if os.path.isfile(legacy_path) and not os.path.islink(legacy_path) and is_contained_dir_entry(real_ws, legacy_path):
+        try:
+            with open(legacy_path, "rb") as f:
+                raw = f.read(MAX_TEX_BYTES + 1)
+            if len(raw) <= MAX_TEX_BYTES:
+                legacy = {"text": raw.decode("utf-8", errors="replace"), "sha256": hashlib.sha256(raw).hexdigest()}
+        except OSError:
+            pass
+
+    rev_dir = os.path.join(real_ws, ".lumen-review")
+    files = []
+    manifest = None
+    total_bytes = 0
+    if os.path.isdir(rev_dir) and not os.path.islink(rev_dir) and is_contained_dir_entry(real_ws, rev_dir):
+        for dirpath, dirnames, filenames in os.walk(rev_dir, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            for fname in filenames:
+                if not fname.endswith(".json"):
+                    continue
+                full = os.path.join(dirpath, fname)
+                if os.path.islink(full) or not is_contained_dir_entry(real_ws, full):
+                    continue
+                try:
+                    st = os.stat(full)
+                    if st.st_size > MAX_REVIEW_RECORD_BYTES:
+                        continue
+                    total_bytes += st.st_size
+                    if len(files) >= max_files or total_bytes > max_bytes:
+                        return {"ok": False, "error": "too_large"}
+                    with open(full, "rb") as f:
+                        raw = f.read()
+                except OSError:
+                    continue
+                rel = os.path.relpath(full, real_ws).replace(os.sep, "/")
+                text = raw.decode("utf-8", errors="replace")
+                sha = hashlib.sha256(raw).hexdigest()
+                if rel == ".lumen-review/manifest.json":
+                    manifest = text
+                files.append({"rel": rel, "text": text, "sha256": sha, "mtimeMs": st.st_mtime * 1000.0})
+
+    return {
+        "ok": True,
+        "legacy": legacy,
+        "manifest": manifest,
+        "files": files,
+        "digest": compute_review_digest(real_ws),
+    }
+
+
+def _atomic_write_text(target, text):
+    raw = text.encode("utf-8")
+    if len(raw) > MAX_REVIEW_RECORD_BYTES:
+        raise ValueError("record_too_large")
+    if b"\x00" in raw:
+        raise ValueError("binary_rejected")
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = os.path.join(parent, f".{os.path.basename(target)}.tmp.{os.getpid()}")
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _assert_no_symlink_review_segments(real_ws, rel):
+    cur = real_ws
+    parts = [p for p in rel.split("/") if p]
+    for i, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise PathTraversalError("path_traversal_rejected")
+        if i < len(parts) - 1 and os.path.exists(cur) and not os.path.isdir(cur):
+            raise PathTraversalError("path_traversal_rejected")
+    return cur
+
+
+def op_review_tree_write(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    writes = req.get("writes") or []
+    deletes = req.get("deletes") or []
+    expect = req.get("expect") or {}
+
+    for w in writes:
+        rel = w.get("rel")
+        text = w.get("text")
+        if not isinstance(rel, str) or not REVIEW_WRITE_REL_RE.match(rel) or not isinstance(text, str):
+            raise PathTraversalError("invalid_review_rel")
+        raw = text.encode("utf-8")
+        if len(raw) > MAX_REVIEW_RECORD_BYTES:
+            return {"ok": False, "error": "too_large"}
+        if b"\x00" in raw:
+            return {"ok": False, "error": "binary_file_rejected"}
+    for rel in deletes:
+        if not isinstance(rel, str) or not REVIEW_WRITE_REL_RE.match(rel):
+            raise PathTraversalError("invalid_review_rel")
+
+    ws_lock_key = hashlib.sha256(real_ws.encode("utf-8")).hexdigest()[:16]
+    review_lock_path = os.path.expanduser(f"~/.cache/lumen-tex/remote-locks/review-{ws_lock_key}.lock")
+    os.makedirs(os.path.dirname(review_lock_path), exist_ok=True)
+    lock_fd = os.open(review_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _op_review_tree_write_locked(real_ws, writes, deletes, expect)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def _op_review_tree_write_locked(real_ws, writes, deletes, expect):
+    # Enforce projected tree caps (accounting for deletes and replacements)
+    projected = {}
+    rev_dir = os.path.join(real_ws, ".lumen-review")
+    if os.path.isdir(rev_dir) and not os.path.islink(rev_dir) and is_contained_dir_entry(real_ws, rev_dir):
+        for dirpath, _, filenames in os.walk(rev_dir, followlinks=False):
+            for fname in filenames:
+                if fname.endswith(".json"):
+                    full = os.path.join(dirpath, fname)
+                    if os.path.islink(full):
+                        continue
+                    rel_item = os.path.relpath(full, real_ws).replace(os.sep, "/")
+                    try:
+                        projected[rel_item] = os.path.getsize(full)
+                    except OSError:
+                        pass
+    for rel in deletes:
+        projected.pop(rel, None)
+    for w in writes:
+        projected[w["rel"]] = len(w["text"].encode("utf-8"))
+    if len(projected) > MAX_REVIEW_FILES or sum(projected.values()) > MAX_REVIEW_TREE_BYTES:
+        return {"ok": False, "error": "too_large"}
+
+    conflicts = []
+    latest_mtime = time.time() * 1000.0
+
+    for w in writes:
+        rel = w["rel"]
+        _assert_no_symlink_review_segments(real_ws, rel)
+        target = resolve_contained(real_ws, rel, allow_empty=False, allow_missing=True)
+        if rel in expect:
+            expected_sha = expect[rel]
+            cur_sha = ""
+            if os.path.isfile(target):
+                try:
+                    with open(target, "rb") as f:
+                        cur_sha = hashlib.sha256(f.read()).hexdigest()
+                except OSError:
+                    cur_sha = ""
+            if (expected_sha or "") != cur_sha:
+                conflicts.append(rel)
+                continue
+        _atomic_write_text(target, w["text"])
+        try:
+            latest_mtime = max(latest_mtime, os.stat(target).st_mtime * 1000.0)
+        except OSError:
+            pass
+
+    for rel in deletes:
+        _assert_no_symlink_review_segments(real_ws, rel)
+        target = resolve_contained(real_ws, rel, allow_empty=False, allow_missing=True)
+        if rel in expect:
+            expected_sha = expect[rel]
+            cur_sha = ""
+            if os.path.isfile(target):
+                try:
+                    with open(target, "rb") as f:
+                        cur_sha = hashlib.sha256(f.read()).hexdigest()
+                except OSError:
+                    cur_sha = ""
+            if (expected_sha or "") != cur_sha:
+                conflicts.append(rel)
+                continue
+        try:
+            if os.path.isfile(target):
+                os.unlink(target)
+        except OSError:
+            pass
+
+    return {"ok": len(conflicts) == 0, "mtimeMs": latest_mtime, "conflicts": conflicts}
+
+
+def _safe_review_id_py(raw_id):
+    if isinstance(raw_id, str) and SAFE_ID_RE.match(raw_id):
+        return raw_id, None
+    h = hashlib.sha256(str(raw_id).encode("utf-8")).hexdigest()[:24]
+    return f"l_{h}", str(raw_id)
+
+
+REVIEW_V2_KEY_ORDER = [
+    "schema",
+    "kind",
+    "createdBy",
+    "migratedFrom",
+    "id",
+    "threadId",
+    "anchor",
+    "file",
+    "line",
+    "startCol",
+    "endCol",
+    "anchorText",
+    "beforeText",
+    "afterText",
+    "originalText",
+    "baseCommit",
+    "proposedText",
+    "author",
+    "rationale",
+    "source",
+    "status",
+    "value",
+    "at",
+    "by",
+    "root",
+    "text",
+    "track",
+    "groupId",
+    "orphaned",
+    "agent",
+    "label",
+    "createdAt",
+    "editedAt",
+    "deleted",
+    "home",
+    "host",
+    "owner",
+    "repo",
+    "pr",
+    "threadNodeId",
+    "rootCommentId",
+    "url",
+    "outdated",
+    "mapping",
+    "externalId",
+    "external",
+    "readOnly",
+    "legacyId",
+    "sha256",
+    "items",
+]
+_REVIEW_V2_KEY_RANK = {k: i for i, k in enumerate(REVIEW_V2_KEY_ORDER)}
+
+
+def _sort_v2_obj(val):
+    if isinstance(val, list):
+        return [_sort_v2_obj(x) for x in val]
+    if not isinstance(val, dict):
+        return val
+    keys = [k for k in val.keys() if val[k] is not None or k in ("deleted", "home", "editedAt", "legacyId", "migratedFrom")]
+    keys.sort(key=lambda k: (0, _REVIEW_V2_KEY_RANK[k]) if k in _REVIEW_V2_KEY_RANK else (1, k))
+    return {k: _sort_v2_obj(val[k]) for k in keys}
+
+
+def _serialize_v2(record):
+    return json.dumps(_sort_v2_obj(record), indent=2, ensure_ascii=False) + "\n"
+
+
+def op_review_migrate(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    dry_run = bool(req.get("dryRun", False))
+    legacy_path = os.path.join(real_ws, ".lumen-review.json")
+    rev_dir = os.path.join(real_ws, ".lumen-review")
+
+    if not os.path.lexists(legacy_path):
+        return {"ok": True, "dryRun": dry_run, "from": "none", "threads": 0, "replies": 0, "suggestions": 0, "backup": None}
+    if not is_contained_dir_entry(real_ws, legacy_path):
+        raise PathTraversalError("path_traversal_rejected")
+    if not os.path.isfile(legacy_path):
+        return {"ok": True, "dryRun": dry_run, "from": "none", "threads": 0, "replies": 0, "suggestions": 0, "backup": None}
+
+    with open(legacy_path, "rb") as f:
+        raw_bytes = f.read(MAX_TEX_BYTES + 1)
+    if len(raw_bytes) > MAX_TEX_BYTES:
+        return {"ok": False, "error": "too_large"}
+    legacy_sha = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except Exception:
+        data = {}
+
+    threads_raw = data.get("threads") if isinstance(data, dict) and isinstance(data.get("threads"), list) else []
+    suggs_raw = data.get("suggestions") if isinstance(data, dict) and isinstance(data.get("suggestions"), list) else []
+
+    files_to_write = {}
+    t_count = 0
+    r_count = 0
+    s_count = 0
+    now_ms = int(time.time() * 1000)
+
+    for t in threads_raw:
+        if not isinstance(t, dict) or not isinstance(t.get("id"), str) or not isinstance(t.get("anchor"), dict):
+            continue
+        tid, legacy_tid = _safe_review_id_py(t["id"])
+        msgs = t.get("messages") if isinstance(t.get("messages"), list) else []
+        root_raw = msgs[0] if msgs and isinstance(msgs[0], dict) else {"id": f"r_{tid}", "author": "Author", "text": "", "createdAt": now_ms}
+        root_id, _ = _safe_review_id_py(root_raw.get("id") or f"r_{tid}")
+        root_rec = {
+            "id": root_id,
+            "author": root_raw.get("author") or "Author",
+            "text": root_raw.get("text") or "",
+            "createdAt": int(root_raw.get("createdAt") or now_ms),
+        }
+        if isinstance(root_raw.get("external"), dict):
+            root_rec["external"] = root_raw["external"]
+        if isinstance(root_raw.get("agent"), dict):
+            root_rec["agent"] = root_raw["agent"]
+        updated_at = int(t.get("updatedAt") or t.get("createdAt") or now_ms)
+        status_val = t.get("status") if t.get("status") in ("open", "resolved", "drifted") else "open"
+        src = t.get("source") if isinstance(t.get("source"), str) and t.get("source") != "github" else "local"
+        rec = {
+            "schema": 2,
+            "kind": "thread",
+            "id": tid,
+            "anchor": t["anchor"],
+            "source": src,
+            "status": {"value": status_val, "at": updated_at, "by": "migrated"},
+            "root": root_rec,
+            "createdAt": int(t.get("createdAt") or now_ms),
+            "deleted": None,
+            "home": None,
+            "legacyId": legacy_tid,
+        }
+        if isinstance(t.get("externalId"), str) and t.get("externalId"):
+            rec["externalId"] = t["externalId"]
+        if isinstance(t.get("external"), dict):
+            rec["external"] = t["external"]
+        if t.get("readOnly") is True:
+            rec["readOnly"] = True
+        files_to_write[f"threads/{tid}.json"] = _serialize_v2(rec)
+        t_count += 1
+        for m in msgs[1:]:
+            if not isinstance(m, dict) or not isinstance(m.get("text"), str):
+                continue
+            mid, _ = _safe_review_id_py(m.get("id") or hashlib.sha256(str(r_count).encode()).hexdigest()[:12])
+            rrec = {
+                "schema": 2,
+                "kind": "reply",
+                "id": mid,
+                "threadId": tid,
+                "author": m.get("author") or "Author",
+                "text": m["text"],
+                "createdAt": int(m.get("createdAt") or now_ms),
+                "editedAt": None,
+                "deleted": None,
+            }
+            if isinstance(m.get("external"), dict):
+                rrec["external"] = m["external"]
+            if isinstance(m.get("agent"), dict):
+                rrec["agent"] = m["agent"]
+            files_to_write[f"replies/{tid}/{mid}.json"] = _serialize_v2(rrec)
+            r_count += 1
+
+    for s in suggs_raw:
+        if not isinstance(s, dict) or not isinstance(s.get("id"), str) or not isinstance(s.get("anchor"), dict) or not isinstance(s.get("proposedText"), str):
+            continue
+        sid, legacy_sid = _safe_review_id_py(s["id"])
+        updated_at = int(s.get("updatedAt") or s.get("createdAt") or now_ms)
+        status_val = s.get("status") if s.get("status") in ("pending", "accepted", "rejected", "drifted") else "pending"
+        src = s.get("source") if isinstance(s.get("source"), str) and s.get("source") != "github" else "local"
+        srec = {
+            "schema": 2,
+            "kind": "suggestion",
+            "id": sid,
+            "anchor": s["anchor"],
+            "proposedText": s["proposedText"],
+            "author": s.get("author") or "Author",
+            "source": src,
+            "status": {"value": status_val, "at": updated_at, "by": "migrated"},
+            "createdAt": int(s.get("createdAt") or now_ms),
+            "deleted": None,
+            "home": None,
+            "legacyId": legacy_sid,
+        }
+        if isinstance(s.get("rationale"), str) and s.get("rationale"):
+            srec["rationale"] = s["rationale"]
+        if isinstance(s.get("track"), dict):
+            srec["track"] = s["track"]
+        if isinstance(s.get("agent"), dict):
+            srec["agent"] = s["agent"]
+        if isinstance(s.get("threadId"), str) and s.get("threadId"):
+            srec["threadId"] = s.get("threadId")
+        if isinstance(s.get("external"), dict):
+            srec["external"] = s["external"]
+        if s.get("readOnly") is True:
+            srec["readOnly"] = True
+        files_to_write[f"suggestions/{sid}.json"] = _serialize_v2(srec)
+        s_count += 1
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dryRun": True,
+            "from": "legacy",
+            "threads": t_count,
+            "replies": r_count,
+            "suggestions": s_count,
+            "backup": None,
+        }
+
+    manifest = {
+        "schema": 2,
+        "createdBy": "lumen-tex/0.2.0",
+        "migratedFrom": {"sha256": legacy_sha, "items": t_count + s_count, "at": now_ms},
+    }
+    files_to_write["manifest.json"] = _serialize_v2(manifest)
+
+    tmp_dir = tempfile.mkdtemp(prefix=".lumen-review.tmp-", dir=real_ws)
+    try:
+        for rel_sub, content in files_to_write.items():
+            dst = os.path.join(tmp_dir, rel_sub)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as f:
+                f.write(content.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+        if os.path.exists(rev_dir):
+            return {"ok": False, "error": "v2_already_exists"}
+        os.rename(tmp_dir, rev_dir)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    backup_name = f".lumen-review.json.migrated-{now_ms}"
+    backup_path = os.path.join(real_ws, backup_name)
+    os.rename(legacy_path, backup_path)
+    return {
+        "ok": True,
+        "dryRun": False,
+        "from": "legacy",
+        "threads": t_count,
+        "replies": r_count,
+        "suggestions": s_count,
+        "backup": backup_name,
+    }
+
+
+def op_git_info_exclude(req):
+    ws = req.get("workspaceRoot")
+    action = req.get("action")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    if action not in ("add", "remove"):
+        return {"ok": False, "error": "invalid_action"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+
+    gd = subprocess.run(
+        [git_bin, "-C", real_ws, "rev-parse", "--git-common-dir", "--git-path", "info/exclude"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8
+    )
+    if gd.returncode != 0:
+        return {"ok": False, "error": "not_git_repo"}
+    lines = gd.stdout.decode("utf-8", errors="replace").splitlines()
+    if len(lines) < 2:
+        return {"ok": False, "error": "invalid_git_path"}
+    common_dir = lines[0].strip()
+    excl_raw = lines[1].strip()
+    common_abs = os.path.realpath(common_dir if os.path.isabs(common_dir) else os.path.join(real_ws, common_dir))
+    excl_abs = os.path.realpath(excl_raw if os.path.isabs(excl_raw) else os.path.join(real_ws, excl_raw))
+    expected_abs = os.path.normpath(os.path.join(common_abs, "info", "exclude"))
+    if excl_abs != expected_abs:
+        raise PathTraversalError("exclude_path_mismatch")
+
+    os.makedirs(os.path.dirname(excl_abs), exist_ok=True)
+    existing = ""
+    if os.path.isfile(excl_abs):
+        with open(excl_abs, "r", encoding="utf-8", errors="replace") as f:
+            existing = f.read()
+
+    kept = []
+    in_lumen_block = False
+    for ln in existing.splitlines():
+        trimmed = ln.strip()
+        if trimmed == "# lumen-tex:begin":
+            in_lumen_block = True
+            continue
+        if trimmed == "# lumen-tex:end":
+            in_lumen_block = False
+            continue
+        if in_lumen_block or "# lumen-tex" in ln:
+            continue
+        kept.append(ln)
+    while kept and kept[-1] == "":
+        kept.pop()
+    if action == "add":
+        kept.extend(["# lumen-tex:begin", "/.lumen-review/", "/.lumen-review.json", "# lumen-tex:end"])
+    new_text = "\n".join(kept) + ("\n" if kept else "")
+    _atomic_write_text(excl_abs, new_text)
+    return {"ok": True, "path": excl_abs}
+
+
+def op_git_commit_paths(req):
+    ws = req.get("workspaceRoot")
+    msg = req.get("message")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    if not isinstance(msg, str) or not msg.strip() or len(msg) > 200 or "\x00" in msg:
+        return {"ok": False, "error": "invalid_commit_message"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+
+    ls_p = subprocess.run(
+        [git_bin, "-C", real_ws, "ls-files", "--", ".lumen-review", ".lumen-review.json"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
+    )
+    tracked_set = set(ls_p.stdout.decode("utf-8", errors="replace").splitlines())
+    paths = []
+    if os.path.exists(os.path.join(real_ws, ".lumen-review")) or any(p == ".lumen-review" or p.startswith(".lumen-review/") for p in tracked_set):
+        paths.append(".lumen-review")
+    if os.path.exists(os.path.join(real_ws, ".lumen-review.json")) or ".lumen-review.json" in tracked_set:
+        paths.append(".lumen-review.json")
+    if not paths:
+        return {"ok": False, "error": "nothing_to_commit"}
+
+    add_p = subprocess.run(
+        [git_bin, "-C", real_ws, "add", "-A", "--", *paths],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+    )
+    if add_p.returncode != 0:
+        return {"ok": False, "error": redact(add_p.stderr.decode("utf-8", errors="replace"))}
+
+    cm_p = subprocess.run(
+        [git_bin, "-C", real_ws, "commit", "--only", "-m", msg, "--", *paths],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20
+    )
+    if cm_p.returncode != 0:
+        err = redact(cm_p.stderr.decode("utf-8", errors="replace") or cm_p.stdout.decode("utf-8", errors="replace"))
+        return {"ok": False, "stderr": err}
+
+    hd_p = subprocess.run(
+        [git_bin, "-C", real_ws, "rev-parse", "HEAD"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    commit_sha = hd_p.stdout.decode("utf-8", errors="replace").strip() if hd_p.returncode == 0 else None
+    return {"ok": True, "commit": commit_sha}
+
+
+def _parse_gh_http_response(raw_bytes):
+    text = raw_bytes[:MAX_GH_BODY_BYTES].decode("utf-8", errors="replace")
+    sep = "\r\n\r\n" if "\r\n\r\n" in text else "\n\n"
+    idx = text.find(sep)
+    if idx == -1:
+        return 200, {}, text
+    head = text[:idx]
+    body = text[idx + len(sep) :]
+    lines = head.splitlines()
+    status = 200
+    if lines:
+        sm = re.match(r"^HTTP/\S+\s+(\d{3})", lines[0])
+        if sm:
+            status = int(sm.group(1))
+    headers = {}
+    for ln in lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, body
+
+
+def op_gh_exec(req):
+    ws = req.get("workspaceRoot")
+    action = req.get("action")
+    hostname = req.get("hostname") or "github.com"
+    if not isinstance(hostname, str) or not SAFE_HOSTNAME_RE.match(hostname) or hostname.startswith("-"):
+        return {"ok": False, "error": "invalid_hostname"}
+
+    gh_bin = probe_tools()["tools"].get("gh")
+    if not gh_bin:
+        return {"ok": False, "error": "gh_not_found"}
+
+    env = dict(os.environ)
+    env.update({
+        "GH_PROMPT_DISABLED": "1",
+        "GH_NO_UPDATE_NOTIFIER": "1",
+        "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1",
+        "GH_PAGER": "cat",
+        "PAGER": "cat",
+        "NO_COLOR": "1",
+        "CLICOLOR": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GH_SPINNER_DISABLED": "1",
+    })
+    cwd = os.path.realpath(ws) if (ws and os.path.isdir(ws)) else os.getcwd()
+
+    if action == "auth_status":
+        proc = subprocess.run(
+            [gh_bin, "auth", "status", "--hostname", hostname],
+            cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+        )
+        out = redact(proc.stdout.decode("utf-8", errors="replace") + "\n" + proc.stderr.decode("utf-8", errors="replace"))
+        return {"ok": proc.returncode == 0, "status": 200 if proc.returncode == 0 else 401, "headers": {}, "body": out}
+
+    if action == "api":
+        method = str(req.get("method") or "GET").upper()
+        if method not in ("GET", "POST", "PATCH", "PUT", "DELETE"):
+            return {"ok": False, "error": "invalid_method"}
+        endpoint = validate_gh_endpoint(req.get("endpoint"))
+        args = [gh_bin, "api", "--hostname", hostname, "--include", "-X", method]
+        req_headers = req.get("headers") or {}
+        if isinstance(req_headers, dict):
+            for hk, hv in req_headers.items():
+                if hk in ("If-None-Match", "Accept") and isinstance(hv, str) and "\r" not in hv and "\n" not in hv and "\x00" not in hv:
+                    args.extend(["-H", f"{hk}: {hv}"])
+        fields = req.get("fields") or {}
+        if isinstance(fields, dict):
+            for fk, fv in fields.items():
+                if not isinstance(fk, str) or not re.match(r"^[A-Za-z0-9_.-]+$", fk) or not isinstance(fv, str):
+                    return {"ok": False, "error": "invalid_field"}
+                args.extend(["-f", f"{fk}={fv}"])
+        int_fields = req.get("intFields") or {}
+        if isinstance(int_fields, dict):
+            for ik, iv in int_fields.items():
+                if not isinstance(ik, str) or not re.match(r"^[A-Za-z0-9_.-]+$", ik) or not isinstance(iv, int) or isinstance(iv, bool):
+                    return {"ok": False, "error": "invalid_int_field"}
+                args.extend(["-F", f"{ik}={iv}"])
+        body_json = req.get("bodyJson")
+        if body_json is not None:
+            if not isinstance(body_json, str):
+                return {"ok": False, "error": "invalid_body"}
+            args.extend(["--input", "-"])
+        args.append(endpoint)
+        proc = subprocess.run(
+            args,
+            cwd=cwd,
+            env=env,
+            input=body_json.encode("utf-8") if body_json is not None else None,
+            stdin=None if body_json is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        status, headers, body = _parse_gh_http_response(proc.stdout)
+        if proc.returncode != 0 and status == 200:
+            status = 500
+        return {
+            "ok": proc.returncode == 0 and status < 400,
+            "status": status,
+            "headers": headers,
+            "body": redact(body),
+            "stderr": redact(proc.stderr.decode("utf-8", errors="replace")),
+        }
+
+    return {"ok": False, "error": "invalid_gh_action"}
+
+
+def op_agent_suggestions_read(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    sdir = os.path.join(real_ws, ".lumen", "agent-suggestions")
+    if not os.path.isdir(sdir) or os.path.islink(sdir) or not is_contained_dir_entry(real_ws, sdir):
+        return {"ok": True, "files": []}
+
+    only_name = req.get("name")
+    if only_name is not None:
+        if not isinstance(only_name, str) or not SAFE_AGENT_SUGG_NAME_RE.match(only_name):
+            raise PathTraversalError("invalid_suggestion_name")
+        names = [only_name]
+    else:
+        names = [n for n in sorted(os.listdir(sdir)) if not n.startswith(".") and SAFE_AGENT_SUGG_NAME_RE.match(n)][:200]
+
+    files = []
+    for name in names:
+        full = os.path.join(sdir, name)
+        if os.path.islink(full) or not os.path.isfile(full) or not is_contained_dir_entry(real_ws, full):
+            continue
+        try:
+            st = os.stat(full)
+            if st.st_size > 1024 * 1024:
+                continue
+            with open(full, "rb") as f:
+                raw = f.read()
+            files.append({
+                "name": name,
+                "rel": f".lumen/agent-suggestions/{name}",
+                "text": raw.decode("utf-8", errors="replace"),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "mtimeMs": st.st_mtime * 1000.0,
+            })
+        except OSError:
+            continue
+    return {"ok": True, "files": files}
+
+
+def op_agent_suggestions_consume(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    sdir = os.path.join(real_ws, ".lumen", "agent-suggestions")
+    names = req.get("names") or []
+    mode = req.get("mode") or "delete"
+    if mode not in ("delete", "archive"):
+        return {"ok": False, "error": "invalid_mode"}
+    consumed = []
+    for name in names:
+        if not isinstance(name, str) or not SAFE_AGENT_SUGG_NAME_RE.match(name):
+            raise PathTraversalError("invalid_suggestion_name")
+        full = resolve_contained(real_ws, f".lumen/agent-suggestions/{name}", allow_empty=False, allow_missing=True)
+        if not os.path.isfile(full) or os.path.islink(full):
+            continue
+        if mode == "archive":
+            proc_dir = os.path.join(sdir, ".processed")
+            os.makedirs(proc_dir, exist_ok=True)
+            os.replace(full, os.path.join(proc_dir, name))
+        else:
+            os.unlink(full)
+        consumed.append(name)
+    return {"ok": True, "consumed": consumed}
+
+
+OPS = {
+    "ping": op_ping,
+    "locate": op_locate,
+    "list_tex": op_list_tex,
+    "read_tex": op_read_tex,
+    "stat_inputs": op_stat_inputs,
+    "resolve_root": op_resolve_root,
+    "choose_engine": op_choose_engine,
+    "compile": op_compile,
+    "invalidate_preamble": op_invalidate_preamble,
+    "upload_pdf": op_upload_pdf,
+    "scan_project": op_scan_project,
+    "list_files": op_list_files,
+    "read_file": op_read_file,
+    "read_files": op_read_files,
+    "write_file": op_write_file,
+    "stat_binary": op_stat_binary,
+    "read_binary": op_read_binary,
+    "write_binary": op_write_binary,
+    "render_picture": op_render_picture,
+    "git_log": op_git_log,
+    "git_diff": op_git_diff,
+    "git_latexdiff": op_git_latexdiff,
+    "collab_probe": op_collab_probe,
+    "git_sync": op_git_sync,
+    "git_diff_stat": op_git_diff_stat,
+    "git_show_file": op_git_show_file,
+    "git_fetch_commit": op_git_fetch_commit,
+    "review_tree_read": op_review_tree_read,
+    "review_tree_write": op_review_tree_write,
+    "review_migrate": op_review_migrate,
+    "git_info_exclude": op_git_info_exclude,
+    "git_commit_paths": op_git_commit_paths,
+    "gh_exec": op_gh_exec,
+    "agent_suggestions_read": op_agent_suggestions_read,
+    "agent_suggestions_consume": op_agent_suggestions_consume,
+}
+
+
+def main():
+    _install_cancel_watchers()
+    try:
+        req = globals().get("REQ")
+        if req is None:
+            raw = sys.stdin.read()
+            req = json.loads(raw) if raw.strip() else {}
+        op = req.get("op")
+        handler = OPS.get(op)
+        if not handler:
+            print(json.dumps({"ok": False, "error": f"unknown_op: {op}"}))
+            sys.stdout.flush()
+            return
+        try:
+            res = handler(req)
+        except PathTraversalError:
+            res = {"ok": False, "error": "path_traversal_rejected"}
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        print(json.dumps(res))
+        sys.stdout.flush()
+    finally:
+        _STDIN_STOP_EVENT.set()
+        t = _STDIN_THREAD
+        if t is not None and t.is_alive():
+            t.join(0.5)
+
+
+if __name__ == "__main__" or "REQ" in globals():
+    main()

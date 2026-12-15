@@ -1,0 +1,335 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "lumen-tex",
+  "name": "Lumen TeX",
+  "version": "1.0.0",
+  "publisher": "itamar-avitan",
+  "description": "Write LaTeX visually or as code, with live PDF, SyncTeX, review comments, and remote SSH compile.",
+  "author": {
+    "name": "Itamar Avitan"
+  },
+  "repository": "https://github.com/Itamar-Avitan/lumen-tex",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Lumen TeX unified LaTeX editor and live PDF preview"
+  },
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "worker/main.ts",
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "terminal:send"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.tool.after"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "lumen-build-status",
+        "text": "Lumen TeX",
+        "icon": "file-text",
+        "tone": "neutral",
+        "tooltip": "Lumen TeX build & venue status",
+        "command": "lumen-tex.focusStatus"
+      }
+    ],
+    "commands": [
+      {
+        "id": "lumen-tex.review.add",
+        "title": "Lumen TeX: Add review comment",
+        "when": "workspace"
+      },
+      {
+        "id": "lumen-tex.focusStatus",
+        "title": "Lumen TeX: Show active build",
+        "when": "workspace"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "lumen-tex",
+        "title": "Lumen TeX",
+        "extensions": [
+          ".tex",
+          ".ltx",
+          ".latex"
+        ],
+        "entry": "editor/index.html",
+        "priority": "default",
+        "frame": "isolated",
+        "contentKind": "text"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "latex-article",
+        "title": "LaTeX document",
+        "extension": ".tex",
+        "template": "templates/article.tex"
+      }
+    ],
+    "settings": [
+      {
+        "key": "engine",
+        "title": "Build · TeX engine",
+        "description": "Auto uses a `% !TEX program = ...` comment when present, XeLaTeX when the preamble loads fontspec, unicode-math or polyglossia, and pdfLaTeX otherwise.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "pdflatex",
+          "xelatex",
+          "lualatex"
+        ],
+        "enumLabels": [
+          "Auto",
+          "pdfLaTeX",
+          "XeLaTeX",
+          "LuaLaTeX"
+        ],
+        "default": "auto"
+      },
+      {
+        "key": "useLatexmk",
+        "title": "Build · Use latexmk when installed",
+        "description": "latexmk decides how many passes and when to run BibTeX or Biber. Without it the plugin runs the engine, the bibliography tool and the reruns itself.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoCompile",
+        "title": "Build · Compile as you type",
+        "description": "Rebuild after each pause in typing and whenever a project file changes on disk. Off means only the Recompile button builds.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "debounceMs",
+        "title": "Build · Delay before compiling (ms)",
+        "description": "How long to wait after the last change before compiling.",
+        "type": "integer",
+        "default": 500,
+        "minimum": 0,
+        "maximum": 10000
+      },
+      {
+        "key": "precompilePreamble",
+        "title": "Build · Precompile the preamble",
+        "description": "pdfLaTeX only. Saves the part before \\begin{document} as a format file and starts each build from it, so packages are not loaded again on every keystroke.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "outDir",
+        "title": "Build · Output folder",
+        "description": "Folder for the PDF and auxiliary files, relative to the main .tex file. Empty keeps them in cache so the project stays clean.",
+        "type": "string",
+        "default": "",
+        "placeholder": "build",
+        "maxLength": 200
+      },
+      {
+        "key": "uploadPdf",
+        "title": "Remote · Copy the PDF to the SSH host",
+        "description": "For a document on an SSH host: after a build without errors from saved files, write the PDF next to the main .tex file on the host.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "shellEscape",
+        "title": "Build · Allow shell escape",
+        "description": "Pass -shell-escape, which packages such as minted need. Enable only for documents you trust.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "trustProjectLatexmkrc",
+        "title": "Build · Run the project's latexmkrc",
+        "description": "Let latexmk run a latexmkrc or .latexmkrc in the document's folder. Enable only for projects you trust.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "texBinDir",
+        "title": "Advanced · Extra TeX bin folder",
+        "description": "Searched before PATH, for a TeX Live that is not on Orca's PATH.",
+        "type": "string",
+        "default": "",
+        "placeholder": "/usr/local/texlive/2026/bin/x86_64-linux",
+        "maxLength": 500
+      },
+      {
+        "key": "remoteHostMap",
+        "title": "Remote · Host SSH map",
+        "description": "JSON map from Orca hostId or environment name (e.g. \"lab-gpu\" or \"my-server\") to an SSH host alias, user@host, or target object.",
+        "type": "string",
+        "default": "{}",
+        "multiline": true,
+        "maxLength": 4000
+      },
+      {
+        "key": "remoteCompile",
+        "title": "Remote · Compile on remote SSH host",
+        "description": "Run LaTeX directly on the remote SSH or paired host instead of copying files to compile locally.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "reviewAuthor",
+        "title": "Review · Author name",
+        "description": "Display name recorded on new comments and suggested edits in .lumen-review/.",
+        "type": "string",
+        "default": "",
+        "placeholder": "Author",
+        "maxLength": 120
+      },
+      {
+        "key": "collabAutoDetect",
+        "title": "Review · Detect collaboration mode automatically",
+        "description": "Automatically classify the repository as Personal, Overleaf, or Shared (GitHub / Git).",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "reviewSharingDefault",
+        "title": "Review · Notes default",
+        "description": "Whether .lumen-review/ notes default to private (.git/info/exclude) or shared via Git.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "private",
+          "shared"
+        ],
+        "enumLabels": [
+          "Auto (by mode)",
+          "Private to this clone",
+          "Shared via Git"
+        ],
+        "default": "auto"
+      },
+      {
+        "key": "githubSync",
+        "title": "GitHub · Sync pull request reviews",
+        "description": "Poll linked GitHub pull request review threads while a Lumen TeX editor is visible.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "githubPollSeconds",
+        "title": "Advanced · GitHub check interval while visible (s)",
+        "description": "How often to poll the linked GitHub pull request for updated threads using conditional ETag requests.",
+        "type": "integer",
+        "default": 60,
+        "minimum": 30,
+        "maximum": 900
+      },
+      {
+        "key": "ghPath",
+        "title": "Advanced · Path to gh",
+        "description": "Optional path to the GitHub CLI binary when not found on PATH.",
+        "type": "string",
+        "default": "",
+        "placeholder": "/opt/homebrew/bin/gh",
+        "maxLength": 500
+      },
+      {
+        "key": "githubEnterpriseHosts",
+        "title": "Advanced · GitHub Enterprise hosts",
+        "description": "Comma-separated list of GitHub Enterprise Server hostnames for collaboration auto-detection.",
+        "type": "string",
+        "default": "",
+        "placeholder": "github.example.edu",
+        "maxLength": 500
+      },
+      {
+        "key": "pdfReaderMode",
+        "title": "PDF · Reader color mode",
+        "description": "Default color presentation for the live PDF pane. Auto follows Orca's light/dark theme.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "paper",
+          "sepia",
+          "night",
+          "smart-dark"
+        ],
+        "enumLabels": [
+          "Auto (follow Orca theme)",
+          "Paper",
+          "Sepia",
+          "Night",
+          "Smart-Dark"
+        ],
+        "default": "auto"
+      },
+      {
+        "key": "venueBudgetAuto",
+        "title": "Assist · Venue page/word budget gauge",
+        "description": "Automatically detect conference or journal page/word limits from the document class, packages, or magic comments.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "agentEditLens",
+        "title": "Labs · Agent Edit Lens",
+        "description": "Experimental (Labs): highlight lines and show attribution with Keep/Revert controls when agents or external tools modify open files.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "layoutDiffFlash",
+        "title": "Labs · Layout Diff Flash",
+        "description": "Experimental (Labs): briefly highlight changed PDF text spans and float page movements after each successful rebuild.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  }
+}

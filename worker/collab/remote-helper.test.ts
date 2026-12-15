@@ -1,0 +1,818 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { after, test } from 'node:test'
+
+const helperPath = path.resolve('worker/transport/remote-helper.py')
+const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-py-helper-test-'))
+after(() => fs.rm(tmp, { recursive: true, force: true }))
+
+function runHelper<T = Record<string, unknown>>(req: Record<string, unknown>, env?: NodeJS.ProcessEnv): T {
+  const proc = spawnSync('python3', ['-B', helperPath], {
+    input: JSON.stringify(req),
+    encoding: 'utf8',
+    env: { ...(env ?? process.env), PYTHONDONTWRITEBYTECODE: '1' }
+  })
+  assert.equal(proc.status, 0, proc.stderr)
+  return JSON.parse(proc.stdout.trim()) as T
+}
+
+function runHelperWithStdinWatch(
+  req: Record<string, unknown>,
+  {
+    env,
+    closeStdinAfterMs
+  }: { env?: NodeJS.ProcessEnv; closeStdinAfterMs?: number } = {}
+): Promise<{ status: number | null; stdout: string; stderr: string; elapsedMs: number }> {
+  return new Promise((resolve, reject) => {
+    const t0 = Date.now()
+    const pyCode = [
+      'import sys',
+      `p = ${JSON.stringify(helperPath)}`,
+      'src = open(p, "rb").read()',
+      `req = ${JSON.stringify(req)}`,
+      'exec(compile(src, p, "exec"), {"__name__": "__main__", "REQ": req, "STDIN_WATCH": True})'
+    ].join('\n')
+    const child = spawn('python3', ['-B', '-c', pyCode], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...(env ?? process.env), PYTHONDONTWRITEBYTECODE: '1' }
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8')
+    })
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8')
+    })
+    let closeTimer: ReturnType<typeof setTimeout> | undefined
+    if (closeStdinAfterMs !== undefined) {
+      closeTimer = setTimeout(() => {
+        try {
+          child.stdin.end()
+        } catch {
+          // ignore
+        }
+      }, closeStdinAfterMs)
+    }
+    child.on('error', (err) => {
+      if (closeTimer) clearTimeout(closeTimer)
+      reject(err)
+    })
+    child.on('close', (status) => {
+      if (closeTimer) clearTimeout(closeTimer)
+      try {
+        child.stdin.end()
+      } catch {
+        // ignore
+      }
+      resolve({ status, stdout, stderr, elapsedMs: Date.now() - t0 })
+    })
+  })
+}
+
+test('remote-helper.py collab_probe handles non-repo, Overleaf embedded creds (redacted), detached HEAD, linked worktree, and gitUserName', async () => {
+  const nonRepo = path.join(tmp, 'non-repo')
+  await fs.mkdir(nonRepo, { recursive: true })
+  const p0 = runHelper<{ ok: boolean; isGitRepo: boolean }>({ op: 'collab_probe', workspaceRoot: nonRepo })
+  assert.equal(p0.ok, true)
+  assert.equal(p0.isGitRepo, false)
+
+  const repo = path.join(tmp, 'probe-repo')
+  await fs.mkdir(repo, { recursive: true })
+  execFileSync('git', ['init', repo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'alice@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Alice Example'])
+  execFileSync('git', ['-C', repo, 'remote', 'add', 'overleaf', 'https://git:secret_ol_tok@git.overleaf.com/65f1a2b3c4d5e6f7a8b9c0d1'])
+  await fs.writeFile(path.join(repo, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+  execFileSync('git', ['-C', repo, 'add', 'main.tex'])
+  execFileSync('git', ['-C', repo, 'commit', '-m', 'init'])
+
+  const p1 = runHelper<{
+    ok: boolean
+    isGitRepo: boolean
+    gitUserName: string | null
+    remotes: Array<{ name: string; fetchUrl: string; hadEmbeddedCredential?: boolean }>
+  }>({ op: 'collab_probe', workspaceRoot: repo })
+  assert.equal(p1.ok, true)
+  assert.equal(p1.isGitRepo, true)
+  assert.equal(p1.gitUserName, 'Alice Example')
+  assert.equal(p1.remotes[0].hadEmbeddedCredential, true)
+  assert.ok(!p1.remotes[0].fetchUrl.includes('secret_ol_tok'))
+
+  // Detached HEAD
+  execFileSync('git', ['-C', repo, 'checkout', '--detach', 'HEAD'], { stdio: 'ignore' })
+  const pDetached = runHelper<{ ok: boolean; branch: string | null; head: string | null }>({
+    op: 'collab_probe',
+    workspaceRoot: repo
+  })
+  assert.equal(pDetached.branch, null)
+  assert.ok(pDetached.head && pDetached.head.length === 40)
+
+  // Linked worktree
+  const wt = path.join(tmp, 'probe-wt')
+  execFileSync('git', ['-C', repo, 'worktree', 'add', wt, '-b', 'wt-probe'])
+  const pWt = runHelper<{ ok: boolean; branch: string | null }>({ op: 'collab_probe', workspaceRoot: wt })
+  assert.equal(pWt.branch, 'wt-probe')
+})
+
+test('remote-helper.py review_tree_read / write / migrate / stat_inputs / git_info_exclude / git_commit_paths enforce security & atomicity', async () => {
+  const repo = path.join(tmp, 'rev-repo')
+  await fs.mkdir(repo, { recursive: true })
+  execFileSync('git', ['init', repo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'a@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Alice'])
+  await fs.writeFile(path.join(repo, 'main.tex'), 'hi\n')
+  execFileSync('git', ['-C', repo, 'add', 'main.tex'])
+  execFileSync('git', ['-C', repo, 'commit', '-m', 'init'])
+
+  // Path traversal & invalid rel rejected by review_tree_write
+  for (const badRel of ['../evil.json', '.git/config', '.lumen-review/threads/../x.json', '.lumen-review/other/x.json', '.lumen-review/threads/bad$id.json']) {
+    const r = runHelper<{ ok: boolean; error?: string }>({
+      op: 'review_tree_write',
+      workspaceRoot: repo,
+      writes: [{ rel: badRel, text: '{}' }],
+      deletes: []
+    })
+    assert.equal(r.ok, false, `Expected rejection for ${badRel}`)
+  }
+
+  // Symlink escape rejected
+  const outside = path.join(tmp, 'outside-dir')
+  await fs.mkdir(outside, { recursive: true })
+  await fs.writeFile(path.join(outside, 'secret.json'), '{"secret":true}')
+  await fs.mkdir(path.join(repo, '.lumen-review', 'threads'), { recursive: true })
+  await fs.symlink(path.join(outside, 'secret.json'), path.join(repo, '.lumen-review', 'threads', 't_sym.json'))
+  const readWithSym = runHelper<{ ok: boolean; files: Array<{ rel: string }> }>({
+    op: 'review_tree_read',
+    workspaceRoot: repo
+  })
+  assert.ok(!readWithSym.files.some((f) => f.rel.includes('t_sym.json')))
+  await fs.unlink(path.join(repo, '.lumen-review', 'threads', 't_sym.json'))
+
+  // stat_inputs with reviewDigest & agentSuggestions
+  const st1 = runHelper<{ ok: boolean; reviewDigest: string; agentSuggestions: unknown[] }>({
+    op: 'stat_inputs',
+    workspaceRoot: repo,
+    relPaths: ['main.tex', '.lumen-review/manifest.json'],
+    reviewDigest: true,
+    agentSuggestions: true
+  })
+  assert.equal(st1.ok, true)
+  assert.equal(st1.agentSuggestions.length, 0)
+
+  // Valid write + expect conflict check
+  const w1 = runHelper<{ ok: boolean; conflicts: string[] }>({
+    op: 'review_tree_write',
+    workspaceRoot: repo,
+    writes: [
+      { rel: '.lumen-review/manifest.json', text: '{"schema":2}\n' },
+      { rel: '.lumen-review/threads/t_1.json', text: '{"schema":2,"kind":"thread","id":"t_1"}\n' }
+    ],
+    deletes: []
+  })
+  assert.equal(w1.ok, true)
+  assert.deepEqual(w1.conflicts, [])
+
+  const wConflict = runHelper<{ ok: boolean; conflicts: string[] }>({
+    op: 'review_tree_write',
+    workspaceRoot: repo,
+    writes: [{ rel: '.lumen-review/threads/t_1.json', text: '{"changed":true}\n' }],
+    deletes: [],
+    expect: { '.lumen-review/threads/t_1.json': '0'.repeat(64) }
+  })
+  assert.deepEqual(wConflict.conflicts, ['.lumen-review/threads/t_1.json'])
+
+  const st2 = runHelper<{ ok: boolean; reviewDigest: string }>({
+    op: 'stat_inputs',
+    workspaceRoot: repo,
+    relPaths: [],
+    reviewDigest: true
+  })
+  assert.notEqual(st2.reviewDigest, st1.reviewDigest)
+
+  // read_file must still refuse .lumen-review/*
+  const rfBlocked = runHelper<{ ok: boolean; error?: string }>({
+    op: 'read_file',
+    workspaceRoot: repo,
+    rel: '.lumen-review/threads/t_1.json'
+  })
+  assert.equal(rfBlocked.ok, false)
+
+  // git_info_exclude & git_commit_paths
+  const exclAdd = runHelper<{ ok: boolean; path: string }>({
+    op: 'git_info_exclude',
+    workspaceRoot: repo,
+    action: 'add'
+  })
+  assert.equal(exclAdd.ok, true)
+  assert.equal(execFileSync('git', ['-C', repo, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '')
+
+  runHelper({ op: 'git_info_exclude', workspaceRoot: repo, action: 'remove' })
+  await fs.writeFile(path.join(repo, 'unrelated.tex'), 'staged\n')
+  execFileSync('git', ['-C', repo, 'add', 'unrelated.tex'])
+  const cm = runHelper<{ ok: boolean; commit?: string }>({
+    op: 'git_commit_paths',
+    workspaceRoot: repo,
+    message: 'review: 1 comment update (Lumen TeX)'
+  })
+  assert.equal(cm.ok, true)
+  assert.ok(cm.commit)
+  assert.equal(execFileSync('git', ['-C', repo, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim(), 'unrelated.tex')
+})
+
+test('remote-helper.py agent_suggestions_read/consume, gh_exec allowlist, git_sync, git_diff_stat, git_show_file, and scan_project §3.2 fields', async () => {
+  const repo = path.join(tmp, 'scan-repo')
+  await fs.mkdir(path.join(repo, '.lumen', 'agent-suggestions'), { recursive: true })
+  execFileSync('git', ['init', repo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'a@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Alice'])
+
+  const mainTex = [
+    '% !LUMEN budget = 8pages',
+    '\\documentclass[10pt]{beamer}',
+    '\\author{Alice Smith \\and Bob Jones}',
+    '\\begin{document}',
+    '\\begin{abstract}',
+    'Short abstract here.',
+    '\\end{abstract}',
+    '\\section{Intro}',
+    '\\begin{frame}',
+    'Hello world.',
+    '\\note{Remember to mention the bound.}',
+    '\\end{frame}',
+    '\\thanks{Supported by NSF.}',
+    '\\bibliography{refs}',
+    '\\end{document}'
+  ].join('\n')
+  await fs.writeFile(path.join(repo, 'main.tex'), mainTex)
+  await fs.writeFile(path.join(repo, '.lumen', 'agent-suggestions', 'req1.json'), JSON.stringify([{ file: 'main.tex', line: 10, original: 'Hello', proposed: 'Hi', rationale: 'Tighter' }]))
+  execFileSync('git', ['-C', repo, 'add', 'main.tex'])
+  execFileSync('git', ['-C', repo, 'commit', '-m', 'init'])
+
+  const scan = runHelper<{
+    ok: boolean
+    project: {
+      documentClass: string | null
+      documentClassOptions: string[]
+      venueBudget: { unit: string; limit: number; source: string } | null
+      bodyWordCount: number
+      abstractWordCount: number
+      bodyEndLocation: { line: number; rel: string } | null
+      beamerNotes: Array<{ slide: number; text: string }>
+      authorNames: string[]
+      hasThanks: boolean
+      outline: Array<{ title: string; words?: number; endLine?: number }>
+    }
+  }>({ op: 'scan_project', workspaceRoot: repo, mainTexRel: 'main.tex' })
+  assert.equal(scan.ok, true)
+  assert.equal(scan.project.documentClass, 'beamer')
+  assert.deepEqual(scan.project.documentClassOptions, ['10pt'])
+  assert.equal(scan.project.venueBudget?.limit, 8)
+  assert.equal(scan.project.venueBudget?.source, 'magic')
+  assert.ok(scan.project.abstractWordCount >= 3)
+  assert.ok(scan.project.bodyWordCount >= 2)
+  assert.equal(scan.project.bodyEndLocation?.line, 14)
+  assert.equal(scan.project.beamerNotes.length, 1)
+  assert.equal(scan.project.beamerNotes[0].slide, 1)
+  assert.deepEqual(scan.project.authorNames, ['Alice Smith', 'Bob Jones'])
+  assert.equal(scan.project.hasThanks, true)
+  assert.ok(typeof scan.project.outline[0].words === 'number')
+  assert.ok(typeof scan.project.outline[0].endLine === 'number')
+
+  // agent_suggestions_read & consume
+  const agStat = runHelper<{ ok: boolean; agentSuggestions: Array<{ name: string }> }>({
+    op: 'stat_inputs',
+    workspaceRoot: repo,
+    relPaths: [],
+    agentSuggestions: true
+  })
+  assert.equal(agStat.agentSuggestions.length, 1)
+  const agRead = runHelper<{ ok: boolean; files: Array<{ name: string; text: string }> }>({
+    op: 'agent_suggestions_read',
+    workspaceRoot: repo
+  })
+  assert.equal(agRead.files.length, 1)
+  assert.equal(agRead.files[0].name, 'req1.json')
+
+  const agBad = runHelper<{ ok: boolean }>({
+    op: 'agent_suggestions_read',
+    workspaceRoot: repo,
+    name: '../main.tex'
+  })
+  assert.equal(agBad.ok, false)
+
+  const agConsume = runHelper<{ ok: boolean; consumed: string[] }>({
+    op: 'agent_suggestions_consume',
+    workspaceRoot: repo,
+    names: ['req1.json'],
+    mode: 'archive'
+  })
+  assert.deepEqual(agConsume.consumed, ['req1.json'])
+
+  // gh_exec allowlist rejection
+  const ghBad = runHelper<{ ok: boolean; error?: string }>({
+    op: 'gh_exec',
+    workspaceRoot: repo,
+    action: 'api',
+    hostname: 'github.com',
+    method: 'GET',
+    endpoint: 'repos/acme/paper/git/refs'
+  })
+  assert.equal(ghBad.ok, false)
+
+  // git_show_file & git_diff_stat
+  const showRes = runHelper<{ ok: boolean; found: boolean; text: string }>({
+    op: 'git_show_file',
+    workspaceRoot: repo,
+    rev: 'HEAD',
+    rel: 'main.tex'
+  })
+  assert.equal(showRes.found, true)
+  assert.ok(showRes.text.includes('beamer'))
+
+  const showBad = runHelper<{ ok: boolean }>({
+    op: 'git_show_file',
+    workspaceRoot: repo,
+    rev: 'HEAD',
+    rel: '../etc/passwd'
+  })
+  assert.equal(showBad.ok, false)
+
+  const ds = runHelper<{ ok: boolean; numstat: unknown[] }>({
+    op: 'git_diff_stat',
+    workspaceRoot: repo,
+    base: 'HEAD',
+    target: 'WORKTREE',
+    unified0: true
+  })
+  assert.equal(ds.ok, true)
+
+  // git_sync invalid remote/branch rejected
+  const syncBad = runHelper<{ ok: boolean }>({
+    op: 'git_sync',
+    workspaceRoot: repo,
+    action: 'fetch',
+    remote: '-evil',
+    branch: 'main'
+  })
+  assert.equal(syncBad.ok, false)
+})
+
+test('remote-helper.py STDIN_WATCH=True exits cleanly with pipe held open and aborts when stdin closes', async () => {
+  const ws = path.join(tmp, 'stdin-watch-ws')
+  const binDir = path.join(tmp, 'stdin-watch-bin')
+  const fakeHome = path.join(tmp, 'stdin-watch-home')
+  await fs.mkdir(ws, { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(fakeHome, { recursive: true })
+
+  // 1. Repeated runs with stdin held open (simulating keepStdinOpen=true) must exit 0 with valid JSON & empty stderr
+  for (let i = 0; i < 5; i += 1) {
+    const res = await runHelperWithStdinWatch(
+      { op: 'ping', extraTexBinDir: binDir },
+      { env: { ...process.env, HOME: fakeHome } }
+    )
+    assert.equal(res.status, 0, `Run ${i} stderr: ${res.stderr}`)
+    assert.equal(res.stderr.trim(), '')
+    const parsed = JSON.parse(res.stdout.trim()) as { ok: boolean }
+    assert.equal(parsed.ok, true)
+  }
+
+  // 2. Closing stdin while compile child is running triggers _ABORT_EVENT and terminates promptly
+  const slowPdf = path.join(binDir, 'pdflatex')
+  await fs.writeFile(slowPdf, '#!/bin/sh\nsleep 20\n', { mode: 0o755 })
+  await fs.writeFile(path.join(ws, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+
+  const aborted = await runHelperWithStdinWatch(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: false,
+      extraTexBinDir: binDir
+    },
+    { env: { ...process.env, HOME: fakeHome }, closeStdinAfterMs: 120 }
+  )
+  assert.ok(aborted.elapsedMs < 5000, `Expected prompt abort on stdin EOF, took ${aborted.elapsedMs}ms`)
+})
+
+test('remote-helper.py direct-mode BibTeX refreshes .bbl on .bib edit and prepare_preamble tracks \\input{macros.tex}', async () => {
+  const ws = path.join(tmp, 'direct-bib-preamble-ws')
+  const binDir = path.join(tmp, 'direct-bib-preamble-bin')
+  const fakeHome = path.join(tmp, 'direct-bib-preamble-home')
+  await fs.mkdir(ws, { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(fakeHome, { recursive: true })
+
+  const bibLog = path.join(tmp, 'remote-bibtex-calls.log')
+  const fakeKpsewhich = path.join(binDir, 'kpsewhich')
+  await fs.writeFile(fakeKpsewhich, '#!/bin/sh\necho /usr/share/texmf/mylatexformat.ltx\n', { mode: 0o755 })
+
+  const fakePdflatex = path.join(binDir, 'pdflatex')
+  await fs.writeFile(
+    fakePdflatex,
+    [
+      '#!/bin/sh',
+      'job=""',
+      'out="."',
+      'ini=0',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -ini) ini=1 ;;',
+      '    -jobname=*) job="${a#-jobname=}" ;;',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '  esac',
+      'done',
+      'if [ "$ini" = "1" ]; then',
+      '  echo "fmt" > "${out}/${job}.fmt"',
+      '  exit 0',
+      'fi',
+      `cat <<'EOF' > "\${out}/main.aux"`,
+      '\\relax',
+      '\\citation{k1}',
+      '\\bibdata{refs}',
+      '\\bibstyle{plain}',
+      'EOF',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      'printf "%%PDF-1.4\\n1\\n" > "${out}/main.pdf"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  const fakeBibtex = path.join(binDir, 'bibtex')
+  await fs.writeFile(
+    fakeBibtex,
+    [
+      '#!/bin/sh',
+      `echo "run" >> ${JSON.stringify(bibLog)}`,
+      `cat ${JSON.stringify(path.join(ws, 'refs.bib'))} > main.bbl`,
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  await fs.writeFile(path.join(ws, 'macros.tex'), '\\newcommand{\\foo}{v1}\n')
+  await fs.writeFile(path.join(ws, 'refs.bib'), '@article{k1, title={Initial}}\n')
+  await fs.writeFile(
+    path.join(ws, 'main.tex'),
+    '\\documentclass{article}\n\\input{macros.tex}\n\\begin{document}\n\\cite{k1}\n\\bibliography{refs}\n\\end{document}\n'
+  )
+
+  const env = { ...process.env, HOME: fakeHome }
+  const c1 = runHelper<{
+    ok: boolean
+    produced: boolean
+    usedPreamble: boolean
+    preambleFresh: boolean
+    preambleKey: string | null
+    outDir: string
+    steps: Array<{ tool: string; code: number }>
+  }>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: true,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(c1.ok, true)
+  assert.equal(c1.produced, true)
+  assert.equal(c1.usedPreamble, true)
+  assert.equal(c1.preambleFresh, true)
+  assert.ok(c1.preambleKey)
+  assert.equal(c1.steps.filter((s) => s.tool === 'bibtex').length, 1)
+  assert.match(await fs.readFile(path.join(c1.outDir, 'main.bbl'), 'utf8'), /Initial/)
+
+  // Unchanged second compile reuses both preamble format & bibtex fingerprint
+  const c2 = runHelper<typeof c1>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: true,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(c2.preambleKey, c1.preambleKey)
+  assert.equal(c2.preambleFresh, false)
+  assert.equal(c2.steps.filter((s) => s.tool === 'bibtex').length, 0)
+
+  // Editing refs.bib refreshes .bbl; editing macros.tex invalidates preambleKey
+  await fs.writeFile(path.join(ws, 'refs.bib'), '@article{k1, title={UpdatedBib}}\n')
+  await fs.writeFile(path.join(ws, 'macros.tex'), '\\newcommand{\\foo}{v2}\n')
+  const c3 = runHelper<typeof c1>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: true,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.notEqual(c3.preambleKey, c1.preambleKey)
+  assert.equal(c3.preambleFresh, true)
+  assert.equal(c3.steps.filter((s) => s.tool === 'bibtex').length, 1)
+  assert.match(await fs.readFile(path.join(c3.outDir, 'main.bbl'), 'utf8'), /UpdatedBib/)
+})
+
+test('remote-helper.py reports pdfUnchanged=true on no-op latexmk compile and produced=false on failed compile', async () => {
+  const ws = path.join(tmp, 'remote-noop-ws')
+  const binDir = path.join(tmp, 'remote-noop-bin')
+  const fakeHome = path.join(tmp, 'remote-noop-home')
+  await fs.mkdir(ws, { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(fakeHome, { recursive: true })
+
+  const failFlag = path.join(tmp, 'remote-latexmk-fail.flag')
+  const fakePdflatex = path.join(binDir, 'pdflatex')
+  await fs.writeFile(fakePdflatex, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+  const fakeLatexmk = path.join(binDir, 'latexmk')
+  await fs.writeFile(
+    fakeLatexmk,
+    [
+      '#!/bin/sh',
+      'out="."',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -outdir=*) out="${a#-outdir=}" ;;',
+      '  esac',
+      'done',
+      `if [ -f ${JSON.stringify(failFlag)} ]; then`,
+      '  printf "./main.tex:2: Undefined control sequence.\\nl.2 \\\\bad\\n" > "${out}/main.log"',
+      '  exit 1',
+      'fi',
+      'if [ -f "${out}/main.pdf" ]; then',
+      '  echo "Latexmk: All targets are up-to-date" > "${out}/main.log"',
+      '  exit 0',
+      'fi',
+      'printf "%%PDF-1.4\\nhello\\n" > "${out}/main.pdf"',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  await fs.writeFile(path.join(ws, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+  const env = { ...process.env, HOME: fakeHome }
+
+  const r1 = runHelper<{
+    ok: boolean
+    produced: boolean
+    newlyProduced: boolean
+    pdfUnchanged: boolean
+    pdfSha256: string | null
+    pdfB64: string | null
+  }>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: true,
+      precompilePreamble: false,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(r1.ok, true)
+  assert.equal(r1.produced, true)
+  assert.equal(r1.newlyProduced, true)
+  assert.equal(r1.pdfUnchanged, false)
+  assert.ok(r1.pdfSha256)
+  assert.ok(r1.pdfB64)
+
+  // Second unchanged compile with knownPdfSha256 skips pdfB64 and sets pdfUnchanged=true, produced=true
+  const r2 = runHelper<typeof r1>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: true,
+      precompilePreamble: false,
+      knownPdfSha256: r1.pdfSha256,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(r2.ok, true)
+  assert.equal(r2.produced, true)
+  assert.equal(r2.newlyProduced, false)
+  assert.equal(r2.pdfUnchanged, true)
+  assert.equal(r2.pdfB64, null)
+
+  // Failed second compile with stale PDF on disk must report produced=false
+  await fs.writeFile(failFlag, '1')
+  const r3 = runHelper<typeof r1>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: true,
+      precompilePreamble: false,
+      knownPdfSha256: r1.pdfSha256,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(r3.produced, false)
+  assert.equal(r3.newlyProduced, false)
+})
+
+test('remote-helper.py _compute_bib_fingerprint covers recursive \\@input child .aux and .bst edits', async () => {
+  const dir = path.join(tmp, 'bib-fp-dir')
+  const outDir = path.join(dir, 'out')
+  const subOut = path.join(outDir, 'sections')
+  await fs.mkdir(subOut, { recursive: true })
+  const fakeTool = path.join(dir, 'bibtex')
+  await fs.writeFile(fakeTool, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+  await fs.writeFile(path.join(dir, 'refs.bib'), '@article{a, title={A}}\n')
+  await fs.writeFile(path.join(dir, 'mybst.bst'), '% style v1\n')
+  await fs.writeFile(path.join(outDir, 'main.aux'), '\\relax\n\\@input{sections/ch1.aux}\n')
+  await fs.writeFile(
+    path.join(subOut, 'ch1.aux'),
+    '\\bibdata{refs}\n\\citation{a}\n\\bibstyle{mybst}\n'
+  )
+
+  const evalFp = (extraSetupPy = ''): string | null => {
+    const py = [
+      'import json',
+      `p = ${JSON.stringify(helperPath)}`,
+      'ns = {"__name__": "helper_mod"}',
+      'exec(compile(open(p, "rb").read(), p, "exec"), ns)',
+      extraSetupPy,
+      `fp = ns["_compute_bib_fingerprint"]("bibtex", [${JSON.stringify(dir)}], ${JSON.stringify(outDir)}, "main", "", ${JSON.stringify(fakeTool)})`,
+      'print(json.dumps(fp))'
+    ].join('\n')
+    const proc = spawnSync('python3', ['-B', '-c', py], {
+      encoding: 'utf8',
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+    })
+    assert.equal(proc.status, 0, proc.stderr)
+    return JSON.parse(proc.stdout.trim()) as string | null
+  }
+
+  const fp1 = evalFp()
+  assert.ok(typeof fp1 === 'string' && fp1.length === 64)
+
+  // Child .aux citation change changes fingerprint
+  await fs.writeFile(
+    path.join(subOut, 'ch1.aux'),
+    '\\bibdata{refs}\n\\citation{a}\n\\citation{b}\n\\bibstyle{mybst}\n'
+  )
+  const fp2 = evalFp()
+  assert.notEqual(fp2, fp1)
+
+  // .bst style file edit changes fingerprint
+  await fs.writeFile(path.join(dir, 'mybst.bst'), '% style v2\n')
+  const fp3 = evalFp()
+  assert.notEqual(fp3, fp2)
+
+  // Unsafe child aux path falls back to None
+  await fs.writeFile(path.join(outDir, 'main.aux'), '\\relax\n\\@input{../escape.aux}\n')
+  const fpUnsafe = evalFp()
+  assert.equal(fpUnsafe, null)
+})
+
+test('remote-helper.py compile.lock serializes shared outDir+mainBase and review_tree_write serializes concurrent writes', async () => {
+  const ws = path.join(tmp, 'lock-ws')
+  const binDir = path.join(tmp, 'lock-bin')
+  const fakeHome = path.join(tmp, 'lock-home')
+  await fs.mkdir(ws, { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(fakeHome, { recursive: true })
+
+  const traceLog = path.join(tmp, 'compile-lock-trace.log')
+  const fakePdflatex = path.join(binDir, 'pdflatex')
+  await fs.writeFile(
+    fakePdflatex,
+    [
+      '#!/bin/sh',
+      `echo "ENTER $$" >> ${JSON.stringify(traceLog)}`,
+      'sleep 0.25',
+      `echo "EXIT $$" >> ${JSON.stringify(traceLog)}`,
+      'out="."',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '  esac',
+      'done',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      'printf "%%PDF-1.4\\n1\\n" > "${out}/main.pdf"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  await fs.writeFile(path.join(ws, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nA\n\\end{document}\n')
+  await fs.writeFile(path.join(ws, 'main.ltx'), '\\documentclass{article}\n\\begin{document}\nB\n\\end{document}\n')
+
+  const spawnHelperAsync = (req: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      const child = spawn('python3', ['-B', helperPath], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, HOME: fakeHome, PYTHONDONTWRITEBYTECODE: '1' }
+      })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (c: Buffer) => {
+        stdout += c.toString('utf8')
+      })
+      child.stderr.on('data', (c: Buffer) => {
+        stderr += c.toString('utf8')
+      })
+      child.on('error', reject)
+      child.on('close', (code) => {
+        if (code !== 0) return reject(new Error(`exit ${code}: ${stderr}`))
+        resolve(JSON.parse(stdout.trim()) as Record<string, unknown>)
+      })
+      child.stdin.end(JSON.stringify(req))
+    })
+
+  const [compA, compB] = await Promise.all([
+    spawnHelperAsync({
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      outDirRel: 'shared-out',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: false,
+      extraTexBinDir: binDir
+    }),
+    spawnHelperAsync({
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.ltx',
+      outDirRel: 'shared-out',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: false,
+      extraTexBinDir: binDir
+    })
+  ])
+  assert.equal(compA.ok, true)
+  assert.equal(compB.ok, true)
+
+  const traceLines = (await fs.readFile(traceLog, 'utf8')).trim().split('\n')
+  assert.equal(traceLines.length, 4)
+  assert.ok(traceLines[0].startsWith('ENTER '))
+  assert.ok(traceLines[1].startsWith('EXIT '))
+  assert.ok(traceLines[2].startsWith('ENTER '))
+  assert.ok(traceLines[3].startsWith('EXIT '))
+
+  // review_tree_write cross-process lock: seed t_race.json, launch two concurrent expect writes -> 1 wins, 1 conflicts
+  const seed = runHelper<{ ok: boolean }>({
+    op: 'review_tree_write',
+    workspaceRoot: ws,
+    writes: [{ rel: '.lumen-review/threads/t_race.json', text: '{"schema":2,"v":0}\n' }],
+    deletes: []
+  }, { ...process.env, HOME: fakeHome })
+  assert.equal(seed.ok, true)
+
+  const readBefore = runHelper<{ files: Array<{ rel: string; sha256: string }> }>({
+    op: 'review_tree_read',
+    workspaceRoot: ws
+  }, { ...process.env, HOME: fakeHome })
+  const initialSha = readBefore.files.find((f) => f.rel === '.lumen-review/threads/t_race.json')!.sha256
+
+  const [wA, wB] = await Promise.all([
+    spawnHelperAsync({
+      op: 'review_tree_write',
+      workspaceRoot: ws,
+      writes: [{ rel: '.lumen-review/threads/t_race.json', text: '{"schema":2,"v":1}\n' }],
+      deletes: [],
+      expect: { '.lumen-review/threads/t_race.json': initialSha }
+    }),
+    spawnHelperAsync({
+      op: 'review_tree_write',
+      workspaceRoot: ws,
+      writes: [{ rel: '.lumen-review/threads/t_race.json', text: '{"schema":2,"v":2}\n' }],
+      deletes: [],
+      expect: { '.lumen-review/threads/t_race.json': initialSha }
+    })
+  ])
+  const okCount = [wA, wB].filter((w) => w.ok === true && (w.conflicts as string[]).length === 0).length
+  const conflictCount = [wA, wB].filter((w) => (w.conflicts as string[]).includes('.lumen-review/threads/t_race.json')).length
+  assert.equal(okCount, 1)
+  assert.equal(conflictCount, 1)
+})

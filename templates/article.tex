@@ -1,0 +1,40 @@
+% !TEX program = pdflatex
+% SPDX-License-Identifier: CC0-1.0
+% Public Domain (CC0 1.0): you may use, modify, and publish documents based on this template without attribution.
+
+\documentclass[11pt]{article}
+\usepackage{amsmath, amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\title{Untitled}
+\author{Your Name}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A short summary of the document.
+\end{abstract}
+
+\section{Introduction}\label{sec:intro}
+Write here. Inline math looks like $e^{i\pi} + 1 = 0$, and a numbered equation like
+\begin{equation}
+  \int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}. \label{eq:gauss}
+\end{equation}
+Equation~\eqref{eq:gauss} is referenced from Section~\ref{sec:intro}. You can also cite works like~\cite{knuth1984} or paste any DOI / arXiv ID to auto-populate a \texttt{.bib} file.
+
+\begin{itemize}
+  \item A \textbf{bold} point.
+  \item An \emph{emphasized} one.
+\end{itemize}
+
+\begin{thebibliography}{9}
+\bibitem{knuth1984}
+Donald E. Knuth.
+\newblock \emph{The TeXbook}.
+\newblock Addison-Wesley, 1984.
+\end{thebibliography}
+
+\end{document}

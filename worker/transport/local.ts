@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: MIT
+// Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
+// Local filesystem CompileTransport wrapping worker/tex/* modules.
+import { createHash } from 'node:crypto'
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import * as path from 'node:path'
+import type { ProjectData } from '../../src/protocol'
+import { isReviewSidecarName, isReviewSidecarPath } from '../review/store'
+import { compileDocument as localCompileDocument } from '../tex/compile'
+import { chooseEngine as localChooseEngine, resolveRoot as localResolveRoot, scanTex } from '../tex/discover'
+import { inputsDigest } from '../tex/inputs'
+import { createPreambleCache, type PreambleCache } from '../tex/preamble'
+import { scanProject as localScanProject } from '../tex/project'
+import { createSynctex } from '../tex/synctex'
+import { detectTools as localDetectTools, type DetectedTools } from '../tex/tools'
+import type {
+  BuildSynctexState,
+  CompileDocumentParams,
+  CompileDocumentResult,
+  CompileTransport,
+  ForwardHit,
+  InverseHit,
+  WorkspaceEntry
+} from './index'
+
+const MAX_TEX_BYTES = 4 * 1024 * 1024
+const EXCLUDED_FILES = new Set(['.lumen-review.json', '.lumen-review.json.tmp'])
+
+function mergeOverlays(
+  overlays?: Map<string, string>,
+  virtualOverlays?: Map<string, string>
+): Map<string, string> {
+  const merged = new Map<string, string>()
+  if (virtualOverlays) {
+    for (const [file, text] of virtualOverlays) merged.set(file, text)
+  }
+  if (overlays) {
+    for (const [file, text] of overlays) merged.set(file, text)
+  }
+  return merged
+}
+
+async function computeLocalReviewDigest(projectDir: string): Promise<string> {
+  let count = 0
+  let maxMtime = 0
+  let totalSize = 0
+  const legacyPath = path.join(projectDir, '.lumen-review.json')
+  const legacyStat = await stat(legacyPath).catch(() => null)
+  if (legacyStat && legacyStat.isFile()) {
+    count += 1
+    maxMtime = Math.max(maxMtime, Math.round(legacyStat.mtimeMs))
+    totalSize += legacyStat.size
+  }
+  const revDir = path.join(projectDir, '.lumen-review')
+  const queue = [revDir]
+  while (queue.length > 0 && count < 5000) {
+    const dir = queue.shift()!
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        queue.push(full)
+      } else if (entry.isFile() && entry.name.endsWith('.json')) {
+        const st = await stat(full).catch(() => null)
+        if (!st) continue
+        count += 1
+        maxMtime = Math.max(maxMtime, Math.round(st.mtimeMs))
+        totalSize += st.size
+        if (count >= 5000) break
+      }
+    }
+  }
+  return `${count}:${maxMtime}:${totalSize}`
+}
+
+async function listLocalAgentSuggestions(
+  projectDir: string
+): Promise<Array<{ name: string; rel: string; size: number; mtimeMs: number }>> {
+  const dir = path.join(projectDir, '.lumen', 'agent-suggestions')
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+  const out: Array<{ name: string; rel: string; size: number; mtimeMs: number }> = []
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue
+    if (entry.name.startsWith('.') || !entry.name.endsWith('.json') || entry.name.endsWith('.consumed.json')) continue
+    const st = await stat(path.join(dir, entry.name)).catch(() => null)
+    if (!st) continue
+    out.push({
+      name: entry.name,
+      rel: `.lumen/agent-suggestions/${entry.name}`,
+      size: st.size,
+      mtimeMs: st.mtimeMs
+    })
+  }
+  return out
+}
+
+function sha256Hex(bufOrText: Buffer | string): string {
+  return createHash('sha256').update(bufOrText).digest('hex')
+}
+
+function similarity(a: string, b: string): number {
+  const left = a.split('\n')
+  const rightLines = b.split('\n')
+  const right = new Map<string, number>()
+  for (const line of rightLines) right.set(line, (right.get(line) ?? 0) + 1)
+  let shared = 0
+  for (const line of left) {
+    const count = right.get(line)
+    if (count) {
+      shared += 1
+      right.set(line, count - 1)
+    }
+  }
+  return shared / Math.max(left.length, rightLines.length, 1)
+}
+
+async function syncOverlayDir(overlayDir: string, rootDir: string, mergedOverlays: Map<string, string>): Promise<void> {
+  const desired = new Map<string, { target: string; buf: Buffer; sha256: string }>()
+  for (const [file, text] of mergedOverlays) {
+    const rel = path.relative(rootDir, file)
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue
+    const normRel = rel.split(path.sep).join('/')
+    const buf = Buffer.from(text, 'utf8')
+    desired.set(normRel, {
+      target: path.join(overlayDir, rel),
+      buf,
+      sha256: sha256Hex(buf)
+    })
+  }
+
+  await mkdir(overlayDir, { recursive: true })
+
+  // Remove stale overlay files/dirs no longer present in mergedOverlays
+  async function pruneDir(dir: string, relPrefix: string): Promise<boolean> {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    let hasEntries = false
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        const nonEmpty = await pruneDir(full, rel)
+        if (!nonEmpty) {
+          await rm(full, { recursive: true, force: true }).catch(() => {})
+        } else {
+          hasEntries = true
+        }
+      } else if (!desired.has(rel)) {
+        await rm(full, { force: true }).catch(() => {})
+      } else {
+        hasEntries = true
+      }
+    }
+    return hasEntries
+  }
+  await pruneDir(overlayDir, '')
+
+  for (const { target, buf, sha256 } of desired.values()) {
+    const existing = await readFile(target).catch(() => null)
+    if (existing && sha256Hex(existing) === sha256) continue
+    await mkdir(path.dirname(target), { recursive: true })
+    await writeFile(target, buf)
+  }
+}
+
+export interface LocalTransportDeps {
+  extraTexBinDir?: string
+  preambleCache?: PreambleCache
+  toolInfo?: DetectedTools | null
+  remoteFallback?: boolean
+}
+
+export class LocalTransport implements CompileTransport {
+  readonly kind = 'local' as const
+  extraTexBinDir: string
+  preambleCache: PreambleCache
+  toolInfo: DetectedTools | null
+  remoteFallback: boolean
+
+  constructor(deps: LocalTransportDeps = {}) {
+    this.extraTexBinDir = deps.extraTexBinDir ?? ''
+    this.preambleCache = deps.preambleCache ?? createPreambleCache()
+    this.toolInfo = deps.toolInfo ?? null
+    this.remoteFallback = Boolean(deps.remoteFallback)
+  }
+
+  async detectTools(extraDir = this.extraTexBinDir) {
+    this.extraTexBinDir = extraDir ?? ''
+    this.toolInfo = await localDetectTools(this.extraTexBinDir)
+    return {
+      tools: this.toolInfo.tools,
+      dirs: this.toolInfo.dirs,
+      tex: this.toolInfo.tex as unknown as Record<string, unknown>
+    }
+  }
+
+  private async ensureTools(): Promise<DetectedTools> {
+    if (!this.toolInfo) await this.detectTools(this.extraTexBinDir)
+    return this.toolInfo!
+  }
+
+  async locateTex(workspace: WorkspaceEntry, query: { sha256: string; bytes: number; text?: string }) {
+    const { sha256, bytes, text } = query
+    const { docs } = await scanTex(workspace.path, true)
+    const exact: Array<{ file: string }> = []
+    const scored: Array<{ file: string; score: number }> = []
+    const textLf = typeof text === 'string' ? text.replace(/\r\n/g, '\n') : null
+    const shaLfTarget = textLf !== null ? sha256Hex(textLf) : null
+
+    for (const doc of docs) {
+      const file = doc.path
+      let info
+      try {
+        info = await stat(file)
+      } catch {
+        continue
+      }
+      if (info.size > MAX_TEX_BYTES) continue
+      let raw: Buffer
+      try {
+        raw = await readFile(file)
+      } catch {
+        continue
+      }
+      const fileSha = sha256Hex(raw)
+      const content = raw.toString('utf8')
+      const contentLf = content.replace(/\r\n/g, '\n')
+      const fileShaLf = sha256Hex(contentLf)
+      if ((bytes !== undefined && info.size === bytes && fileSha === sha256) || (shaLfTarget && fileShaLf === shaLfTarget)) {
+        exact.push({ file })
+      } else if (exact.length === 0 && textLf !== null) {
+        const score = similarity(textLf, contentLf)
+        if (score > 0.05) scored.push({ file, score })
+      }
+    }
+    scored.sort((a, b) => b.score - a.score)
+    return { exact, scored }
+  }
+
+  async listTexFiles(workspace: WorkspaceEntry) {
+    const { docs, dirs } = await scanTex(workspace.path, true)
+    return { files: docs.map((doc) => doc.path), dirs }
+  }
+
+  async statAndReadTex(_workspace: WorkspaceEntry, file: string, maxBytes = MAX_TEX_BYTES) {
+    try {
+      const info = await stat(file)
+      if (info.size > maxBytes) return null
+      const raw = await readFile(file)
+      return {
+        size: info.size,
+        sha256: sha256Hex(raw),
+        text: raw.toString('utf8')
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async statInputs(workspace: WorkspaceEntry, relPaths: string[] = []) {
+    const result: Record<string, { size: number; mtimeMs: number } | null> = {}
+    const base = path.resolve(workspace.path)
+    for (const rel of relPaths) {
+      if (typeof rel !== 'string' || !rel || rel.includes('\0')) continue
+      const name = path.basename(rel)
+      if (EXCLUDED_FILES.has(name) || isReviewSidecarName(name) || isReviewSidecarPath(rel)) {
+        result[rel] = null
+        continue
+      }
+      const target = path.resolve(base, rel)
+      if (target !== base && !target.startsWith(base + path.sep)) {
+        result[rel] = null
+        continue
+      }
+      try {
+        const info = await stat(target)
+        result[rel] = { size: info.size, mtimeMs: info.mtimeMs }
+      } catch {
+        result[rel] = null
+      }
+    }
+    return result
+  }
+
+  async statInputsWithReview(
+    workspace: WorkspaceEntry,
+    relPaths: string[] = [],
+    opts: { reviewDigest?: boolean; agentSuggestions?: boolean } = {}
+  ) {
+    const stats = await this.statInputs(workspace, relPaths)
+    const out: {
+      stats: Record<string, { size: number; mtimeMs: number } | null>
+      reviewDigest?: string | null
+      agentSuggestions?: Array<{ name: string; rel: string; size: number; mtimeMs: number }>
+    } = { stats }
+    if (opts.reviewDigest) {
+      out.reviewDigest = await computeLocalReviewDigest(workspace.path)
+    }
+    if (opts.agentSuggestions) {
+      out.agentSuggestions = await listLocalAgentSuggestions(workspace.path)
+    }
+    return out
+  }
+
+  async resolveRoot(file: string, workspacePath?: string) {
+    return localResolveRoot(file, workspacePath)
+  }
+
+  async chooseEngine(root: string, setting: string) {
+    return localChooseEngine(root, setting)
+  }
+
+  async compileDocument({
+    ctx,
+    engine,
+    useLatexmk = true,
+    shellEscape = false,
+    trustProjectLatexmkrc = false,
+    precompilePreamble = true,
+    forceRebuild = false,
+    overlays = new Map<string, string>(),
+    virtualOverlays,
+    outSetting = '',
+    signal
+  }: CompileDocumentParams & { virtualOverlays?: Map<string, string> }): Promise<CompileDocumentResult> {
+    const toolInfo = await this.ensureTools()
+    const outDir = ctx.outDir || (outSetting ? path.resolve(ctx.rootDir, outSetting) : path.join(ctx.rootDir, 'out'))
+    const overlayDir = ctx.overlayDir
+    const mergedOverlays = mergeOverlays(overlays, virtualOverlays)
+
+    await mkdir(outDir, { recursive: true })
+    await syncOverlayDir(overlayDir, ctx.rootDir, mergedOverlays)
+
+    const { dirs } = await scanTex(ctx.rootDir, true)
+    for (const dir of dirs) {
+      const rel = path.relative(ctx.rootDir, dir)
+      if (!rel.startsWith('..')) await mkdir(path.join(outDir, rel), { recursive: true })
+    }
+
+    const res = await localCompileDocument({
+      root: ctx.root,
+      engine,
+      tools: toolInfo.tools,
+      tex: toolInfo.tex,
+      searchDirs: toolInfo.dirs,
+      useLatexmk,
+      outDir,
+      overlayDir,
+      shellEscape,
+      trustProjectLatexmkrc,
+      forceRebuild,
+      preambleCache: precompilePreamble ? this.preambleCache : null,
+      signal
+    })
+
+    const base = path.basename(ctx.root).replace(/\.[^.]+$/, '')
+    const synctexPath = path.join(outDir, `${base}.synctex.gz`)
+    const pdfBytes = res.pdfBytes !== undefined ? res.pdfBytes : res.pdfPath ? await readFile(res.pdfPath).catch(() => null) : null
+    const pdfSha256 = res.pdfSha256 ?? (pdfBytes ? sha256Hex(pdfBytes) : null)
+    const synctexGzBytes = await readFile(synctexPath).catch(() => null)
+    const digest = res.pdfPath
+      ? await inputsDigest({
+          flsPath: res.pdfPath.replace(/\.pdf$/, '.fls'),
+          projectDir: ctx.projectDir ?? ctx.rootDir,
+          rootDir: ctx.rootDir,
+          overlayDir,
+          outDir,
+          extra: engine
+        }).catch(() => null)
+      : null
+
+    return {
+      ok: res.ok,
+      produced: res.produced,
+      pdfUnchanged: res.pdfUnchanged,
+      pdfBytes,
+      pdfSha256,
+      pdfSize: res.pdfSize,
+      pdfMtime: res.pdfMtime,
+      synctexGzBytes,
+      inputsDigest: digest,
+      logText: res.logText,
+      issues: res.issues,
+      requirements: res.requirements ?? [],
+      steps: res.steps ?? [],
+      engine: res.engine,
+      usedLatexmk: res.usedLatexmk,
+      usedPreamble: res.usedPreamble,
+      durationMs: res.durationMs,
+      logTail: res.logTail
+    }
+  }
+
+  async scanProject(build: {
+    root: string
+    rootDir: string
+    outDir: string
+    overlays: Map<string, string>
+    virtualOverlays?: Map<string, string>
+  }): Promise<ProjectData> {
+    return localScanProject({
+      ...build,
+      overlays: mergeOverlays(build.overlays, build.virtualOverlays)
+    })
+  }
+
+  private synctexFor(build: BuildSynctexState) {
+    if (build.synctex) return build.synctex
+    const base = path.basename(build.root).replace(/\.[^.]+$/, '')
+    build.synctex = createSynctex({
+      synctexPath: path.join(build.outDir, `${base}.synctex.gz`),
+      rootDir: build.rootDir,
+      overlayDir: build.overlayDir
+    })
+    return build.synctex
+  }
+
+  async synctexForward(build: BuildSynctexState, file: string, line: number): Promise<ForwardHit | null> {
+    return this.synctexFor(build).forward(file, line)
+  }
+
+  async synctexForwardBatch(
+    build: BuildSynctexState,
+    targets: ReadonlyArray<{ file?: string; line: number }>,
+    defaultFile?: string
+  ): Promise<Array<ForwardHit | null>> {
+    const st = this.synctexFor(build) as {
+      forwardBatch?: (
+        targets: ReadonlyArray<{ file?: string; line: number }>,
+        defaultFile?: string
+      ) => Promise<Array<ForwardHit | null>>
+    }
+    if (st.forwardBatch) return st.forwardBatch(targets, defaultFile)
+    return Promise.all(targets.map((t) => this.synctexFor(build).forward(t.file ?? defaultFile ?? build.root, t.line)))
+  }
+
+  async synctexInverse(build: BuildSynctexState, page: number, x: number, y: number): Promise<InverseHit | null> {
+    return this.synctexFor(build).inverse(page, x, y)
+  }
+
+  dispose() {}
+}

@@ -1,0 +1,12 @@
+node_modules/
+.orca/
+.DS_Store
+Thumbs.db
+coverage/
+*.log
+tmp/
+.env
+.env.*
+__pycache__/
+*.pyc
+*.tsbuildinfo

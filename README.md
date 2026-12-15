@@ -1,0 +1,147 @@
+# Lumen TeX
+
+**Write LaTeX the way you think: rendered math as you type, a live PDF beside you, and one keystroke back to the raw source.**
+
+Lumen TeX is a unified single-window LaTeX authoring, review, and remote-compile plugin for **Orca** (`v1.0.0`, MIT License).
+
+![Lumen TeX split editor and live PDF preview](assets/cover.png)
+
+---
+
+## Built On
+
+Lumen TeX stands on the shoulders of two MIT-licensed open-source projects:
+
+- **[`wooseungw/rich-tex-editor`](https://github.com/wooseungw/rich-tex-editor)** *(MIT, © 2026 Seungwoo Woo)* — CodeMirror 6 single-buffer Visual mode, agent-safe 3-way line merge, LaTeX completions, inline previews, and document-language terms.
+- **[`shakedm100/orca-latex-preview`](https://github.com/shakedm100/orca-latex-preview)** *(MIT, © 2026 Shaked M.)* — Native Orca LaTeX compilation pipeline, bidirectional SyncTeX, project/preamble discovery, and the co-developed remote SSH compilation transport.
+
+See [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) for full license texts and notices (including `pdf.js`, CodeMirror 6, and KaTeX / KaTeX OFL 1.1 fonts).
+
+---
+
+## Install & Requirements
+
+### Install in Orca
+Install **Lumen TeX** (`itamar-avitan.lumen-tex`) from the Orca Plugin Directory, or install locally from this repository in Orca.
+
+- Opens `.tex`, `.ltx`, and `.latex` files directly in the Lumen TeX custom editor (`editor/index.html`).
+- Secondary project files (`.bib`, `.sty`, `.cls`, `.bst`) open in-window in Code mode through the **File Sidebar** with live overlay builds and draft recovery.
+
+### Requirements
+- **TeX distribution (not bundled)**: TeX Live, MacTeX, or MiKTeX (`pdflatex`, `xelatex`, or `lualatex`) on your local machine or on your remote SSH host.
+- **Optional local / remote tools**:
+  - `latexmk` for automatic multi-pass & BibTeX/Biber scheduling (without it, Lumen runs the engine, BibTeX/Biber, and reruns directly)
+  - `dvisvgm` for inline TikZ SVG rendering in Visual mode
+  - `latexdiff` / `git-latexdiff` for Visual PDF Diff
+  - `gh` (GitHub CLI) for Shared GitHub PR review sync
+  - `python3` on remote SSH / paired runtime hosts (zero server-side plugin install required)
+  - **Zotero** with **Better BibTeX** running locally (`127.0.0.1:23119`) for direct citation picking and collection `.bib` sync (completely silent when offline)
+
+---
+
+## Key Features
+
+- **Unified Visual + Code Editing**: Switch between rendered inline KaTeX math, tables, and TikZ SVGs (**Visual**) and raw LaTeX (**Code**) on a single CodeMirror 6 buffer with preserved cursor, scroll position, and undo history.
+- **Live PDF Preview & Bidirectional SyncTeX**: Lazy `pdf.js` viewer with viewport-centered zoom, Home/Reset view, in-PDF search, forward (`Mod-Shift-J`) and double-click inverse SyncTeX, **PDF Reader Modes** (`Auto`, `Paper`, `Sepia`, `Night`, `Smart-Dark`), and `git-latexdiff` **Visual PDF Diff**.
+- **Line-Aligned Review Rail & Track Changes**: Scroll-synced margin **Review Rail** with comment threads, suggested edits, **Suggesting mode**, single-click accept/reject hunks, and `changes`-package markup export/import (`\added`, `\deleted`, `\replaced`, `\comment`).
+- **Upgraded Figure & Float Peek**: Hover `\ref`, `\eqref`, or `\cite` to inspect figure images, KaTeX-rendered captions, or SyncTeX PDF crops (for tables, TikZ, algorithms, and equations), and click to jump straight to `\label`.
+- **Cite Anything & Zotero Integration**: Paste a DOI, `doi.org` URL, arXiv ID/URL, or OpenReview URL to fetch deduplicated BibTeX via `doi.org`, Crossref, arXiv, and OpenReview; or type `\cite{` to pick directly from local Zotero / Better BibTeX.
+- **Smart Paste Chip**: One-click non-modal conversion when pasting Markdown, CSV/TSV tables (with optional `booktabs`), URLs, or citation identifiers.
+- **Venue Budget Gauge & Preflight Guard**: Page/word budget tracking for ML/CS and scientific venues (`% !LUMEN budget = ...`) plus preflight & double-blind anonymity checks (`??`, missing files, author/institution/PDF metadata leaks).
+- **Command & Symbol Palette + Shortcuts Sheet**: Press `Mod-Shift-P` to reach every command and LaTeX symbol, or `Mod-Shift-/` (`?` when editor is unfocused or in palette) for the interactive shortcuts sheet.
+
+### Labs (Experimental Features)
+
+Experimental workflows can be toggled in Settings:
+
+- **Labs · Agent Edit Lens**: Highlights lines modified by external tools or AI agents (via `agent.tool.after`) with per-hunk **Keep / Revert** controls and 3-way line merge.
+- **Labs · Live Results Bridge**: Add `% !LUMEN results = metrics.json` (JSON/CSV/TSV) to generate a virtual `lumen-results.tex` overlay defining `\res{key}` without dirtying your Git working tree.
+- **Labs · Beamer Slide Strip & Presenter**: Slide navigator strip and presenter view when editing `\documentclass{beamer}`.
+- **Labs · Layout Diff Flash**: Briefly highlights changed PDF text spans and float page movements after each successful rebuild.
+
+---
+
+## 3-Tier Collaboration Walkthroughs
+
+Lumen TeX automatically classifies your workspace (override anytime in the Collaboration Wizard) and stores review items atomically in `.lumen-review/` (`threads/`, `replies/`, `suggestions/`, `manifest.json`) with conflict healing:
+
+1. **Personal** *(no remote)*
+   - Review threads and suggested edits stay in `.lumen-review/` and are kept untracked locally via `.git/info/exclude`.
+2. **Overleaf** *(official Git Bridge)*
+   - Connect your Overleaf project's Git remote (`https://git.overleaf.com/<projectId>`) in the Collaboration Wizard.
+   - Store your Overleaf Git Authentication Token in **Orca's encrypted plugin secret store** (`orca.secrets`); Lumen passes it ephemerally to `git` via `GIT_ASKPASS` (never written into `.git/config` or URLs).
+   - Pull, push (with preflight checks against accidental sidecar pushes), or exchange `changes`-package markup offline.
+   - *Note*: Lumen TeX contains no Overleaf source code. Overleaf integration uses only Overleaf's documented Git integration.
+3. **Shared Git / GitHub PR**
+   - Link or create a GitHub PR via the `gh` CLI, publish review comments/suggestions through a serialized outbox queue, and keep `.lumen-review/` synced with collaborators in Git.
+
+---
+
+## AI-on-Papers Workflow
+
+Collaborate with Claude, Codex, Gemini, or any Orca terminal agent without losing unsaved prose:
+
+- **Ask an Agent (`Mod-Shift-A`)** or **Ask Agent to Fix** on any compiler error/warning: sends a structured prompt to your chosen terminal or launches a new agent session **only when you click it**, instructing the agent to write proposed edits to `.lumen/agent-suggestions/<id>.json` for 1-click Accept/Reject in the Review Rail.
+- **Agent-Safe 3-Way Merge + Agent Edit Lens**: direct disk edits by agents merge line-by-line against your unsaved Visual-mode buffers cleanly.
+
+See [`docs/AI_AGENT_WORKFLOW.md`](docs/AI_AGENT_WORKFLOW.md) for the complete researcher + agent guide.
+
+---
+
+## Keyboard Shortcuts
+
+All shortcuts follow platform conventions automatically (`Mod` = `⌘` on macOS, `Ctrl` on Windows/Linux):
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Compile PDF | `⌘↵` | `Ctrl+Enter` |
+| Save file | `⌘S` | `Ctrl+S` |
+| Toggle PDF preview | `⌘\` | `Ctrl+\` |
+| Toggle Visual ↔ Code mode (`.tex`) | `⌥⇧V` | `Alt+Shift+V` |
+| Toggle Suggesting mode (`.tex`) | `⌥⇧S` | `Alt+Shift+S` |
+| Toggle Focus mode | `⌥⇧F` | `Alt+Shift+F` |
+| Open Command & Symbol Palette | `⇧⌘P` | `Ctrl+Shift+P` |
+| Keyboard Shortcuts Sheet | `⇧⌘/` | `Ctrl+Shift+/` |
+| SyncTeX forward to PDF | `⇧⌘J` | `Ctrl+Shift+J` |
+| Add review comment | `⇧⌘C` | `Ctrl+Shift+C` |
+| Add suggested edit | `⇧⌘E` | `Ctrl+Shift+E` |
+| Next / Previous review item | `F8` / `⇧F8` | `F8` / `Shift+F8` |
+| Ask an Agent | `⇧⌘A` | `Ctrl+Shift+A` |
+| Insert inline math (`$...$`) | `⌥⌘4` | `Ctrl+Alt+4` |
+| Insert display math (`\[...\]`) | `⇧⌘M` | `Ctrl+Shift+M` |
+| Bold / Italic / Underline / Emph / Link | `⌘B` / `⌘I` / `⌘U` / `⌘E` / `⌘K` | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+E` / `Ctrl+K` |
+| Find and replace | `⌘F` | `Ctrl+F` |
+| Jump to definition (or `Mod+Click`) | `F12` | `F12` |
+
+---
+
+## Permissions & Data
+
+Lumen TeX is a `trusted-worker` plugin (`main: worker/main.ts` in `orca-plugin.json`) paired with an isolated custom editor (`editor/index.html` for `.tex`, `.ltx`, `.latex`).
+
+| Orca Capability / Boundary | Why Lumen TeX Needs It |
+| --- | --- |
+| `workspace:read` | Read open projects, workspaces (names, branches, paths, SSH/paired host details), and agent status (`agent.status.changed`, `agent.tool.after`). |
+| `workspace:write` | Open Jump-to-Definition / SyncTeX target files in Orca (`editor.open`) and focus terminals for Ask an Agent. |
+| `storage:own` | Store build caches, per-project UI layout, first-run dismissal state, and crash-recovery drafts in the plugin's own storage folder. |
+| `settings:own` | Read and save Lumen TeX settings. |
+| `secrets:own` | Store and read your Overleaf Git Bridge token in **Orca's encrypted plugin secret store**. |
+| `notifications:show` | Show build status notifications and malformed agent-suggestion warnings. |
+| `agent:read` | Receive agent status and tool-edit notifications for Agent Edit Lens. |
+| `agent:launch` | Start an agent session **only when you explicitly click Ask an Agent** (never automatic). |
+| `terminal:send` | Send a structured prompt to your chosen terminal **only when you explicitly click Ask an Agent** (never automatic). |
+| **Trusted worker processes** | Runs in a separate Node.js process (`worker/main.ts`) with your user account's permissions. Spawns external tools (`latexmk`, `pdflatex`, `xelatex`, `lualatex`, `bibtex`, `biber`, `kpsewhich`, `dvisvgm`, `git`, `latexdiff`, `git-latexdiff`, `gh`, `ssh`, and `python3` on remote SSH hosts) with `shell: false`. |
+| **Network endpoints** | **Zero telemetry.** Outbound requests happen only for active features: `doi.org`, `api.crossref.org`, `export.arxiv.org`, `api2.openreview.net` (when you resolve a citation); `127.0.0.1:23119` (optional local Zotero / Better BibTeX probe); `github.com` / GHE via `gh` (when `githubSync` is on; can be disabled); `git.overleaf.com` (only when you configure Overleaf Git Bridge). |
+| **Workspace files created** | When used: `.lumen-review/` (review threads/suggestions), `.lumen/agent-suggestions/` (agent proposals), `.git/info/exclude` (private review excludes), and cached `lumen-results.tex` virtual overlays. |
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for architecture details and [`SECURITY.md`](SECURITY.md) for vulnerability reporting.
+
+---
+
+## Trademarks & Non-Affiliation
+
+> Overleaf is a trademark of Digital Science UK Ltd. GitHub is a trademark of GitHub, Inc. TeX is a trademark of the American Mathematical Society. Zotero is a trademark of the Corporation for Digital Scholarship. Lumen TeX is an independent open-source project and is not affiliated with, sponsored by, or endorsed by any of them.
+
+## License
+
+MIT License — see [`LICENSE`](LICENSE) and [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt).

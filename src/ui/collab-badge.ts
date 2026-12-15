@@ -1,0 +1,529 @@
+import { uiText } from '../i18n/index'
+import type { CollabStatus, CollabTierOverride, GhOutboxEntry, ReviewSharing } from '../protocol'
+import { createIcon } from './icons'
+
+export interface CollabBadgeOptions {
+  onSetOverride: (override: CollabTierOverride) => Promise<void> | void
+  onSetSharing: (sharing: ReviewSharing) => Promise<void> | void
+  onFetch: () => Promise<void> | void
+  onPull: (mode: 'ff-only' | 'merge') => Promise<void> | void
+  onRequestPush: () => Promise<void> | void
+  onCommitReview: () => Promise<void> | void
+  onMigrateReview: (dryRun: boolean) => Promise<void> | void
+  onOpenWizard: () => void
+  onMoveEmbeddedCredential?: (remote: string) => Promise<void> | void
+  onSyncGithub?: () => Promise<void> | void
+  onOutboxAction?: (opId: string | 'all', action: 'retry' | 'discard') => Promise<void> | void
+  onLoadOutbox?: () => Promise<GhOutboxEntry[]>
+  onOpenExternal?: (url: string) => void
+}
+
+export interface CollabBadgeController {
+  element: HTMLElement
+  setStatus(status: CollabStatus | null): void
+  setOutboxEntries(entries: GhOutboxEntry[]): void
+  closePopover(): void
+  destroy(): void
+}
+
+function formatLastSynced(ts: number | null): string {
+  if (!ts) return 'never'
+  try {
+    return new Date(ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
+export function formatBadgeSummary(status: CollabStatus): {
+  text: string
+  tone: 'neutral' | 'warning' | 'danger' | 'accent'
+  tooltip: string
+} {
+  const parts: string[] = []
+  let tone: 'neutral' | 'warning' | 'danger' | 'accent' = 'neutral'
+
+  if (status.effective === 'personal') {
+    parts.push(`● ${uiText('collabPersonal')}`)
+  } else if (status.effective === 'overleaf') {
+    let text = `⇅ ${uiText('collabOverleaf')}`
+    if (status.sync && (status.sync.ahead > 0 || status.sync.behind > 0)) {
+      text += ` · ${status.sync.ahead}↑ ${status.sync.behind}↓`
+    }
+    parts.push(text)
+    if (status.readiness === 'needs-setup') tone = 'warning'
+  } else {
+    const isGh = status.provider === 'github' || status.provider === 'ghe'
+    let text = isGh ? `⎇ ${uiText('collabGitHub')}` : `⎇ ${uiText('collabGit')}`
+    if (isGh && status.github) {
+      if (status.github.pr) {
+        text += ` · PR #${status.github.pr.number}`
+      } else if (status.github.authed) {
+        text += ' · link PR'
+        tone = 'accent'
+      } else {
+        tone = 'warning'
+      }
+    } else if (status.sync && (status.sync.ahead > 0 || status.sync.behind > 0)) {
+      text += ` · ${status.sync.ahead}↑ ${status.sync.behind}↓`
+    }
+    parts.push(text)
+  }
+
+  if (status.readiness === 'degraded') {
+    parts.push(uiText('collabOffline'))
+    tone = 'warning'
+  } else if (status.readiness === 'error') {
+    tone = 'danger'
+  } else if (status.readiness === 'needs-setup' && tone === 'neutral') {
+    tone = 'warning'
+  }
+
+  const lastSynced = status.sync?.fetchedAt ?? status.github?.lastSyncAt ?? null
+  const tooltip = [
+    status.reason,
+    lastSynced ? uiText('collabLastSynced', { time: formatLastSynced(lastSynced) }) : null
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  return { text: parts.join(' · '), tone, tooltip }
+}
+
+export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeController {
+  const root = document.createElement('div')
+  root.className = 'lt-collab-wrap'
+
+  const pill = document.createElement('button')
+  pill.type = 'button'
+  pill.className = 'lt-collab-pill is-neutral'
+  pill.setAttribute('aria-haspopup', 'dialog')
+  pill.setAttribute('aria-expanded', 'false')
+  pill.hidden = true
+
+  const pillDot = document.createElement('span')
+  pillDot.className = 'lt-collab-dot'
+  pillDot.setAttribute('aria-hidden', 'true')
+
+  const pillLabel = document.createElement('span')
+  pillLabel.className = 'lt-collab-label'
+  pill.append(pillDot, pillLabel)
+
+  const popover = document.createElement('div')
+  popover.className = 'lt-collab-popover'
+  popover.setAttribute('role', 'dialog')
+  popover.setAttribute('aria-label', uiText('collabModeOverride'))
+  popover.hidden = true
+
+  root.append(pill, popover)
+
+  let currentStatus: CollabStatus | null = null
+  let outboxEntries: GhOutboxEntry[] = []
+  let popoverOpen = false
+
+  function closePopover(): void {
+    if (!popoverOpen) return
+    popoverOpen = false
+    popover.hidden = true
+    pill.setAttribute('aria-expanded', 'false')
+  }
+
+  function renderPopover(): void {
+    popover.textContent = ''
+    if (!currentStatus) return
+    const st = currentStatus
+
+    // 1. Reason & branch info
+    const reasonBox = document.createElement('div')
+    reasonBox.className = 'lt-collab-section'
+    const reasonTitle = document.createElement('div')
+    reasonTitle.className = 'lt-collab-reason'
+    reasonTitle.textContent = st.reason || uiText('collabPersonal')
+    reasonBox.append(reasonTitle)
+
+    if (st.effective === 'overleaf' && st.branch && st.branch !== 'master') {
+      const branchNote = document.createElement('div')
+      branchNote.className = 'lt-muted lt-collab-sub'
+      branchNote.textContent = `Local branch ${st.branch} → Overleaf master`
+      reasonBox.append(branchNote)
+    }
+    if (st.message) {
+      const msgEl = document.createElement('div')
+      msgEl.className = 'lt-collab-msg lt-muted'
+      msgEl.textContent = st.message
+      reasonBox.append(msgEl)
+    }
+    popover.append(reasonBox)
+
+    // Embedded credential warning
+    const embedded = st.remotes.find((r) => r.hadEmbeddedCredential)
+    if (embedded && options.onMoveEmbeddedCredential) {
+      const credRow = document.createElement('div')
+      credRow.className = 'lt-collab-section'
+      const moveBtn = document.createElement('button')
+      moveBtn.type = 'button'
+      moveBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+      moveBtn.textContent = uiText('collabMoveCredential')
+      moveBtn.addEventListener('click', () => {
+        void Promise.resolve(options.onMoveEmbeddedCredential?.(embedded.name)).catch(() => undefined)
+      })
+      credRow.append(moveBtn)
+      popover.append(credRow)
+    }
+
+    // 2. Mode override radios
+    const modeSec = document.createElement('div')
+    modeSec.className = 'lt-collab-section'
+    const modeHdr = document.createElement('div')
+    modeHdr.className = 'lt-collab-sec-title'
+    modeHdr.textContent = uiText('collabModeOverride')
+    const modeGrid = document.createElement('div')
+    modeGrid.className = 'lt-collab-radios'
+    const overrides: Array<{ id: CollabTierOverride; label: string }> = [
+      { id: 'auto', label: uiText('collabModeAuto') },
+      { id: 'personal', label: uiText('collabPersonal') },
+      { id: 'overleaf', label: uiText('collabOverleaf') },
+      { id: 'shared', label: uiText('collabGit') }
+    ]
+    for (const ov of overrides) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = st.override === ov.id ? 'lt-seg-btn is-active' : 'lt-seg-btn'
+      btn.textContent = ov.label
+      btn.addEventListener('click', () => {
+        void Promise.resolve(options.onSetOverride(ov.id)).catch(() => undefined)
+      })
+      modeGrid.append(btn)
+    }
+    modeSec.append(modeHdr, modeGrid)
+    popover.append(modeSec)
+
+    // 3. Setup CTA if needed or overleaf/github
+    if (st.readiness === 'needs-setup' || st.effective !== 'personal') {
+      const setupRow = document.createElement('div')
+      setupRow.className = 'lt-collab-section lt-row-between'
+      const setupBtn = document.createElement('button')
+      setupBtn.type = 'button'
+      setupBtn.className = st.readiness === 'needs-setup' ? 'lt-btn lt-btn-sm lt-primary-btn' : 'lt-btn lt-btn-sm'
+      setupBtn.textContent = uiText('collabSetup')
+      setupBtn.addEventListener('click', () => {
+        closePopover()
+        options.onOpenWizard()
+      })
+      setupRow.append(setupBtn)
+      popover.append(setupRow)
+    }
+
+    // 4. Git Sync controls (when sync capability exists)
+    if (st.capabilities.includes('sync') || st.sync) {
+      const syncSec = document.createElement('div')
+      syncSec.className = 'lt-collab-section'
+      const syncInfo = document.createElement('div')
+      syncInfo.className = 'lt-row-between'
+      const countsEl = document.createElement('span')
+      countsEl.className = 'lt-collab-sync-counts'
+      countsEl.textContent = st.sync
+        ? `${st.sync.remote}/${st.sync.remoteBranch} · ${st.sync.ahead}↑ ${st.sync.behind}↓`
+        : uiText('collabFetch')
+      const timeEl = document.createElement('span')
+      timeEl.className = 'lt-muted'
+      timeEl.textContent = st.sync?.fetchedAt ? formatLastSynced(st.sync.fetchedAt) : ''
+      syncInfo.append(countsEl, timeEl)
+
+      const syncBtns = document.createElement('div')
+      syncBtns.className = 'lt-row-gap'
+
+      const fetchBtn = document.createElement('button')
+      fetchBtn.type = 'button'
+      fetchBtn.className = 'lt-btn lt-btn-sm'
+      fetchBtn.append(createIcon('refresh'), document.createTextNode(uiText('collabFetch')))
+      fetchBtn.addEventListener('click', () => {
+        void Promise.resolve(options.onFetch()).catch(() => undefined)
+      })
+
+      const pullBtn = document.createElement('button')
+      pullBtn.type = 'button'
+      pullBtn.className = 'lt-btn lt-btn-sm'
+      pullBtn.textContent = uiText('collabPull')
+      pullBtn.addEventListener('click', () => {
+        void Promise.resolve(options.onPull('ff-only')).catch(() => undefined)
+      })
+
+      const pushBtn = document.createElement('button')
+      pushBtn.type = 'button'
+      pushBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+      pushBtn.textContent = uiText('collabPush')
+      pushBtn.addEventListener('click', () => {
+        closePopover()
+        void Promise.resolve(options.onRequestPush()).catch(() => undefined)
+      })
+
+      syncBtns.append(fetchBtn, pullBtn, pushBtn)
+      syncSec.append(syncInfo, syncBtns)
+      popover.append(syncSec)
+    }
+
+    // 5. GitHub PR & Outbox section
+    if ((st.provider === 'github' || st.provider === 'ghe') && st.github) {
+      const ghSec = document.createElement('div')
+      ghSec.className = 'lt-collab-section'
+      const ghHdr = document.createElement('div')
+      ghHdr.className = 'lt-collab-sec-title'
+      ghHdr.textContent = uiText('collabGitHub')
+      ghSec.append(ghHdr)
+
+      if (st.github.pr) {
+        const pr = st.github.pr
+        const prRow = document.createElement('div')
+        prRow.className = 'lt-row-between'
+        const prTitle = document.createElement('span')
+        prTitle.className = 'lt-collab-pr-title'
+        prTitle.textContent = `PR #${pr.number}: ${pr.title}`
+        prRow.append(prTitle)
+
+        if (/^https?:\/\//i.test(pr.url)) {
+          const openLink = document.createElement('button')
+          openLink.type = 'button'
+          openLink.className = 'lt-btn lt-btn-sm'
+          openLink.append(createIcon('external'), document.createTextNode(uiText('ghOpenOnGithub')))
+          openLink.addEventListener('click', () => {
+            if (options.onOpenExternal) options.onOpenExternal(pr.url)
+            else void orca.shell?.openExternal(pr.url).catch(() => undefined)
+          })
+          prRow.append(openLink)
+        }
+        ghSec.append(prRow)
+      }
+
+      const ghActions = document.createElement('div')
+      ghActions.className = 'lt-row-gap'
+      if (options.onSyncGithub && st.github.pr) {
+        const syncGhBtn = document.createElement('button')
+        syncGhBtn.type = 'button'
+        syncGhBtn.className = 'lt-btn lt-btn-sm'
+        syncGhBtn.textContent = uiText('ghSyncNow')
+        syncGhBtn.addEventListener('click', () => {
+          void Promise.resolve(options.onSyncGithub?.()).catch(() => undefined)
+        })
+        ghActions.append(syncGhBtn)
+      }
+      const wizardPrBtn = document.createElement('button')
+      wizardPrBtn.type = 'button'
+      wizardPrBtn.className = 'lt-btn lt-btn-sm'
+      wizardPrBtn.textContent = st.github.pr ? uiText('ghLinkPr') : uiText('ghCreateReviewPr')
+      wizardPrBtn.addEventListener('click', () => {
+        closePopover()
+        options.onOpenWizard()
+      })
+      ghActions.append(wizardPrBtn)
+      ghSec.append(ghActions)
+
+      if (st.outbox.pending > 0 || st.outbox.failed > 0 || outboxEntries.length > 0) {
+        const outboxBox = document.createElement('div')
+        outboxBox.className = 'lt-collab-outbox'
+        const summary = document.createElement('div')
+        summary.className = 'lt-row-between'
+        const sumText = document.createElement('span')
+        sumText.textContent = uiText('collabOutboxStatus', {
+          pending: st.outbox.pending,
+          failed: st.outbox.failed
+        })
+        summary.append(sumText)
+        if (options.onOutboxAction) {
+          const retryBtn = document.createElement('button')
+          retryBtn.type = 'button'
+          retryBtn.className = 'lt-btn lt-btn-sm'
+          retryBtn.textContent = uiText('collabOutboxRetry')
+          retryBtn.addEventListener('click', () => {
+            void Promise.resolve(options.onOutboxAction?.('all', 'retry')).catch(() => undefined)
+          })
+          summary.append(retryBtn)
+        }
+        outboxBox.append(summary)
+
+        for (const entry of outboxEntries.slice(0, 5)) {
+          const row = document.createElement('div')
+          row.className = 'lt-collab-outbox-row lt-row-between'
+          const txt = document.createElement('span')
+          txt.className = 'lt-muted'
+          txt.textContent = `${entry.kind}: ${entry.summary}${entry.lastError ? ` (${entry.lastError})` : ''}`
+          row.append(txt)
+          if (options.onOutboxAction) {
+            const discardBtn = document.createElement('button')
+            discardBtn.type = 'button'
+            discardBtn.className = 'lt-btn lt-btn-sm'
+            discardBtn.textContent = uiText('collabOutboxDiscard')
+            discardBtn.addEventListener('click', () => {
+              void Promise.resolve(options.onOutboxAction?.(entry.opId, 'discard')).catch(() => undefined)
+            })
+            row.append(discardBtn)
+          }
+          outboxBox.append(row)
+        }
+        ghSec.append(outboxBox)
+      }
+
+      popover.append(ghSec)
+    }
+
+    // 6. Review sharing, migration & commit review notes
+    const revSec = document.createElement('div')
+    revSec.className = 'lt-collab-section'
+    const sharingRow = document.createElement('div')
+    sharingRow.className = 'lt-row-gap'
+    const privBtn = document.createElement('button')
+    privBtn.type = 'button'
+    privBtn.className = st.review.sharing === 'private' ? 'lt-seg-btn is-active' : 'lt-seg-btn'
+    privBtn.textContent = uiText('collabSharingPrivate')
+    privBtn.addEventListener('click', () => {
+      void Promise.resolve(options.onSetSharing('private')).catch(() => undefined)
+    })
+    const shBtn = document.createElement('button')
+    shBtn.type = 'button'
+    shBtn.className = st.review.sharing === 'shared' ? 'lt-seg-btn is-active' : 'lt-seg-btn'
+    shBtn.textContent = uiText('collabSharingShared')
+    shBtn.addEventListener('click', () => {
+      void Promise.resolve(options.onSetSharing('shared')).catch(() => undefined)
+    })
+    sharingRow.append(privBtn, shBtn)
+    revSec.append(sharingRow)
+
+    const revBtns = document.createElement('div')
+    revBtns.className = 'lt-row-gap'
+    if (st.review.uncommitted > 0 && st.isGitRepo) {
+      const commitBtn = document.createElement('button')
+      commitBtn.type = 'button'
+      commitBtn.className = 'lt-btn lt-btn-sm'
+      commitBtn.textContent = uiText('collabCommitReviewNotes', { n: st.review.uncommitted })
+      commitBtn.addEventListener('click', () => {
+        void Promise.resolve(options.onCommitReview()).catch(() => undefined)
+      })
+      revBtns.append(commitBtn)
+    }
+    if (st.review.layout === 'legacy' || st.review.layout === 'mixed') {
+      const previewBtn = document.createElement('button')
+      previewBtn.type = 'button'
+      previewBtn.className = 'lt-btn lt-btn-sm'
+      previewBtn.textContent = uiText('collabMigratePreview')
+      previewBtn.addEventListener('click', () => {
+        void Promise.resolve(options.onMigrateReview(true)).catch(() => undefined)
+      })
+      const runMigBtn = document.createElement('button')
+      runMigBtn.type = 'button'
+      runMigBtn.className = 'lt-btn lt-btn-sm'
+      runMigBtn.textContent = uiText('collabMigrateRun')
+      runMigBtn.addEventListener('click', () => {
+        void Promise.resolve(options.onMigrateReview(false)).catch(() => undefined)
+      })
+      revBtns.append(previewBtn, runMigBtn)
+    }
+    if (revBtns.childElementCount > 0) revSec.append(revBtns)
+    popover.append(revSec)
+  }
+
+  function positionPopover(): void {
+    if (!popoverOpen) return
+    const rect = pill.getBoundingClientRect()
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1024
+    const vh = window.innerHeight || document.documentElement.clientHeight || 768
+    const popRect = popover.getBoundingClientRect()
+    const popW = popRect.width || Math.min(340, vw * 0.92)
+    const popH = popRect.height || 0
+    const margin = 8
+
+    let left = rect.left
+    if (left + popW > vw - margin) {
+      left = Math.max(margin, rect.right - popW)
+    }
+    left = Math.max(margin, Math.min(left, vw - popW - margin))
+
+    let top = rect.bottom + 6
+    if (popH > 0 && top + popH > vh - margin && rect.top - popH - 6 >= margin) {
+      top = rect.top - popH - 6
+    }
+    top = Math.max(margin, Math.min(top, Math.max(margin, vh - margin - 40)))
+
+    popover.style.left = `${Math.round(left)}px`
+    popover.style.top = `${Math.round(top)}px`
+  }
+
+  function setStatus(status: CollabStatus | null): void {
+    currentStatus = status
+    if (!status) {
+      pill.hidden = true
+      closePopover()
+      return
+    }
+    pill.hidden = false
+    const summary = formatBadgeSummary(status)
+    pill.className = `lt-collab-pill is-${summary.tone}`
+    pillLabel.textContent = summary.text
+    pill.title = summary.tooltip
+    if (popoverOpen) {
+      renderPopover()
+      positionPopover()
+    }
+  }
+
+  pill.addEventListener('click', () => {
+    popoverOpen = !popoverOpen
+    popover.hidden = !popoverOpen
+    pill.setAttribute('aria-expanded', popoverOpen ? 'true' : 'false')
+    if (popoverOpen) {
+      renderPopover()
+      positionPopover()
+      if (options.onLoadOutbox && (currentStatus?.provider === 'github' || currentStatus?.provider === 'ghe')) {
+        void options
+          .onLoadOutbox()
+          .then((entries) => {
+            outboxEntries = entries
+            if (popoverOpen) {
+              renderPopover()
+              positionPopover()
+            }
+          })
+          .catch(() => undefined)
+      }
+    }
+  })
+
+  const onDocClick = (e: MouseEvent) => {
+    if (!popoverOpen) return
+    const target = e.target as Node | null
+    if (target && !root.contains(target)) {
+      closePopover()
+    }
+  }
+  const onDocKeyDown = (e: KeyboardEvent) => {
+    if (popoverOpen && e.key === 'Escape') {
+      e.preventDefault()
+      closePopover()
+      pill.focus()
+    }
+  }
+  const onWindowResize = () => {
+    if (popoverOpen) positionPopover()
+  }
+  document.addEventListener('mousedown', onDocClick)
+  document.addEventListener('keydown', onDocKeyDown)
+  window.addEventListener('resize', onWindowResize)
+
+  return {
+    element: root,
+    setStatus,
+    setOutboxEntries(entries) {
+      outboxEntries = entries
+      if (popoverOpen) {
+        renderPopover()
+        positionPopover()
+      }
+    },
+    closePopover,
+    destroy() {
+      document.removeEventListener('mousedown', onDocClick)
+      document.removeEventListener('keydown', onDocKeyDown)
+      window.removeEventListener('resize', onWindowResize)
+      root.remove()
+    }
+  }
+}

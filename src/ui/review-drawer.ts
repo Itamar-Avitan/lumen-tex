@@ -1,0 +1,1063 @@
+// Diff & Sync drawer for Lumen TeX:
+// (1) Diff: Git Source Diff & Async Visual Diff PDF (git-latexdiff / latexdiff)
+// (2) GitHub PR: PR picker/link/create (incl. whole-document review PR), PR sync, batched Review Publish dialog
+// (3) Overleaf: Official Git-Bridge status, token management, and Fetch/Pull/Push with Push Risk Preflight dialog.
+import { uiText } from '../i18n/index'
+import type {
+  CollabStatus,
+  GitCommitInfo,
+  GitDiffFile,
+  GithubPrRef,
+  PushPreflight,
+  ReviewState,
+  ReviewSuggestion,
+  ReviewThread
+} from '../protocol'
+import { createIcon } from './icons'
+
+export type ReviewTab = 'diff' | 'github' | 'overleaf' | 'comments' | 'git'
+
+export interface OverleafStatusInfo {
+  configured: boolean
+  projectId: string | null
+  remoteName: string | null
+  ahead: number
+  behind: number
+  hasToken: boolean
+  protection: 'os-keyring' | 'unavailable'
+  message?: string
+}
+
+export interface GithubPublishResultItem {
+  itemId: string
+  fidelity: 'line' | 'file' | 'conversation' | 'queued-needs-push' | 'failed'
+  url?: string
+  message?: string
+}
+
+export interface ReviewDrawerOptions {
+  // Legacy optional shims (removed in M6 cleanup)
+  onAddComment?: (text: string) => Promise<void> | void
+  onAddSuggestion?: (proposedText: string, rationale: string) => Promise<void> | void
+  onReplyThread?: (threadId: string, text: string) => Promise<void> | void
+  onToggleResolveThread?: (threadId: string) => Promise<void> | void
+  onDeleteThread?: (threadId: string) => Promise<void> | void
+  onAcceptSuggestion?: (suggestionId: string) => Promise<void> | void
+  onRejectSuggestion?: (suggestionId: string) => Promise<void> | void
+  onDeleteSuggestion?: (suggestionId: string) => Promise<void> | void
+  onFocusItem?: (item: ReviewThread | ReviewSuggestion) => void
+  onExportReviewNotes?: () => void
+  onImportLatexMarkup?: () => void
+  getSelectionPreview?: () => string
+
+  // Diff & Visual Diff
+  onRefreshGitLog: () => Promise<void> | void
+  onLoadGitDiff: (baseRev: string, targetRev: string) => Promise<void> | void
+  onGenerateVisualDiffPdf: (baseRev: string, targetRev: string) => Promise<void> | void
+
+  // Overleaf
+  onRefreshOverleafStatus: () => Promise<void> | void
+  onSaveOverleafSecret?: (key: 'overleaf_git_token', value: string) => Promise<void>
+  onClearOverleafSecret?: (key: 'overleaf_git_token') => Promise<void>
+  onFetchOverleaf?: () => Promise<void> | void
+  onPullOverleaf?: (mode: 'ff-only' | 'merge') => Promise<void> | void
+  onOpenCollabWizard?: () => void
+  onSetGithubSync?: (enabled: boolean) => Promise<void> | void
+
+  // Push Risk Preflight
+  onRequestPushPreflight?: () => Promise<PushPreflight | null> | PushPreflight | null
+  onExecutePush?: (preflightId: string, acknowledgeRisk: boolean) => Promise<void> | void
+  onExportMarkupBeforePush?: () => Promise<void> | void
+
+  // GitHub PR
+  onListGithubPrs?: (opts?: { state?: 'open' | 'all'; mine?: boolean }) => Promise<GithubPrRef[]> | GithubPrRef[]
+  onLinkGithubPr?: (number: number | null) => Promise<void> | void
+  onCreateGithubPr?: (opts: {
+    title: string
+    base?: string
+    draft?: boolean
+    mode?: 'changes' | 'whole-document'
+  }) => Promise<void> | void
+  onSyncGithubPr?: () => Promise<void> | void
+  onPublishGithub?: (opts: {
+    itemIds: string[]
+    mode: 'review' | 'individual'
+  }) => Promise<{ results: GithubPublishResultItem[] } | void>
+  onOpenExternalUrl?: (url: string) => void
+
+  onClose?: () => void
+}
+
+export interface ReviewDrawerController {
+  element: HTMLElement
+  setOpen(open: boolean): void
+  isOpen(): boolean
+  setTab(tab: ReviewTab): void
+  /** @deprecated Legacy no-op shim; inline composer now lives in Review Rail. */
+  openCommentComposer(): void
+  /** @deprecated Legacy no-op shim; inline composer now lives in Review Rail. */
+  openSuggestionComposer(): void
+  /** @deprecated Kept for pre-M6 compat and GitHub Publish item listing. */
+  setReviewState(state: ReviewState, driftedIds?: ReadonlySet<string>): void
+  setCollabStatus(status: CollabStatus | null): void
+  setGithubPrs(prs: GithubPrRef[]): void
+  openGithubPublishDialog(items?: { threads?: ReviewThread[]; suggestions?: ReviewSuggestion[] }): void
+  openPushPreflightDialog(preflight: PushPreflight): void
+  setGitLog(data: { isGitRepo: boolean; branch: string | null; head: string | null; commits: GitCommitInfo[] }): void
+  setGitDiff(data: { isGitRepo: boolean; baseRev: string; targetRev: string; files: GitDiffFile[] }): void
+  setVisualDiffStatus(status: { state: 'idle' | 'running' | 'ready' | 'failed'; message?: string }): void
+  setOverleafStatus(status: OverleafStatusInfo | null): void
+  setOverleafMessage(message: string | null, isError?: boolean): void
+  setGithubSyncConfig?(opts: { enabled: boolean; pollSeconds: number }): void
+  destroy(): void
+}
+
+function normalizeTab(tab: ReviewTab): 'diff' | 'github' | 'overleaf' {
+  if (tab === 'comments' || tab === 'git' || tab === 'diff') return 'diff'
+  return tab
+}
+
+export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerController {
+  const root = document.createElement('aside')
+  root.className = 'lt-review-drawer'
+  root.setAttribute('aria-label', uiText('diffAndSync'))
+  root.hidden = true
+
+  // ---- Header + Tabs
+  const header = document.createElement('div')
+  header.className = 'lt-drawer-header'
+  const title = document.createElement('span')
+  title.className = 'lt-drawer-title'
+  title.textContent = uiText('diffAndSync')
+  const spacer = document.createElement('span')
+  spacer.className = 'lt-spacer'
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'button'
+  closeBtn.className = 'lt-icon-btn'
+  closeBtn.title = uiText('closeNamed', { name: uiText('diffAndSync') })
+  closeBtn.setAttribute('aria-label', uiText('closeNamed', { name: uiText('diffAndSync') }))
+  closeBtn.append(createIcon('close'))
+  closeBtn.addEventListener('click', () => {
+    setOpen(false)
+    options.onClose?.()
+  })
+  header.append(title, spacer, closeBtn)
+
+  const tabBar = document.createElement('div')
+  tabBar.className = 'lt-tabs'
+  tabBar.setAttribute('role', 'tablist')
+  tabBar.setAttribute('aria-label', uiText('diffAndSync'))
+
+  const makeTab = (id: 'diff' | 'github' | 'overleaf', label: string, iconName: Parameters<typeof createIcon>[0]) => {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'lt-tab-btn'
+    btn.setAttribute('role', 'tab')
+    btn.setAttribute('aria-selected', 'false')
+    btn.dataset.tab = id
+    btn.append(createIcon(iconName), document.createTextNode(label))
+    btn.addEventListener('click', () => setTab(id))
+    return btn
+  }
+
+  const diffTabBtn = makeTab('diff', uiText('diffTabLabel'), 'diff')
+  const githubTabBtn = makeTab('github', uiText('githubTabLabel'), 'github')
+  const overleafTabBtn = makeTab('overleaf', uiText('overleafTabLabel'), 'overleaf')
+  tabBar.append(diffTabBtn, githubTabBtn, overleafTabBtn)
+
+  const body = document.createElement('div')
+  body.className = 'lt-review-body'
+
+  // ================================================================== Tab 1: Git & Visual Diff
+  const diffPane = document.createElement('div')
+  diffPane.className = 'lt-tab-pane'
+  diffPane.setAttribute('role', 'tabpanel')
+
+  const gitControls = document.createElement('div')
+  gitControls.className = 'lt-git-controls'
+
+  const gitHeaderRow = document.createElement('div')
+  gitHeaderRow.className = 'lt-row-between'
+  const gitRepoLabel = document.createElement('span')
+  gitRepoLabel.className = 'lt-muted'
+  gitRepoLabel.textContent = uiText('gitRepoLabel')
+  const gitRefreshBtn = document.createElement('button')
+  gitRefreshBtn.type = 'button'
+  gitRefreshBtn.className = 'lt-btn lt-btn-sm'
+  gitRefreshBtn.append(createIcon('refresh'), document.createTextNode(uiText('refreshLog')))
+  gitRefreshBtn.addEventListener('click', () => void options.onRefreshGitLog())
+  gitHeaderRow.append(gitRepoLabel, gitRefreshBtn)
+
+  const revGrid = document.createElement('div')
+  revGrid.className = 'lt-rev-grid'
+
+  const baseLabel = document.createElement('label')
+  baseLabel.className = 'lt-field-label'
+  baseLabel.textContent = uiText('baseRev')
+  const baseSelect = document.createElement('select')
+  baseSelect.className = 'lt-select'
+  baseSelect.setAttribute('aria-label', uiText('baseRev'))
+  baseLabel.append(baseSelect)
+
+  const targetLabel = document.createElement('label')
+  targetLabel.className = 'lt-field-label'
+  targetLabel.textContent = uiText('targetRev')
+  const targetSelect = document.createElement('select')
+  targetSelect.className = 'lt-select'
+  targetSelect.setAttribute('aria-label', uiText('targetRev'))
+  targetLabel.append(targetSelect)
+  revGrid.append(baseLabel, targetLabel)
+
+  const gitBtns = document.createElement('div')
+  gitBtns.className = 'lt-row-gap'
+  const sourceDiffBtn = document.createElement('button')
+  sourceDiffBtn.type = 'button'
+  sourceDiffBtn.className = 'lt-btn lt-btn-sm'
+  sourceDiffBtn.textContent = uiText('showSourceDiff')
+  sourceDiffBtn.addEventListener('click', () => {
+    void options.onLoadGitDiff(baseSelect.value || 'HEAD~1', targetSelect.value || 'WORKTREE')
+  })
+
+  const visualDiffBtn = document.createElement('button')
+  visualDiffBtn.type = 'button'
+  visualDiffBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+  visualDiffBtn.append(createIcon('diff'), document.createTextNode(uiText('generateVisualDiffBtn')))
+  visualDiffBtn.addEventListener('click', () => {
+    void options.onGenerateVisualDiffPdf(baseSelect.value || 'HEAD~1', targetSelect.value || 'WORKTREE')
+  })
+  gitBtns.append(sourceDiffBtn, visualDiffBtn)
+
+  const visualDiffBanner = document.createElement('div')
+  visualDiffBanner.className = 'lt-inline-status'
+  visualDiffBanner.hidden = true
+
+  gitControls.append(gitHeaderRow, revGrid, gitBtns, visualDiffBanner)
+
+  const gitDiffContainer = document.createElement('div')
+  gitDiffContainer.className = 'lt-git-diff-list'
+
+  diffPane.append(gitControls, gitDiffContainer)
+
+  // ================================================================== Tab 2: GitHub PR Sync & Publish
+  const githubPane = document.createElement('div')
+  githubPane.className = 'lt-tab-pane'
+  githubPane.setAttribute('role', 'tabpanel')
+  githubPane.hidden = true
+
+  const ghLinkedCard = document.createElement('div')
+  ghLinkedCard.className = 'lt-ol-card lt-gh-card'
+  const ghHead = document.createElement('div')
+  ghHead.className = 'lt-row-between'
+  const ghTitle = document.createElement('strong')
+  ghTitle.textContent = uiText('ghCardTitle')
+  const ghListBtn = document.createElement('button')
+  ghListBtn.type = 'button'
+  ghListBtn.className = 'lt-btn lt-btn-sm'
+  ghListBtn.append(createIcon('refresh'), document.createTextNode(uiText('ghListPrs')))
+  ghHead.append(ghTitle, ghListBtn)
+
+  const ghStatusBox = document.createElement('div')
+  ghStatusBox.className = 'lt-ol-status lt-muted'
+  ghStatusBox.textContent = uiText('ghNoLinkedPr')
+
+  const ghSyncLine = document.createElement('div')
+  ghSyncLine.className = 'lt-gh-sync-line lt-row-between lt-muted'
+  ghSyncLine.hidden = true
+  const ghSyncLineText = document.createElement('span')
+  const ghSyncTurnOffBtn = document.createElement('button')
+  ghSyncTurnOffBtn.type = 'button'
+  ghSyncTurnOffBtn.className = 'lt-btn lt-btn-sm'
+  ghSyncTurnOffBtn.textContent = uiText('ghTurnOffSync')
+  ghSyncTurnOffBtn.addEventListener('click', () => {
+    void options.onSetGithubSync?.(false)
+  })
+  ghSyncLine.append(ghSyncLineText, ghSyncTurnOffBtn)
+
+  const ghActionRow = document.createElement('div')
+  ghActionRow.className = 'lt-row-gap'
+  const ghSyncBtn = document.createElement('button')
+  ghSyncBtn.type = 'button'
+  ghSyncBtn.className = 'lt-btn lt-btn-sm'
+  ghSyncBtn.textContent = uiText('ghSyncNow')
+  ghSyncBtn.addEventListener('click', () => void options.onSyncGithubPr?.())
+
+  const ghOpenPublishBtn = document.createElement('button')
+  ghOpenPublishBtn.type = 'button'
+  ghOpenPublishBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+  ghOpenPublishBtn.textContent = uiText('ghPublishToPr')
+
+  const ghUnlinkBtn = document.createElement('button')
+  ghUnlinkBtn.type = 'button'
+  ghUnlinkBtn.className = 'lt-btn lt-btn-sm'
+  ghUnlinkBtn.textContent = uiText('ghUnlink')
+  ghUnlinkBtn.hidden = true
+  ghUnlinkBtn.addEventListener('click', () => void options.onLinkGithubPr?.(null))
+
+  const ghOpenUrlBtn = document.createElement('button')
+  ghOpenUrlBtn.type = 'button'
+  ghOpenUrlBtn.className = 'lt-btn lt-btn-sm'
+  ghOpenUrlBtn.hidden = true
+  ghOpenUrlBtn.append(createIcon('external'), document.createTextNode(uiText('ghOpenOnGithub')))
+
+  ghActionRow.append(ghSyncBtn, ghOpenPublishBtn, ghOpenUrlBtn, ghUnlinkBtn)
+
+  const ghPrPickerList = document.createElement('div')
+  ghPrPickerList.className = 'lt-gh-pr-list'
+
+  const ghCreateBox = document.createElement('div')
+  ghCreateBox.className = 'lt-gh-create-box'
+  const ghCreateTitleLbl = document.createElement('label')
+  ghCreateTitleLbl.className = 'lt-field-label'
+  ghCreateTitleLbl.textContent = uiText('ghCreateReviewPr')
+  const ghCreateTitleInput = document.createElement('input')
+  ghCreateTitleInput.type = 'text'
+  ghCreateTitleInput.className = 'lt-input'
+  ghCreateTitleInput.placeholder = uiText('ghReviewPrTitlePlaceholder')
+  ghCreateTitleInput.setAttribute('aria-label', uiText('ghCreateReviewPr'))
+  ghCreateTitleLbl.append(ghCreateTitleInput)
+
+  const ghCreateOptsRow = document.createElement('div')
+  ghCreateOptsRow.className = 'lt-row-gap'
+  const ghCreateModeSelect = document.createElement('select')
+  ghCreateModeSelect.className = 'lt-select'
+  ghCreateModeSelect.setAttribute('aria-label', uiText('ghReviewPrModeAria'))
+  const optChanges = document.createElement('option')
+  optChanges.value = 'changes'
+  optChanges.textContent = uiText('ghChangesSinceBase')
+  const optWhole = document.createElement('option')
+  optWhole.value = 'whole-document'
+  optWhole.textContent = uiText('ghCreateWholeDocPr')
+  ghCreateModeSelect.append(optChanges, optWhole)
+
+  const ghCreateBaseInput = document.createElement('input')
+  ghCreateBaseInput.type = 'text'
+  ghCreateBaseInput.className = 'lt-input'
+  ghCreateBaseInput.placeholder = uiText('ghBaseBranchPlaceholder')
+  ghCreateBaseInput.setAttribute('aria-label', uiText('ghBaseBranchPlaceholder'))
+
+  const ghDraftLabel = document.createElement('label')
+  ghDraftLabel.className = 'lt-checkbox-label'
+  const ghDraftCheckbox = document.createElement('input')
+  ghDraftCheckbox.type = 'checkbox'
+  ghDraftCheckbox.checked = true
+  ghDraftLabel.append(ghDraftCheckbox, document.createTextNode(uiText('ghDraftLabel')))
+
+  const ghCreateBtn = document.createElement('button')
+  ghCreateBtn.type = 'button'
+  ghCreateBtn.className = 'lt-btn lt-btn-sm'
+  ghCreateBtn.textContent = uiText('ghCreatePrBtn')
+  ghCreateBtn.addEventListener('click', () => {
+    const titleVal = ghCreateTitleInput.value.trim() || 'Review from Lumen TeX'
+    const baseVal = ghCreateBaseInput.value.trim() || undefined
+    const mode = ghCreateModeSelect.value === 'whole-document' ? 'whole-document' : 'changes'
+    void options.onCreateGithubPr?.({
+      title: titleVal,
+      base: baseVal,
+      draft: ghDraftCheckbox.checked,
+      mode
+    })
+  })
+  ghCreateOptsRow.append(ghCreateModeSelect, ghCreateBaseInput, ghDraftLabel, ghCreateBtn)
+  ghCreateBox.append(ghCreateTitleLbl, ghCreateOptsRow)
+
+  const ghMsgBox = document.createElement('div')
+  ghMsgBox.className = 'lt-inline-status'
+  ghMsgBox.hidden = true
+
+  ghLinkedCard.append(ghHead, ghStatusBox, ghSyncLine, ghActionRow, ghPrPickerList, ghCreateBox, ghMsgBox)
+  githubPane.append(ghLinkedCard)
+
+  // ================================================================== Tab 3: Overleaf Git Integration
+  const overleafPane = document.createElement('div')
+  overleafPane.className = 'lt-tab-pane'
+  overleafPane.setAttribute('role', 'tabpanel')
+  overleafPane.hidden = true
+
+  const olCard = document.createElement('div')
+  olCard.className = 'lt-ol-card'
+  const olHead = document.createElement('div')
+  olHead.className = 'lt-row-between'
+  const olTitle = document.createElement('strong')
+  olTitle.textContent = uiText('overleafBridgeTitle')
+  const olHeadBtns = document.createElement('div')
+  olHeadBtns.className = 'lt-row-gap'
+  if (options.onOpenCollabWizard) {
+    const olSetupBtn = document.createElement('button')
+    olSetupBtn.type = 'button'
+    olSetupBtn.className = 'lt-btn lt-btn-sm'
+    olSetupBtn.textContent = uiText('collabSetup')
+    olSetupBtn.addEventListener('click', () => options.onOpenCollabWizard?.())
+    olHeadBtns.append(olSetupBtn)
+  }
+  const olRefreshBtn = document.createElement('button')
+  olRefreshBtn.type = 'button'
+  olRefreshBtn.className = 'lt-btn lt-btn-sm'
+  olRefreshBtn.append(createIcon('refresh'), document.createTextNode(uiText('overleafCheckStatus')))
+  olRefreshBtn.addEventListener('click', () => void options.onRefreshOverleafStatus())
+  olHeadBtns.append(olRefreshBtn)
+  olHead.append(olTitle, olHeadBtns)
+
+  const olStatusBox = document.createElement('div')
+  olStatusBox.className = 'lt-ol-status lt-muted'
+  olStatusBox.textContent = uiText('overleafStatusHint')
+
+  const olSyncRow = document.createElement('div')
+  olSyncRow.className = 'lt-row-gap'
+  const olFetchBtn = document.createElement('button')
+  olFetchBtn.type = 'button'
+  olFetchBtn.className = 'lt-btn lt-btn-sm'
+  olFetchBtn.textContent = uiText('collabFetch')
+  olFetchBtn.addEventListener('click', () => void options.onFetchOverleaf?.())
+
+  const olPullBtn = document.createElement('button')
+  olPullBtn.type = 'button'
+  olPullBtn.className = 'lt-btn lt-btn-sm'
+  olPullBtn.textContent = uiText('collabPull')
+  olPullBtn.addEventListener('click', () => void options.onPullOverleaf?.('ff-only'))
+
+  const olPushBtn = document.createElement('button')
+  olPushBtn.type = 'button'
+  olPushBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+  olPushBtn.textContent = uiText('collabPush')
+  olPushBtn.addEventListener('click', async () => {
+    const preflight = await options.onRequestPushPreflight?.()
+    if (preflight) openPushPreflightDialog(preflight)
+  })
+  olSyncRow.append(olFetchBtn, olPullBtn, olPushBtn)
+
+  const olMsgBox = document.createElement('div')
+  olMsgBox.className = 'lt-inline-status'
+  olMsgBox.hidden = true
+
+  // Progressive disclosure for Git Token secret input
+  const olTokenDetails = document.createElement('details')
+  olTokenDetails.className = 'lt-ol-secret-group'
+  const olTokenSummary = document.createElement('summary')
+  olTokenSummary.className = 'lt-field-label'
+  olTokenSummary.textContent = uiText('overleafTokenLabel')
+  const olTokenRow = document.createElement('div')
+  olTokenRow.className = 'lt-row-gap'
+  const olTokenInput = document.createElement('input')
+  olTokenInput.type = 'password'
+  olTokenInput.className = 'lt-input'
+  olTokenInput.placeholder = uiText('overleafTokenPlaceholder')
+  olTokenInput.setAttribute('aria-label', uiText('overleafSetToken'))
+  const olTokenSave = document.createElement('button')
+  olTokenSave.type = 'button'
+  olTokenSave.className = 'lt-btn lt-btn-sm'
+  olTokenSave.textContent = uiText('overleafSaveBtn')
+  olTokenSave.addEventListener('click', async () => {
+    const val = olTokenInput.value.trim()
+    if (!val || !options.onSaveOverleafSecret) return
+    await options.onSaveOverleafSecret('overleaf_git_token', val)
+    olTokenInput.value = ''
+    await options.onRefreshOverleafStatus()
+  })
+  const olTokenClear = document.createElement('button')
+  olTokenClear.type = 'button'
+  olTokenClear.className = 'lt-btn lt-btn-sm'
+  olTokenClear.textContent = uiText('overleafSaveClear')
+  olTokenClear.addEventListener('click', async () => {
+    if (!options.onClearOverleafSecret) return
+    await options.onClearOverleafSecret('overleaf_git_token')
+    await options.onRefreshOverleafStatus()
+  })
+  olTokenRow.append(olTokenInput, olTokenSave, olTokenClear)
+  olTokenDetails.append(olTokenSummary, olTokenRow)
+
+  const olBridgeNote = document.createElement('div')
+  olBridgeNote.className = 'lt-ol-notice lt-muted'
+  olBridgeNote.textContent = uiText('overleafBridgeNote')
+
+  olCard.append(olHead, olStatusBox, olSyncRow, olMsgBox, olTokenDetails, olBridgeNote)
+  overleafPane.append(olCard)
+
+  // ---- Modal / Dialog overlay inside drawer (for GitHub Publish & Push Risk Preflight)
+  const dialogHost = document.createElement('div')
+  dialogHost.className = 'lt-drawer-dialog-host'
+  dialogHost.hidden = true
+
+  body.append(diffPane, githubPane, overleafPane)
+  root.append(header, tabBar, body, dialogHost)
+
+  // ---- Internal state
+  let open = false
+  let currentTab: 'diff' | 'github' | 'overleaf' = 'diff'
+  let reviewState: ReviewState = { version: 1, threads: [], suggestions: [] }
+  let currentCollabStatus: CollabStatus | null = null
+  let currentPrs: GithubPrRef[] = []
+  let ghSyncEnabled = true
+  let ghPollSeconds = 60
+
+  function setOpen(next: boolean) {
+    open = next
+    root.hidden = !next
+  }
+
+  function setTab(tab: ReviewTab) {
+    const norm = normalizeTab(tab)
+    currentTab = norm
+    diffTabBtn.classList.toggle('is-active', norm === 'diff')
+    githubTabBtn.classList.toggle('is-active', norm === 'github')
+    overleafTabBtn.classList.toggle('is-active', norm === 'overleaf')
+    diffTabBtn.setAttribute('aria-selected', String(norm === 'diff'))
+    githubTabBtn.setAttribute('aria-selected', String(norm === 'github'))
+    overleafTabBtn.setAttribute('aria-selected', String(norm === 'overleaf'))
+    diffPane.hidden = norm !== 'diff'
+    githubPane.hidden = norm !== 'github'
+    overleafPane.hidden = norm !== 'overleaf'
+  }
+  setTab('diff')
+
+  function closeDialog() {
+    dialogHost.hidden = true
+    dialogHost.replaceChildren()
+  }
+
+  function renderGithubCard() {
+    const gh = currentCollabStatus?.github
+    ghSyncLine.hidden = true
+    if (!gh) {
+      ghStatusBox.textContent =
+        currentCollabStatus?.provider === 'github' || currentCollabStatus?.provider === 'ghe'
+          ? uiText('ghCheckingPr')
+          : uiText('ghNoRemote')
+      ghUnlinkBtn.hidden = true
+      ghOpenUrlBtn.hidden = true
+      ghSyncBtn.disabled = true
+      return
+    }
+    if (!gh.ghFound) {
+      ghStatusBox.textContent = uiText('ghCliMissing')
+      ghUnlinkBtn.hidden = true
+      ghOpenUrlBtn.hidden = true
+      ghSyncBtn.disabled = true
+      return
+    }
+    if (!gh.authed) {
+      ghStatusBox.textContent = uiText('ghCliNotAuthed')
+      ghUnlinkBtn.hidden = true
+      ghOpenUrlBtn.hidden = true
+      ghSyncBtn.disabled = true
+      return
+    }
+    if (gh.pr) {
+      ghStatusBox.textContent = `Linked PR #${gh.pr.number}: ${gh.pr.title} (${gh.pr.state}${gh.pr.isDraft ? ', draft' : ''})`
+      ghUnlinkBtn.hidden = false
+      ghSyncBtn.disabled = false
+      ghSyncLine.hidden = false
+      ghSyncLineText.textContent = ghSyncEnabled
+        ? uiText('ghSyncStatusLine', { number: gh.pr.number, seconds: ghPollSeconds })
+        : uiText('ghSyncPausedLine')
+      ghSyncTurnOffBtn.hidden = !ghSyncEnabled
+      if (/^https?:\/\//i.test(gh.pr.url)) {
+        ghOpenUrlBtn.hidden = false
+        ghOpenUrlBtn.onclick = () => {
+          if (options.onOpenExternalUrl) options.onOpenExternalUrl(gh.pr!.url)
+          else void orca?.shell?.openExternal(gh.pr!.url).catch(() => undefined)
+        }
+      } else {
+        ghOpenUrlBtn.hidden = true
+      }
+    } else {
+      ghStatusBox.textContent = uiText('ghSignedInPrompt', { login: gh.login ?? 'GitHub user' })
+      ghUnlinkBtn.hidden = true
+      ghOpenUrlBtn.hidden = true
+      ghSyncBtn.disabled = true
+    }
+  }
+
+  function renderPrPicker() {
+    ghPrPickerList.replaceChildren()
+    if (currentPrs.length === 0) return
+    const hdr = document.createElement('div')
+    hdr.className = 'lt-collab-sec-title'
+    hdr.textContent = uiText('ghOpenPrsHeading')
+    ghPrPickerList.append(hdr)
+    for (const pr of currentPrs) {
+      const row = document.createElement('div')
+      row.className = 'lt-gh-pr-row lt-row-between'
+      const info = document.createElement('span')
+      info.className = 'lt-gh-pr-label'
+      info.textContent = `#${pr.number} · ${pr.title} (${pr.baseRefName})`
+      const linkBtn = document.createElement('button')
+      linkBtn.type = 'button'
+      linkBtn.className = 'lt-btn lt-btn-sm'
+      linkBtn.textContent = uiText('ghLinkPr')
+      linkBtn.addEventListener('click', () => void options.onLinkGithubPr?.(pr.number))
+      row.append(info, linkBtn)
+      ghPrPickerList.append(row)
+    }
+  }
+
+  ghListBtn.addEventListener('click', async () => {
+    if (!options.onListGithubPrs) return
+    try {
+      const prs = await options.onListGithubPrs({ state: 'open' })
+      currentPrs = prs ?? []
+      renderPrPicker()
+    } catch (err) {
+      ghMsgBox.hidden = false
+      ghMsgBox.className = 'lt-inline-status is-failed'
+      ghMsgBox.textContent = err instanceof Error ? err.message : 'Failed to list PRs.'
+    }
+  })
+
+  function openGithubPublishDialog(items?: { threads?: ReviewThread[]; suggestions?: ReviewSuggestion[] }) {
+    setOpen(true)
+    setTab('github')
+    dialogHost.replaceChildren()
+    dialogHost.hidden = false
+
+    const dialog = document.createElement('div')
+    dialog.className = 'lt-drawer-dialog'
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('aria-modal', 'true')
+    dialog.setAttribute('aria-label', uiText('ghPublishToPr'))
+
+    const dHead = document.createElement('div')
+    dHead.className = 'lt-row-between'
+    const dTitle = document.createElement('strong')
+    dTitle.textContent = uiText('ghPublishToPr')
+    const dClose = document.createElement('button')
+    dClose.type = 'button'
+    dClose.className = 'lt-icon-btn'
+    dClose.setAttribute('aria-label', uiText('cancel'))
+    dClose.append(createIcon('close'))
+    dClose.addEventListener('click', closeDialog)
+    dHead.append(dTitle, dClose)
+
+    const threads = (items?.threads ?? reviewState.threads).filter((t) => t.source === 'local' && !t.external)
+    const suggestions = (items?.suggestions ?? reviewState.suggestions).filter(
+      (s) => (s.source === 'local' || s.source === 'track' || s.source === 'agent') && s.status === 'pending' && !s.external
+    )
+
+    const list = document.createElement('div')
+    list.className = 'lt-gh-publish-list'
+    const selectedIds = new Set<string>()
+
+    const addItemRow = (id: string, kind: string, loc: string, preview: string) => {
+      selectedIds.add(id)
+      const row = document.createElement('label')
+      row.className = 'lt-gh-publish-item'
+      const cb = document.createElement('input')
+      cb.type = 'checkbox'
+      cb.checked = true
+      cb.addEventListener('change', () => {
+        if (cb.checked) selectedIds.add(id)
+        else selectedIds.delete(id)
+      })
+      const badge = document.createElement('span')
+      badge.className = 'lt-badge lt-badge-muted'
+      badge.textContent = kind
+      const textSpan = document.createElement('span')
+      textSpan.textContent = `${loc} — ${preview.slice(0, 80)}`
+      row.append(cb, badge, textSpan)
+      list.append(row)
+    }
+
+    for (const t of threads) {
+      addItemRow(t.id, 'Comment', `${t.anchor.file}:${t.anchor.line}`, t.messages[0]?.text ?? '')
+    }
+    for (const s of suggestions) {
+      addItemRow(s.id, 'Suggestion', `${s.anchor.file}:${s.anchor.line}`, s.proposedText || '(delete)')
+    }
+
+    if (selectedIds.size === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'lt-muted lt-empty-note'
+      empty.textContent = uiText('ghNoUnpublishedItems')
+      list.append(empty)
+    }
+
+    const modeRow = document.createElement('label')
+    modeRow.className = 'lt-checkbox-label'
+    const batchCheckbox = document.createElement('input')
+    batchCheckbox.type = 'checkbox'
+    batchCheckbox.checked = true
+    modeRow.append(batchCheckbox, document.createTextNode(uiText('ghPublishAsReview')))
+
+    const resultBox = document.createElement('div')
+    resultBox.className = 'lt-gh-publish-results'
+    resultBox.hidden = true
+
+    const btnRow = document.createElement('div')
+    btnRow.className = 'lt-row-gap'
+    const cancelBtn = document.createElement('button')
+    cancelBtn.type = 'button'
+    cancelBtn.className = 'lt-btn lt-btn-sm'
+    cancelBtn.textContent = uiText('cancel')
+    cancelBtn.addEventListener('click', closeDialog)
+
+    const publishBtn = document.createElement('button')
+    publishBtn.type = 'button'
+    publishBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+    publishBtn.textContent = uiText('ghPublishToPr')
+    publishBtn.disabled = selectedIds.size === 0
+    publishBtn.addEventListener('click', async () => {
+      if (!options.onPublishGithub || selectedIds.size === 0) return
+      publishBtn.disabled = true
+      try {
+        const res = await options.onPublishGithub({
+          itemIds: [...selectedIds],
+          mode: batchCheckbox.checked ? 'review' : 'individual'
+        })
+        resultBox.hidden = false
+        resultBox.replaceChildren()
+        if (res?.results) {
+          for (const r of res.results) {
+            const line = document.createElement('div')
+            line.className = 'lt-gh-publish-result-row'
+            line.textContent = `${r.itemId}: ${r.fidelity}${r.message ? ` — ${r.message}` : ''}`
+            resultBox.append(line)
+          }
+        } else {
+          resultBox.textContent = 'Published.'
+        }
+      } catch (err) {
+        resultBox.hidden = false
+        resultBox.textContent = err instanceof Error ? err.message : 'Publish failed.'
+      } finally {
+        publishBtn.disabled = false
+      }
+    })
+
+    btnRow.append(cancelBtn, publishBtn)
+    dialog.append(dHead, list, modeRow, resultBox, btnRow)
+    dialogHost.append(dialog)
+  }
+
+  ghOpenPublishBtn.addEventListener('click', () => openGithubPublishDialog())
+
+  function openPushPreflightDialog(preflight: PushPreflight) {
+    setOpen(true)
+    dialogHost.replaceChildren()
+    dialogHost.hidden = false
+
+    const dialog = document.createElement('div')
+    dialog.className = 'lt-drawer-dialog lt-push-preflight-dialog'
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('aria-modal', 'true')
+    dialog.setAttribute('aria-label', uiText('collabPushPreflightTitle'))
+
+    const dHead = document.createElement('div')
+    dHead.className = 'lt-row-between'
+    const dTitle = document.createElement('strong')
+    dTitle.textContent = `${uiText('collabPushPreflightTitle')} (${preflight.target.remote}/${preflight.target.branch})`
+    const riskBadge = document.createElement('span')
+    riskBadge.className = `lt-badge lt-badge-${
+      preflight.risk === 'high' ? 'warning' : preflight.risk === 'low' ? 'accent' : 'ok'
+    }`
+    riskBadge.textContent = `Risk: ${preflight.risk}`
+    dHead.append(dTitle, riskBadge)
+    dialog.append(dHead)
+
+    const summary = document.createElement('div')
+    summary.className = 'lt-muted'
+    summary.textContent = `${preflight.commits} commit(s) to push · ${preflight.behind} behind`
+    dialog.append(summary)
+
+    if (preflight.blocked) {
+      const blockedBox = document.createElement('div')
+      blockedBox.className = 'lt-inline-status is-failed'
+      blockedBox.textContent = preflight.blocked
+      dialog.append(blockedBox)
+    }
+
+    if (preflight.reasons.length > 0) {
+      const reasonList = document.createElement('ul')
+      reasonList.className = 'lt-preflight-reasons'
+      for (const reason of preflight.reasons) {
+        const li = document.createElement('li')
+        li.textContent = reason
+        reasonList.append(li)
+      }
+      dialog.append(reasonList)
+    }
+
+    if (preflight.files.length > 0) {
+      const fileList = document.createElement('div')
+      fileList.className = 'lt-preflight-files'
+      for (const f of preflight.files) {
+        const row = document.createElement('div')
+        row.className = 'lt-preflight-file-row'
+        row.textContent = `${f.rel}: +${f.added} / -${f.deleted}${f.eolChurn ? ' (EOL churn)' : ''}`
+        fileList.append(row)
+      }
+      dialog.append(fileList)
+    }
+
+    if (preflight.affectedExternalThreads.length > 0) {
+      const affBox = document.createElement('div')
+      affBox.className = 'lt-preflight-affected'
+      affBox.textContent = `Affected external threads: ${preflight.affectedExternalThreads
+        .map((t) => `${t.file}:${t.line}`)
+        .join(', ')}`
+      dialog.append(affBox)
+    }
+
+    let ackCheckbox: HTMLInputElement | null = null
+    if (preflight.risk === 'high') {
+      const ackLabel = document.createElement('label')
+      ackLabel.className = 'lt-checkbox-label lt-push-ack-label'
+      const cb = document.createElement('input')
+      cb.type = 'checkbox'
+      cb.className = 'lt-push-ack-checkbox'
+      ackCheckbox = cb
+      ackLabel.append(cb, document.createTextNode(uiText('collabAcknowledgeRisk')))
+      dialog.append(ackLabel)
+    }
+
+    const actions = document.createElement('div')
+    actions.className = 'lt-row-gap'
+
+    if (options.onExportMarkupBeforePush) {
+      const exportBtn = document.createElement('button')
+      exportBtn.type = 'button'
+      exportBtn.className = 'lt-btn lt-btn-sm'
+      exportBtn.textContent = uiText('collabExportBeforePush')
+      exportBtn.addEventListener('click', () => {
+        closeDialog()
+        void options.onExportMarkupBeforePush?.()
+      })
+      actions.append(exportBtn)
+    }
+
+    const cancelBtn = document.createElement('button')
+    cancelBtn.type = 'button'
+    cancelBtn.className = 'lt-btn lt-btn-sm'
+    cancelBtn.textContent = uiText('cancel')
+    cancelBtn.addEventListener('click', closeDialog)
+
+    const pushAnywayBtn = document.createElement('button')
+    pushAnywayBtn.type = 'button'
+    pushAnywayBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+    pushAnywayBtn.textContent = uiText('collabPushAnyway')
+
+    const syncPushBtnState = () => {
+      const blocked = Boolean(preflight.blocked)
+      const needsAck = preflight.risk === 'high' && !ackCheckbox?.checked
+      pushAnywayBtn.disabled = blocked || needsAck
+    }
+    syncPushBtnState()
+    ackCheckbox?.addEventListener('change', syncPushBtnState)
+
+    pushAnywayBtn.addEventListener('click', async () => {
+      if (pushAnywayBtn.disabled) return
+      const ack = Boolean(ackCheckbox?.checked)
+      closeDialog()
+      await options.onExecutePush?.(preflight.preflightId, ack)
+    })
+
+    actions.append(cancelBtn, pushAnywayBtn)
+    dialog.append(actions)
+    dialogHost.append(dialog)
+  }
+
+  function populateRevOptions(commits: GitCommitInfo[]) {
+    const prevBase = baseSelect.value
+    const prevTarget = targetSelect.value
+    baseSelect.replaceChildren()
+    targetSelect.replaceChildren()
+
+    const specialBase = [
+      { value: 'HEAD~1', label: 'HEAD~1 (previous commit)' },
+      { value: 'HEAD', label: 'HEAD (latest commit)' }
+    ]
+    const specialTarget = [
+      { value: 'WORKTREE', label: 'WORKTREE (working files)' },
+      { value: 'OVERLAY', label: 'OVERLAY (unsaved editor buffers)' },
+      { value: 'HEAD', label: 'HEAD (latest commit)' }
+    ]
+
+    for (const s of specialBase) {
+      const opt = document.createElement('option')
+      opt.value = s.value
+      opt.textContent = s.label
+      baseSelect.append(opt)
+    }
+    for (const s of specialTarget) {
+      const opt = document.createElement('option')
+      opt.value = s.value
+      opt.textContent = s.label
+      targetSelect.append(opt)
+    }
+
+    for (const c of commits) {
+      const label = `${c.shortHash} — ${c.subject.slice(0, 48)}`
+      const opt1 = document.createElement('option')
+      opt1.value = c.shortHash
+      opt1.textContent = label
+      baseSelect.append(opt1)
+
+      const opt2 = document.createElement('option')
+      opt2.value = c.shortHash
+      opt2.textContent = label
+      targetSelect.append(opt2)
+    }
+
+    if (prevBase && [...baseSelect.options].some((o) => o.value === prevBase)) baseSelect.value = prevBase
+    if (prevTarget && [...targetSelect.options].some((o) => o.value === prevTarget)) targetSelect.value = prevTarget
+  }
+  populateRevOptions([])
+
+  return {
+    element: root,
+    setOpen,
+    isOpen: () => open,
+    setTab,
+
+    openCommentComposer() {
+      // Deprecated no-op shim; inline composer now lives in Review Rail.
+    },
+
+    openSuggestionComposer() {
+      // Deprecated no-op shim; inline composer now lives in Review Rail.
+    },
+
+    setReviewState(state) {
+      reviewState = state
+    },
+
+    setCollabStatus(status) {
+      currentCollabStatus = status
+      renderGithubCard()
+    },
+
+    setGithubPrs(prs) {
+      currentPrs = prs
+      renderPrPicker()
+    },
+
+    openGithubPublishDialog,
+    openPushPreflightDialog,
+
+    setGitLog(data) {
+      if (!data.isGitRepo) {
+        gitRepoLabel.textContent = 'Not a Git repository'
+        sourceDiffBtn.disabled = true
+        visualDiffBtn.disabled = true
+        populateRevOptions([])
+        gitDiffContainer.replaceChildren()
+        const note = document.createElement('div')
+        note.className = 'lt-muted lt-empty-note'
+        note.textContent = 'Initialize a Git repository to compare commits and generate git-latexdiff visual PDFs.'
+        gitDiffContainer.append(note)
+        return
+      }
+      sourceDiffBtn.disabled = false
+      visualDiffBtn.disabled = false
+      gitRepoLabel.textContent = `Branch: ${data.branch ?? 'detached'} (${data.commits.length} commits)`
+      populateRevOptions(data.commits)
+    },
+
+    setGitDiff(data) {
+      gitDiffContainer.replaceChildren()
+      if (!data.isGitRepo) return
+      if (data.files.length === 0) {
+        const empty = document.createElement('div')
+        empty.className = 'lt-muted lt-empty-note'
+        empty.textContent = `No differences between ${data.baseRev} and ${data.targetRev}.`
+        gitDiffContainer.append(empty)
+        return
+      }
+      for (const file of data.files) {
+        const card = document.createElement('div')
+        card.className = 'lt-diff-file'
+        const fileHead = document.createElement('div')
+        fileHead.className = 'lt-diff-file-head'
+        const name = document.createElement('span')
+        name.textContent = file.file
+        const st = document.createElement('span')
+        st.className = 'lt-badge lt-badge-muted'
+        st.textContent = file.status
+        fileHead.append(name, st)
+        card.append(fileHead)
+
+        for (const hunk of file.hunks) {
+          const pre = document.createElement('div')
+          pre.className = 'lt-diff-hunk'
+          const hdr = document.createElement('div')
+          hdr.className = 'lt-diff-hunk-hdr'
+          hdr.textContent = hunk.header
+          pre.append(hdr)
+          for (const line of hunk.lines) {
+            const row = document.createElement('div')
+            row.className =
+              line.startsWith('+')
+                ? 'lt-diff-line is-add'
+                : line.startsWith('-')
+                  ? 'lt-diff-line is-del'
+                  : 'lt-diff-line'
+            row.textContent = line
+            pre.append(row)
+          }
+          card.append(pre)
+        }
+        gitDiffContainer.append(card)
+      }
+    },
+
+    setVisualDiffStatus({ state, message }) {
+      if (state === 'idle') {
+        visualDiffBanner.hidden = true
+        visualDiffBtn.disabled = false
+        return
+      }
+      visualDiffBanner.hidden = false
+      visualDiffBanner.className = `lt-inline-status is-${state}`
+      visualDiffBtn.disabled = state === 'running'
+      visualDiffBanner.textContent =
+        message ??
+        (state === 'running'
+          ? 'Generating Visual Diff PDF via git-latexdiff…'
+          : state === 'ready'
+            ? 'Visual Diff PDF loaded in preview pane.'
+            : 'Visual Diff generation failed.')
+    },
+
+    setOverleafStatus(status) {
+      if (!status) {
+        olStatusBox.textContent = 'Checking Overleaf configuration…'
+        return
+      }
+      const secretsDisabled = status.protection === 'unavailable'
+      olTokenInput.disabled = secretsDisabled
+      olTokenSave.disabled = secretsDisabled
+      olTokenDetails.open = status.configured && !status.hasToken
+
+      const lines: string[] = []
+      if (status.configured) {
+        lines.push(`Project ID: ${status.projectId ?? 'unknown'}${status.remoteName ? ` (remote: ${status.remoteName})` : ''}`)
+        if (status.hasToken && status.remoteName) {
+          lines.push(`Git Bridge: ${status.ahead} ahead, ${status.behind} behind`)
+        }
+        lines.push(`Git token: ${status.hasToken ? 'saved' : 'not set'}`)
+      } else {
+        lines.push(uiText('overleafNotConfigured'))
+      }
+      if (status.message) lines.push(status.message)
+      olStatusBox.textContent = lines.join(' · ')
+    },
+
+    setOverleafMessage(message, isError = false) {
+      if (!message) {
+        olMsgBox.hidden = true
+        return
+      }
+      olMsgBox.hidden = false
+      olMsgBox.className = `lt-inline-status ${isError ? 'is-failed' : 'is-ready'}`
+      olMsgBox.textContent = message
+    },
+
+    setGithubSyncConfig({ enabled, pollSeconds }) {
+      ghSyncEnabled = enabled
+      ghPollSeconds = pollSeconds
+      renderGithubCard()
+    },
+
+    destroy() {
+      root.remove()
+    }
+  }
+}

@@ -1,0 +1,519 @@
+/* Lumen TeX — PDF.js Preview Pane, TextLayer, Search, SyncTeX, Stale & Diff Banners */
+.lt-pdf-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 50%;
+  min-width: 220px;
+  min-height: 0;
+  position: relative;
+  background: var(--lt-bg);
+  container-type: inline-size;
+}
+
+.lt-pdf-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  min-height: 32px;
+  border-bottom: 1px solid var(--lt-border);
+  background: var(--lt-bg);
+  flex: none;
+  overflow: visible;
+}
+
+@container (max-width: 430px) {
+  .lt-pdf-header .lt-pdf-words,
+  .lt-pdf-header .lt-pdf-mode-btn span {
+    display: none;
+  }
+}
+
+.lt-pdf-page-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lt-pdf-page-input {
+  font: inherit;
+  color: var(--lt-fg);
+  background: var(--lt-card);
+  border: 1px solid var(--lt-border);
+  border-radius: var(--lt-radius);
+  height: 22px;
+  padding: 0 3px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  min-width: 2.4ch;
+}
+
+.lt-pdf-page-input:focus {
+  outline: 2px solid var(--lt-ring);
+  outline-offset: 0;
+  border-color: transparent;
+}
+
+.lt-zoom-btn {
+  min-width: 44px;
+  height: 24px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+}
+
+.lt-words {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+@container (max-width: 440px) {
+  .lt-words {
+    display: none;
+  }
+}
+
+@container (max-width: 340px) {
+  .lt-pdf-page-box {
+    display: none;
+  }
+}
+
+/* ---- Stale & Visual Diff Banners */
+.lt-pdf-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--lt-border);
+  font-size: 11.5px;
+  flex: none;
+}
+
+.lt-pdf-banner-text {
+  flex: 1 1 auto;
+  font-weight: 500;
+}
+
+.lt-pdf-banner-stale {
+  background: color-mix(in srgb, var(--lt-danger) 14%, var(--lt-bg));
+  color: var(--lt-fg);
+  border-bottom-color: color-mix(in srgb, var(--lt-danger) 40%, var(--lt-border));
+}
+
+.lt-pdf-banner-stale .lt-icon {
+  color: var(--lt-danger);
+}
+
+.lt-pdf-banner-diff {
+  background: color-mix(in srgb, var(--lt-primary) 13%, var(--lt-bg));
+  color: var(--lt-fg);
+  border-bottom-color: color-mix(in srgb, var(--lt-primary) 40%, var(--lt-border));
+}
+
+.lt-pdf-banner-diff .lt-icon {
+  color: var(--lt-primary);
+}
+
+/* ---- Search Bar */
+.lt-findbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--lt-border);
+  background: var(--lt-card);
+}
+
+.lt-findbar input {
+  flex: 1;
+  min-width: 60px;
+  max-width: 280px;
+  font: inherit;
+  color: var(--lt-fg);
+  background: var(--lt-bg);
+  border: 1px solid var(--lt-border);
+  border-radius: var(--lt-radius);
+  height: 24px;
+  padding: 0 7px;
+}
+
+.lt-findbar input:focus {
+  outline: 2px solid var(--lt-ring);
+  outline-offset: 0;
+  border-color: transparent;
+}
+
+.lt-findbar input.none {
+  border-color: var(--lt-danger);
+}
+
+.lt-find-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  min-width: 4.5em;
+}
+
+/* ---- PDF Scroller & Pages */
+.lt-pdf-viewer {
+  position: relative;
+  flex: 1 1 auto;
+  overflow: auto;
+  background: var(--lt-canvas);
+  outline: none;
+  transition: opacity 0.2s ease, filter 0.2s ease;
+}
+
+.lt-pdf-viewer.lt-pdf-stale .pages {
+  opacity: 0.48;
+  filter: grayscale(0.35);
+}
+
+.lt-pdf-viewer .pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 12px 28px;
+  min-width: min-content;
+  transition: opacity 0.2s ease, filter 0.2s ease;
+}
+
+.lt-pdf-viewer .page {
+  position: relative;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+  flex: none;
+  cursor: default;
+}
+
+.lt-pdf-viewer .page canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.lt-pdf-viewer .page a.link {
+  position: absolute;
+  display: block;
+  z-index: 2;
+}
+
+.lt-pdf-viewer .page a.link:hover {
+  background: rgba(9, 105, 218, 0.14);
+}
+
+/* ---- Empty State & Toast */
+.lt-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
+  gap: 6px;
+}
+
+.lt-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.lt-empty-sub {
+  margin: 0;
+  max-width: 340px;
+}
+
+.lt-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 20;
+  padding: 6px 12px;
+  max-width: calc(100% - 24px);
+  text-align: center;
+  border-radius: var(--lt-radius);
+  background: var(--lt-popover);
+  color: var(--lt-popover-fg);
+  border: 1px solid var(--lt-border);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+
+/* ---- Outline Popover */
+.lt-popover {
+  position: absolute;
+  z-index: 22;
+  top: 34px;
+  right: 8px;
+  width: min(360px, calc(100% - 16px));
+  max-height: 70%;
+  overflow: auto;
+  background: var(--lt-popover);
+  color: var(--lt-popover-fg);
+  border: 1px solid var(--lt-border);
+  border-radius: var(--lt-radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  padding: 4px 0;
+}
+
+.lt-popover .item {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  padding: 5px 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.lt-popover .item:hover,
+.lt-popover .item:focus-visible {
+  background: var(--lt-accent);
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--lt-ring);
+}
+
+.lt-popover .item .where {
+  color: var(--lt-muted);
+  font-size: 11px;
+  margin-left: 6px;
+}
+
+.lt-popover .empty-note {
+  padding: 8px 10px;
+  color: var(--lt-muted);
+}
+
+/* ---- SyncTeX Marks */
+.sync-mark {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 3px;
+  background: rgba(255, 196, 0, 0.34);
+  outline: 2px solid rgba(255, 170, 0, 0.78);
+  transition: opacity 1.2s ease;
+  z-index: 2;
+}
+
+.sync-mark.fade {
+  opacity: 0;
+}
+
+/* ---- PDF.js TextLayer */
+.textLayer {
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 0;
+}
+
+.textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+}
+
+.textLayer span.markedContent {
+  top: 0;
+  height: 0;
+}
+
+.textLayer span[role='img'] {
+  user-select: none;
+  cursor: default;
+}
+
+.textLayer ::selection {
+  background: rgba(0, 90, 255, 0.28);
+}
+
+.textLayer br::selection {
+  background: transparent;
+}
+
+.textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+}
+
+.textLayer.selecting .endOfContent {
+  top: 0;
+}
+
+/* ---- Find Hit Marks */
+.find-hit {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 2px;
+  background: rgba(255, 200, 0, 0.35);
+  z-index: 1;
+  mix-blend-mode: multiply;
+}
+
+.find-hit.current {
+  background: rgba(255, 120, 0, 0.55);
+  outline: 1px solid rgba(220, 90, 0, 0.9);
+}
+
+/* ---- PDF Reader Modes (#9) */
+.lt-pdf-viewer.lt-pdf-mode-paper .page {
+  background: #ffffff;
+}
+
+.lt-pdf-viewer.lt-pdf-mode-sepia {
+  background: #e7dec8;
+}
+
+.lt-pdf-viewer.lt-pdf-mode-sepia .page {
+  background: #f4ecd8;
+}
+
+.lt-pdf-viewer.lt-pdf-mode-sepia .page canvas {
+  filter: sepia(0.26) brightness(0.97) contrast(0.96);
+}
+
+.lt-pdf-viewer.lt-pdf-mode-night,
+.lt-pdf-viewer.lt-pdf-mode-smart-dark {
+  background: #0d1117;
+}
+
+.lt-pdf-viewer.lt-pdf-mode-night .page,
+.lt-pdf-viewer.lt-pdf-mode-smart-dark .page {
+  background: #181a1f;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+.lt-pdf-viewer.lt-pdf-mode-night .page canvas {
+  filter: invert(0.89) hue-rotate(180deg);
+}
+
+/* Ensure find highlights & SyncTeX pulses stay crisp in dark PDF modes */
+.lt-pdf-viewer.lt-pdf-mode-night .find-hit,
+.lt-pdf-viewer.lt-pdf-mode-smart-dark .find-hit {
+  mix-blend-mode: screen;
+  background: rgba(255, 200, 60, 0.38);
+}
+
+.lt-pdf-viewer.lt-pdf-mode-night .find-hit.current,
+.lt-pdf-viewer.lt-pdf-mode-smart-dark .find-hit.current {
+  mix-blend-mode: screen;
+  background: rgba(255, 140, 40, 0.58);
+  outline: 1px solid rgba(255, 180, 90, 0.95);
+}
+
+.lt-pdf-viewer.lt-pdf-mode-night .sync-mark,
+.lt-pdf-viewer.lt-pdf-mode-smart-dark .sync-mark {
+  background: rgba(88, 166, 255, 0.35);
+  outline: 2px solid rgba(108, 182, 255, 0.9);
+}
+
+.lt-pdf-viewer.lt-pdf-mode-night .textLayer ::selection,
+.lt-pdf-viewer.lt-pdf-mode-smart-dark .textLayer ::selection {
+  background: rgba(88, 166, 255, 0.35);
+}
+
+/* ---- Page Count, Layout Diff Flash (#12) & Beamer Strip (#13) */
+.lt-pdf-page-count {
+  font-size: 11px;
+  color: var(--lt-muted);
+  white-space: nowrap;
+}
+
+.lt-layout-flash {
+  animation: lt-layout-flash-pulse 1.5s ease-out 1;
+}
+
+@keyframes lt-layout-flash-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--lt-primary) 70%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--lt-primary) 35%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.lt-beamer-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--lt-border);
+  background: var(--lt-card);
+  overflow-x: auto;
+  flex: none;
+}
+
+.lt-beamer-thumb {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  border: 1px solid var(--lt-border);
+  border-radius: 4px;
+  background: var(--lt-bg);
+  color: inherit;
+  cursor: pointer;
+  flex: none;
+}
+
+.lt-beamer-thumb:hover,
+.lt-beamer-thumb.is-active {
+  border-color: var(--lt-primary);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--lt-primary) 40%, transparent);
+}
+
+.lt-beamer-thumb-box {
+  display: grid;
+  place-items: center;
+  background: #ffffff;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.lt-beamer-thumb-num {
+  font-size: 11px;
+  color: var(--lt-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lt-layout-flash {
+    animation: none;
+  }
+}
