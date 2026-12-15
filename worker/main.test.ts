@@ -989,11 +989,30 @@ test('R9 regression: collectActiveProtectedPaths and live worker protect overlap
       /not_permitted/
     )
 
-    // Explicit local path fallback (no workspaceId) tries to move/delete active main.tex
+    // Explicit local path fallback via unlisted symlink alias (resolves with workspaceId: null,
+    // NOT matching ws-parent or ws-nested in workspace.list) must block BOTH move and delete!
+    const nestedAlias = path.join(tmp, 'r9-overlap-unlisted-alias')
+    await fs.symlink(nestedWs, nestedAlias)
+    const listedViaAlias = (await worker.request('project.listFiles', {
+      projectDir: nestedAlias
+    })) as { projectDir: string; isRemote: boolean; files: Array<{ rel: string }> }
+    assert.equal(listedViaAlias.projectDir, nestedAlias)
+    assert.equal(listedViaAlias.isRemote, false)
+    assert.ok(listedViaAlias.files.some((f) => f.rel === 'main.tex'))
+
+    await assert.rejects(
+      () =>
+        worker.request('project.moveEntry', {
+          projectDir: nestedAlias,
+          fromRel: 'main.tex',
+          toRel: 'moved_via_null_ws.tex'
+        }),
+      /not_permitted/
+    )
     await assert.rejects(
       () =>
         worker.request('project.deleteEntry', {
-          projectDir: nestedWs,
+          projectDir: nestedAlias,
           rel: 'main.tex'
         }),
       /not_permitted/

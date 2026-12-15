@@ -579,6 +579,7 @@ async function moveDirNoClobber(fromTarget: string, toTarget: string, toPosix: s
   }
   try {
     await execFileAsync('python3', ['-B', '-c', NATIVE_ATOMIC_DIR_RENAME_PY, fromTarget, toTarget], {
+      shell: false,
       timeout: 15_000,
       windowsHide: true,
       env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
