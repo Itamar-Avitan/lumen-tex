@@ -971,3 +971,68 @@ test('handleEntryDeleted and handleEntryMoved invalidate deferred in-flight read
   assert.equal(ctrl.getSecondary('sections/restore.tex'), undefined)
   ctrl.dispose()
 })
+
+test('restoreSecondaryDrafts skips a missing or malformed draft without aborting later valid drafts', async () => {
+  const storage = makeMemoryStorage()
+  let activeState = EditorState.create({ doc: 'Primary doc' })
+
+  // Seed malformed draft FIRST, then a valid draft SECOND
+  const brokenKey = draftStorageKey('local', 'ws-1', '/paper', 'sections/broken.tex')
+  const validKey = draftStorageKey('local', 'ws-1', '/paper', 'sections/valid.tex')
+  storage.map.set(brokenKey, { malformed: true })
+  storage.map.set(validKey, {
+    text: 'Recovered valid unsaved text',
+    baseText: 'Disk text',
+    baseSha256: 'sha-v0',
+    updatedAt: Date.now()
+  })
+
+  const ctrl = createFileSessionController({
+    storage,
+    async readFile(_sid, rel) {
+      return { rel, text: 'Disk text', sha256: 'sha-v0', size: 9, mtimeMs: 1 }
+    },
+    async writeFile(_sid, rel) {
+      return { ok: true, rel, sha256: 'x', size: 1, mtimeMs: 1 }
+    },
+    createSecondaryState: ({ text }) => EditorState.create({ doc: text }),
+    getViewState: () => activeState,
+    setViewState: (s) => {
+      activeState = s
+    },
+    focusView: () => {},
+    applyMergedToActiveView: () => {},
+    applyMergedToBackgroundState: (s) => s,
+    flushPrimaryDocument: async () => {},
+    onPrimaryChange: () => {},
+    onDirtyChanged: () => {},
+    onFileSwitched: () => {},
+    onOverlaySyncNeeded: () => {},
+    onAfterSecondarySave: async () => {},
+    onToast: () => {},
+    getEditableProjectRels: () => new Set(['main.tex', 'sections/broken.tex', 'sections/valid.tex']),
+    messages: {
+      fileMerged: (f) => f,
+      fileMergeConflict: (f) => f,
+      saveFailed: (f, d) => `${f}:${d}`
+    },
+    conflictMarker: CONFLICT_OUTSIDE
+  })
+
+  ctrl.setPrimaryState(activeState)
+  ctrl.setLocation({
+    sessionId: 's1',
+    hostId: 'local',
+    workspaceId: 'ws-1',
+    projectDir: '/paper',
+    primaryRelPath: 'main.tex'
+  })
+
+  await ctrl.restoreSecondaryDrafts()
+  assert.equal(ctrl.getSecondary('sections/broken.tex'), undefined)
+  const restored = ctrl.getSecondary('sections/valid.tex')
+  assert.ok(restored)
+  assert.equal(restored.dirty, true)
+  assert.equal(restored.editorState.doc.toString(), 'Recovered valid unsaved text')
+  ctrl.dispose()
+})

@@ -28,7 +28,7 @@ import { createCollabBackend } from './collab/backend'
 import { detectCollabStatus, getCachedProbe, hostKeyOf, invalidateCollabCache } from './collab/detect'
 import { redact } from './collab/redact'
 import { registerCollabHandlers } from './collab/register'
-import { canonicalProjectDirPath, fail, listProjectFilesLocal, makeFolder, readProjectTreePrefs, registerFilesAndImages, resolveContainedLocalFile, type ResolvedTarget } from './files'
+import { fail, listProjectFilesLocal, makeFolder, readProjectTreePrefs, registerFilesAndImages, resolveContainedLocalFile, type ResolvedTarget } from './files'
 import { registerPictures } from './pictures'
 import { DiffJobManager, gitDiff, gitLog } from './review/git-diff'
 import { overleafStatus } from './review/overleaf'
@@ -149,6 +149,26 @@ interface SessionRecord {
   lastSeen: number
   visible?: boolean
   jump?: { line: number; at: number } | null
+}
+
+export function collectActiveProtectedPaths(
+  targetHostKey: string,
+  sessions: Iterable<{ file: string; build: { hostKey: string; root: string } }>,
+  builds: Iterable<{ hostKey: string; root: string; sessions: ReadonlySet<string> }>
+): string[] {
+  const normTargetHost = normalizeHostKey(targetHostKey)
+  const out = new Set<string>()
+  for (const s of sessions) {
+    if (normalizeHostKey(s.build.hostKey) !== normTargetHost) continue
+    if (s.file) out.add(s.file)
+    if (s.build.root) out.add(s.build.root)
+  }
+  for (const b of builds) {
+    if (b.sessions.size === 0) continue
+    if (normalizeHostKey(b.hostKey) !== normTargetHost) continue
+    if (b.root) out.add(b.root)
+  }
+  return [...out]
 }
 
 let activeDeactivate: (() => void) | null = null
@@ -1623,27 +1643,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     takeText,
     roots,
     toolchains,
-    getProtectedPaths: async (target) => {
-      const isRemote = target.transport.kind === 'ssh'
-      const tHost = normalizeHostKey(target.hostKey ?? target.workspace?.hostId ?? (isRemote ? 'ssh' : 'local'))
-      const tWs = target.workspaceId ?? target.workspace?.id ?? null
-      const tCanonDir = await canonicalProjectDirPath(target.projectDir, isRemote)
-      const tId = projectIdentityKey(tHost, tWs, tCanonDir)
-      const out = new Set<string>()
-      for (const s of sessions.values()) {
-        const b = s.build
-        const bCanonDir = await canonicalProjectDirPath(b.projectDir, b.transport.kind === 'ssh')
-        if (projectIdentityKey(b.hostKey, b.workspaceId, bCanonDir) !== tId) continue
-        if (s.file) out.add(s.file)
-        if (b.root) out.add(b.root)
-      }
-      for (const b of builds.values()) {
-        if (b.sessions.size === 0) continue
-        const bCanonDir = await canonicalProjectDirPath(b.projectDir, b.transport.kind === 'ssh')
-        if (projectIdentityKey(b.hostKey, b.workspaceId, bCanonDir) !== tId) continue
-        if (b.root) out.add(b.root)
-      }
-      return [...out]
+    getProtectedPaths: (target) => {
+      const tHost = normalizeHostKey(target.hostKey ?? hostKeyOf(target.workspace, target.transport))
+      return collectActiveProtectedPaths(tHost, sessions.values(), builds.values())
     },
     onProjectEntryMutated: (ev) => {
       const evHost = normalizeHostKey(ev.target.hostKey ?? ev.target.workspace?.hostId ?? (ev.target.transport.kind === 'ssh' ? 'ssh' : 'local'))

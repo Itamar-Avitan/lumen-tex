@@ -574,13 +574,13 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
       if (!editable.has(rel)) continue
       const draft = await readStoredDraft(rel)
       if (
-        !draft ||
         destroyed ||
         mutationEpoch !== startMutationEpoch ||
         canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
       ) {
         return
       }
+      if (!draft) continue
       try {
         const disk = await deduplicatedReadFile(sessionId, rel)
         if (

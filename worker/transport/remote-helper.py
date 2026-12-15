@@ -3382,7 +3382,7 @@ def _try_native_atomic_move_noreplace(from_target, to_target):
         if rc == 0:
             return "ok"
         err = ctypes.get_errno()
-        if err == errno.EEXIST:
+        if err in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
             return "already_exists"
         if err in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
             return None
@@ -3397,7 +3397,7 @@ def _try_native_atomic_move_noreplace(from_target, to_target):
         if rc == 0:
             return "ok"
         err = ctypes.get_errno()
-        if err == errno.EEXIST:
+        if err in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):
             return "already_exists"
         if err in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
             return None
@@ -3411,68 +3411,43 @@ def _move_no_clobber_posix(from_target, to_target, is_dir):
         return None
     if native == "already_exists":
         return "already_exists"
-    if not is_dir:
-        try:
-            os.link(from_target, to_target)
-        except FileExistsError:
-            return "already_exists"
-        except OSError as exc:
-            if exc.errno in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
-                with open(from_target, "rb") as src_f:
-                    data = src_f.read()
-                try:
-                    fd = os.open(to_target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                except FileExistsError:
-                    return "already_exists"
-                try:
-                    with os.fdopen(fd, "wb") as dst_f:
-                        dst_f.write(data)
-                        dst_f.flush()
-                except Exception:
-                    try:
-                        os.unlink(to_target)
-                    except OSError:
-                        pass
-                    raise
-                os.unlink(from_target)
-                return None
-            raise
-        try:
-            os.unlink(from_target)
-        except OSError as exc:
-            if exc.errno != errno.ENOENT:
+    if is_dir:
+        # Fail closed rather than publishing an empty directory and replacing children non-atomically
+        return "atomic_move_unsupported"
+    try:
+        os.link(from_target, to_target)
+    except FileExistsError:
+        return "already_exists"
+    except OSError as exc:
+        if exc.errno in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+            with open(from_target, "rb") as src_f:
+                data = src_f.read()
+            try:
+                fd = os.open(to_target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                return "already_exists"
+            try:
+                with os.fdopen(fd, "wb") as dst_f:
+                    dst_f.write(data)
+                    dst_f.flush()
+            except Exception:
                 try:
                     os.unlink(to_target)
                 except OSError:
                     pass
                 raise
-        return None
-
+            os.unlink(from_target)
+            return None
+        raise
     try:
-        os.mkdir(to_target)
-    except FileExistsError:
-        return "already_exists"
-    moved = []
-    try:
-        for _ in range(3):
-            names = os.listdir(from_target)
-            if not names:
-                break
-            for name in names:
-                os.rename(os.path.join(from_target, name), os.path.join(to_target, name))
-                moved.append(name)
-        os.rmdir(from_target)
-    except Exception:
-        for name in reversed(moved):
+        os.unlink(from_target)
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
             try:
-                os.rename(os.path.join(to_target, name), os.path.join(from_target, name))
+                os.unlink(to_target)
             except OSError:
                 pass
-        try:
-            os.rmdir(to_target)
-        except OSError:
-            pass
-        raise
+            raise
     return None
 
 

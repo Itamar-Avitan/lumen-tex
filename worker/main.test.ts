@@ -921,3 +921,87 @@ process.stdin.on('end', () => {
     process.env.PATH = origPath
   }
 })
+
+test('R9 regression: collectActiveProtectedPaths and live worker protect overlapping parent/nested workspaces and workspaceId:null fallbacks', async () => {
+  // 1. Direct unit check on the production collector across physical hosts
+  const collectedLocal = workerMain.collectActiveProtectedPaths(
+    'local',
+    [
+      { file: '/parent/nested/main.tex', build: { hostKey: 'local', root: '/parent/nested/main.tex' } },
+      { file: '/remote/other/main.tex', build: { hostKey: 'ssh:cluster-a', root: '/remote/other/main.tex' } }
+    ],
+    [{ hostKey: 'local', root: '/parent/other/root.tex', sessions: new Set(['s1']) }]
+  )
+  assert.ok(collectedLocal.includes('/parent/nested/main.tex'))
+  assert.ok(collectedLocal.includes('/parent/other/root.tex'))
+  assert.ok(!collectedLocal.includes('/remote/other/main.tex'))
+
+  // 2. End-to-end mounted worker check: frame B opens nested/main.tex under ws-nested,
+  //    then frame A (parent workspace) and explicit local projectDir fallback (workspaceId: null)
+  //    must both be blocked from moving or deleting nested/ or nested/main.tex!
+  const parentWs = path.join(tmp, 'r9-overlap-parent')
+  const nestedWs = path.join(parentWs, 'nested')
+  await fs.mkdir(nestedWs, { recursive: true })
+  const nestedMain = path.join(nestedWs, 'main.tex')
+  const docText = '\\documentclass{article}\n\\begin{document}\nNested active doc\n\\end{document}\n'
+  await fs.writeFile(nestedMain, docText)
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own'],
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-parent', name: 'parent', path: parentWs, hostId: 'local' },
+          { id: 'ws-nested', name: 'nested', path: nestedWs, hostId: 'local' }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const worker = await mountWorker(workerMain, { host })
+  try {
+    const attached = (await worker.request('latex.attach', {
+      path: nestedMain,
+      workspaceId: 'ws-nested',
+      text: docText
+    })) as { sessionId: string | null }
+    assert.ok(attached.sessionId)
+
+    // Parent workspace tries to delete or move nested/ folder containing the active nested session
+    await assert.rejects(
+      () =>
+        worker.request('project.deleteEntry', {
+          workspaceId: 'ws-parent',
+          projectDir: parentWs,
+          rel: 'nested',
+          recursive: true
+        }),
+      /not_permitted/
+    )
+    await assert.rejects(
+      () =>
+        worker.request('project.moveEntry', {
+          workspaceId: 'ws-parent',
+          projectDir: parentWs,
+          fromRel: 'nested',
+          toRel: 'nested_moved'
+        }),
+      /not_permitted/
+    )
+
+    // Explicit local path fallback (no workspaceId) tries to move/delete active main.tex
+    await assert.rejects(
+      () =>
+        worker.request('project.deleteEntry', {
+          projectDir: nestedWs,
+          rel: 'main.tex'
+        }),
+      /not_permitted/
+    )
+    assert.equal(await fs.readFile(nestedMain, 'utf8'), docText)
+
+    await worker.request('latex.detach', { sessionId: attached.sessionId })
+  } finally {
+    await worker.deactivate()
+  }
+})

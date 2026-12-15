@@ -2,9 +2,13 @@
 // Portions derived from wooseungw/rich-tex-editor (MIT, © 2026 Seungwoo Woo); modified for Lumen TeX.
 // Workspace-bounded file, project-tree, and image I/O for both Local and SSH workspaces.
 import type { OrcaWorkerApi } from 'orca/worker'
+import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 import { CONFLICT_OUTSIDE, mergeText } from '../src/merge'
 import {
   IMAGE_EXTENSIONS,
@@ -529,31 +533,64 @@ async function moveFileNoClobber(fromTarget: string, toTarget: string, toPosix: 
   }
 }
 
+const NATIVE_ATOMIC_DIR_RENAME_PY = [
+  'import ctypes, errno, os, sys',
+  'src, dst = os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2])',
+  'libc = ctypes.CDLL(None, use_errno=True)',
+  'if sys.platform == "darwin" and hasattr(libc, "renamex_np"):',
+  '    fn = libc.renamex_np',
+  '    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]',
+  '    fn.restype = ctypes.c_int',
+  '    ctypes.set_errno(0)',
+  '    rc = fn(src, dst, 4)',
+  '    err = ctypes.get_errno()',
+  'elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):',
+  '    fn = libc.renameat2',
+  '    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]',
+  '    fn.restype = ctypes.c_int',
+  '    ctypes.set_errno(0)',
+  '    rc = fn(-100, src, -100, dst, 1)',
+  '    err = ctypes.get_errno()',
+  'else:',
+  '    sys.exit(95)',
+  'if rc == 0:',
+  '    sys.exit(0)',
+  'if err in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):',
+  '    sys.exit(17)',
+  'if err in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):',
+  '    sys.exit(95)',
+  'sys.stderr.write(os.strerror(err))',
+  'sys.exit(1)'
+].join('\n')
+
 async function moveDirNoClobber(fromTarget: string, toTarget: string, toPosix: string): Promise<void> {
-  try {
-    await fs.mkdir(toTarget)
-  } catch (error) {
-    if (errorCode(error) === 'EEXIST') fail('already_exists', `destination already exists: ${toPosix}`)
-    throw error
-  }
-  const moved: string[] = []
-  try {
-    for (let pass = 0; pass < 3; pass += 1) {
-      const names = await fs.readdir(fromTarget)
-      if (names.length === 0) break
-      for (const name of names) {
-        await fs.rename(path.join(fromTarget, name), path.join(toTarget, name))
-        moved.push(name)
+  if (process.platform === 'win32') {
+    // On Windows NTFS, MoveFileExW without replace flag refuses to overwrite an existing directory or file.
+    try {
+      await fs.rename(fromTarget, toTarget)
+      return
+    } catch (error) {
+      const code = errorCode(error)
+      if (code === 'EEXIST' || code === 'EPERM' || code === 'EACCES') {
+        fail('already_exists', `destination already exists: ${toPosix}`)
       }
+      throw error
     }
-    await fs.rmdir(fromTarget)
-  } catch (err) {
-    for (let i = moved.length - 1; i >= 0; i -= 1) {
-      const name = moved[i]!
-      await fs.rename(path.join(toTarget, name), path.join(fromTarget, name)).catch(() => undefined)
+  }
+  try {
+    await execFileAsync('python3', ['-B', '-c', NATIVE_ATOMIC_DIR_RENAME_PY, fromTarget, toTarget], {
+      timeout: 15_000,
+      windowsHide: true,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+    })
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code === 17) fail('already_exists', `destination already exists: ${toPosix}`)
+    if (code === 95 || code === 'ENOENT') {
+      fail('action_failed', `atomic no-clobber directory move is unavailable on this platform/filesystem: ${toPosix}`)
     }
-    await fs.rmdir(toTarget).catch(() => undefined)
-    throw err
+    const stderr = String((error as { stderr?: unknown } | null)?.stderr ?? '').trim()
+    fail('action_failed', stderr || `failed to move directory to ${toPosix}`)
   }
 }
 
@@ -945,20 +982,22 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     return deps.getProtectedPaths ? await deps.getProtectedPaths(target) : []
   }
 
-  function toRemoteProtectedRels(projectDir: string, protectedPaths: ReadonlyArray<string>): string[] {
+  function toRemoteProtectedPaths(projectDir: string, protectedPaths: ReadonlyArray<string>): string[] {
     const rootPosix = path.posix.normalize(projectDir.replace(/\\/g, '/')).replace(/\/+$/, '') || '/'
-    const out: string[] = []
+    const out = new Set<string>()
     for (const p of protectedPaths) {
       if (typeof p !== 'string' || !p.trim()) continue
       const norm = path.posix.normalize(p.replace(/\\/g, '/'))
       if (norm.startsWith('/')) {
+        // Always include the absolute path so remote realpath resolves overlapping/symlinked workspaces cleanly
+        out.add(norm)
         const rel = path.posix.relative(rootPosix, norm)
-        if (rel && rel !== '.' && !rel.startsWith('..')) out.push(rel)
+        if (rel && rel !== '.' && !rel.startsWith('..')) out.add(rel)
       } else {
-        out.push(norm.replace(/^\.\//, ''))
+        out.add(norm.replace(/^\.\//, ''))
       }
     }
-    return out
+    return [...out]
   }
 
   orca.panels.handle('project.moveEntry', async (input) => {
@@ -991,7 +1030,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
         workspaceRoot: target.projectDir,
         fromRel: fromPosix,
         toRel: toPosix,
-        protectedRels: toRemoteProtectedRels(target.projectDir, protectedPaths)
+        protectedRels: toRemoteProtectedPaths(target.projectDir, protectedPaths)
       })
       if (!res.ok) {
         fail(
@@ -1057,7 +1096,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
         workspaceRoot: target.projectDir,
         rel: relPosix,
         recursive,
-        protectedRels: toRemoteProtectedRels(target.projectDir, protectedPaths)
+        protectedRels: toRemoteProtectedPaths(target.projectDir, protectedPaths)
       })
       if (!res.ok) {
         fail(

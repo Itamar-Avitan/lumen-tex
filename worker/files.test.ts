@@ -452,10 +452,21 @@ test('R8 regressions: atomic no-clobber race, case-only rename, active-root cano
   )
   assert.equal(await fs.readFile(path.join(ws, 'src_folder', 'child.tex'), 'utf8'), 'child\n')
 
-  // 3. Explicit case-only rename works cleanly on both case-insensitive (macOS) and case-sensitive filesystems
+  // 3. Explicit case-only rename works cleanly and updates actual directory-entry spelling
   const caseRes = await moveEntryLocal(ws, 'CaseNote.tex', 'casenote.tex')
   assert.equal(caseRes.toRel, 'casenote.tex')
   assert.equal(await fs.readFile(path.join(ws, 'casenote.tex'), 'utf8'), 'case content\n')
+  const wsEntries = await fs.readdir(ws)
+  assert.ok(wsEntries.includes('casenote.tex'))
+  assert.ok(!wsEntries.includes('CaseNote.tex'))
+
+  // 3b. Kernel-atomic non-empty directory move succeeds cleanly when destination is absent
+  const mvDirRes = await moveEntryLocal(ws, 'src_folder', 'moved_folder')
+  assert.equal(mvDirRes.kind, 'dir')
+  assert.equal(await fs.readFile(path.join(ws, 'moved_folder', 'child.tex'), 'utf8'), 'child\n')
+  assert.equal(await fs.lstat(path.join(ws, 'src_folder')).catch(() => null), null)
+  // Move back so later prefs assertions keep expected folder name
+  await moveEntryLocal(ws, 'moved_folder', 'src_folder')
 
   // 4. Canonical active-root protection blocks direct, parent-folder, and symlink-alias moves/deletes
   const protectedPaths = [path.join(ws, 'paper', 'main.tex')]

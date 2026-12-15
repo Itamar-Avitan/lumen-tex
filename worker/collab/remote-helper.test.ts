@@ -1372,6 +1372,9 @@ test('remote-helper.py list_files dirs + create_folder/create_file/move_entry/de
   })
   assert.equal(caseMv.ok, true)
   assert.equal(await fs.readFile(path.join(ws, 'remotecase.tex'), 'utf8'), 'case-body\n')
+  const remoteEntries = await fs.readdir(ws)
+  assert.ok(remoteEntries.includes('remotecase.tex'))
+  assert.ok(!remoteEntries.includes('RemoteCase.tex'))
 
   await fs.mkdir(path.join(ws, 'active_dir'), { recursive: true })
   await fs.writeFile(path.join(ws, 'active_dir', 'root.tex'), '\\documentclass{article}\n')
@@ -1418,4 +1421,24 @@ test('remote-helper.py list_files dirs + create_folder/create_file/move_entry/de
   assert.equal(atomicRes.file, 'already_exists')
   assert.equal(atomicRes.dir, 'already_exists')
   assert.equal(await fs.readFile(path.join(ws, 'atomic_dst.tex'), 'utf8'), 'winner')
+
+  // Directory move fails closed when native kernel no-replace syscall is unavailable (never creates empty dir / replaces children)
+  const unsupportedDst = path.join(ws, 'unsupported_dir_dst')
+  const failClosedPy = [
+    'import json',
+    `p = ${JSON.stringify(helperPath)}`,
+    'ns = {"__name__": "helper_mod"}',
+    'exec(compile(open(p, "rb").read(), p, "exec"), ns)',
+    'ns["_try_native_atomic_move_noreplace"] = lambda a, b: None',
+    `res = ns["_move_no_clobber_posix"](${JSON.stringify(path.join(ws, 'dir_a'))}, ${JSON.stringify(unsupportedDst)}, True)`,
+    'print(json.dumps({"res": res}))'
+  ].join('\n')
+  const failClosedProc = spawnSync('python3', ['-B', '-c', failClosedPy], {
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+  })
+  assert.equal(failClosedProc.status, 0, failClosedProc.stderr)
+  assert.equal((JSON.parse(failClosedProc.stdout.trim()) as { res: string }).res, 'atomic_move_unsupported')
+  assert.equal(await fs.lstat(unsupportedDst).catch(() => null), null)
+  assert.equal(await fs.readFile(path.join(ws, 'dir_a', 'inside.tex'), 'utf8'), 'ok\n')
 })
