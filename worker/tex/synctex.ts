@@ -393,13 +393,21 @@ function buildSynctexAccessors(
   }
 }
 
-function mapInputs(data: ParsedSynctex, rootDir: string, overlayDir: string | undefined, posix: boolean): ParsedSynctex {
+function mapInputs(
+  data: ParsedSynctex,
+  rootDir: string,
+  overlayDir: string | undefined,
+  posix: boolean,
+  workDir?: string
+): ParsedSynctex {
   const p = posix ? path.posix : path
   const sep = posix ? '/' : path.sep
   const toProject = (input: string) => {
     let file = p.isAbsolute(input) ? input : p.resolve(rootDir, input)
     file = p.normalize(file)
-    if (overlayDir && (file === overlayDir || file.startsWith(overlayDir + sep))) {
+    if (workDir && (file === workDir || file.startsWith(workDir + sep))) {
+      file = p.join(rootDir, p.relative(workDir, file))
+    } else if (overlayDir && (file === overlayDir || file.startsWith(overlayDir + sep))) {
       file = p.join(rootDir, p.relative(overlayDir, file))
     }
     if (!p.extname(file)) file += '.tex'
@@ -412,11 +420,13 @@ function mapInputs(data: ParsedSynctex, rootDir: string, overlayDir: string | un
 export function createSynctex({
   synctexPath,
   rootDir,
-  overlayDir
+  overlayDir,
+  workDir
 }: {
   synctexPath: string
   rootDir: string
   overlayDir?: string
+  workDir?: string
 }) {
   let cached: { mtime: number; data: ParsedSynctex } | null = null
 
@@ -426,7 +436,7 @@ export function createSynctex({
     if (cached && cached.mtime === info.mtimeMs) return cached.data
     try {
       const text = gunzipSync(await readFile(synctexPath), { maxOutputLength: MAX_SYNCTEX_GUNZIP_BYTES }).toString('utf8')
-      const data = mapInputs(parseSynctex(text), rootDir, overlayDir, false)
+      const data = mapInputs(parseSynctex(text), rootDir, overlayDir, false, workDir)
       cached = { mtime: info.mtimeMs, data }
       return data
     } catch {
@@ -442,11 +452,13 @@ export function createSynctexFromBuffer({
   buffer,
   rootDir,
   overlayDir,
+  workDir,
   posix = true
 }: {
   buffer: Buffer
   rootDir: string
   overlayDir?: string
+  workDir?: string
   posix?: boolean
 }) {
   let parsed: ParsedSynctex | null = null
@@ -454,7 +466,7 @@ export function createSynctexFromBuffer({
     if (parsed) return parsed
     try {
       const text = gunzipSync(buffer, { maxOutputLength: MAX_SYNCTEX_GUNZIP_BYTES }).toString('utf8')
-      parsed = mapInputs(parseSynctex(text), rootDir, overlayDir, posix)
+      parsed = mapInputs(parseSynctex(text), rootDir, overlayDir, posix, workDir)
       return parsed
     } catch {
       return null
@@ -468,7 +480,7 @@ export async function syncForwardBatch(
   synctexPath: string,
   projectDir: string,
   targets: ReadonlyArray<{ file?: string; line: number }>,
-  opts: { rootDir?: string; overlayDir?: string; defaultFile?: string; posix?: boolean } = {}
+  opts: { rootDir?: string; overlayDir?: string; workDir?: string; defaultFile?: string; posix?: boolean } = {}
 ): Promise<Array<ForwardHit | null>> {
   if (targets.length === 0) return []
   const rootDir = opts.rootDir ?? projectDir
@@ -476,7 +488,7 @@ export async function syncForwardBatch(
   try {
     const raw = await readFile(synctexPath)
     const text = gunzipSync(raw, { maxOutputLength: MAX_SYNCTEX_GUNZIP_BYTES }).toString('utf8')
-    const data = mapInputs(parseSynctex(text), rootDir, opts.overlayDir, posix)
+    const data = mapInputs(parseSynctex(text), rootDir, opts.overlayDir, posix, opts.workDir)
     return syncForwardBatchOnParsed(data, rootDir, targets, { defaultFile: opts.defaultFile, posix })
   } catch {
     return targets.map(() => null)
@@ -488,14 +500,14 @@ export function syncForwardBufferBatch(
   buffer: Buffer,
   projectDir: string,
   targets: ReadonlyArray<{ file?: string; line: number }>,
-  opts: { rootDir?: string; overlayDir?: string; defaultFile?: string; posix?: boolean } = {}
+  opts: { rootDir?: string; overlayDir?: string; workDir?: string; defaultFile?: string; posix?: boolean } = {}
 ): Array<ForwardHit | null> {
   if (targets.length === 0) return []
   const rootDir = opts.rootDir ?? projectDir
   const posix = opts.posix ?? true
   try {
     const text = gunzipSync(buffer, { maxOutputLength: MAX_SYNCTEX_GUNZIP_BYTES }).toString('utf8')
-    const data = mapInputs(parseSynctex(text), rootDir, opts.overlayDir, posix)
+    const data = mapInputs(parseSynctex(text), rootDir, opts.overlayDir, posix, opts.workDir)
     return syncForwardBatchOnParsed(data, rootDir, targets, { defaultFile: opts.defaultFile, posix })
   } catch {
     return targets.map(() => null)

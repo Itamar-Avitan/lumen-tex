@@ -1118,3 +1118,82 @@ test('remote-helper.py Round 3 regressions: preamble latexmk -g, stale-viewer pd
   assert.equal(cb1.steps.filter((s) => s.tool === 'bibtex').length, 1)
   assert.equal(cb2.steps.filter((s) => s.tool === 'bibtex').length, 1)
 })
+
+test('remote-helper.py Round 4 regression: Biber fingerprint discovers outDir/.biber.conf, ~/Library/biber/biber.conf, kpsewhich biber.conf, and fails closed without kpsewhich', async () => {
+  const dir = path.join(tmp, 'r4-remote-biber-dir')
+  const outDir = path.join(dir, 'out')
+  const fakeHome = path.join(tmp, 'r4-remote-biber-home')
+  const texmfDir = path.join(tmp, 'r4-remote-biber-texmf')
+  await fs.mkdir(outDir, { recursive: true })
+  await fs.mkdir(path.join(fakeHome, 'Library', 'biber'), { recursive: true })
+  await fs.mkdir(texmfDir, { recursive: true })
+
+  const fakeBiber = path.join(dir, 'biber')
+  await fs.writeFile(fakeBiber, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const fakeKpse = path.join(dir, 'kpsewhich')
+  await fs.writeFile(
+    fakeKpse,
+    [
+      '#!/bin/sh',
+      'name=""',
+      'for a in "$@"; do name="$a"; done',
+      `cand=${JSON.stringify(texmfDir)}/"$name"`,
+      'if [ -f "$cand" ]; then echo "$cand"; exit 0; fi',
+      'exit 1'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  await fs.writeFile(path.join(dir, 'refs.bib'), '@article{b1, title={B}}\n')
+  await fs.writeFile(path.join(dir, 'mystyle.bbx'), '% bbx\n')
+  await fs.writeFile(
+    path.join(outDir, 'main.bcf'),
+    '<bcf:controlfile><bcf:bibstyle>mystyle</bcf:bibstyle><bcf:datasource type="file">refs.bib</bcf:datasource></bcf:controlfile>'
+  )
+
+  const evalBiberFp = (kpse: string | null): string | null => {
+    const py = [
+      'import json, os',
+      `p = ${JSON.stringify(helperPath)}`,
+      'ns = {"__name__": "helper_mod"}',
+      'exec(compile(open(p, "rb").read(), p, "exec"), ns)',
+      `env = dict(os.environ); env["HOME"] = ${JSON.stringify(fakeHome)}`,
+      `fp = ns["_compute_bib_fingerprint"]("biber", [${JSON.stringify(dir)}], ${JSON.stringify(outDir)}, "main", "", ${JSON.stringify(fakeBiber)}, kpsewhich_cmd=${kpse === null ? 'None' : JSON.stringify(kpse)}, env=env, cwd_dir=${JSON.stringify(dir)})`,
+      'print(json.dumps(fp))'
+    ].join('\n')
+    const proc = spawnSync('python3', ['-B', '-c', py], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: fakeHome, PYTHONDONTWRITEBYTECODE: '1' }
+    })
+    assert.equal(proc.status, 0, proc.stderr)
+    return JSON.parse(proc.stdout.trim()) as string | null
+  }
+
+  // Without kpsewhich -> None (fail closed)
+  assert.equal(evalBiberFp(null), null)
+
+  // With kpsewhich -> valid deterministic fingerprint
+  const fp0 = evalBiberFp(fakeKpse)
+  assert.ok(typeof fp0 === 'string' && fp0.length === 64)
+  assert.equal(evalBiberFp(fakeKpse), fp0)
+
+  // Editing ~/Library/biber/biber.conf changes fingerprint
+  await fs.writeFile(path.join(fakeHome, 'Library', 'biber', 'biber.conf'), '<config>mac1</config>\n')
+  const fpMac1 = evalBiberFp(fakeKpse)
+  assert.ok(fpMac1 && fpMac1 !== fp0)
+  await fs.writeFile(path.join(fakeHome, 'Library', 'biber', 'biber.conf'), '<config>mac2</config>\n')
+  const fpMac2 = evalBiberFp(fakeKpse)
+  assert.ok(fpMac2 && fpMac2 !== fpMac1)
+
+  // Editing outDir/.biber.conf changes fingerprint
+  await fs.writeFile(path.join(outDir, '.biber.conf'), '<config>out1</config>\n')
+  const fpOut = evalBiberFp(fakeKpse)
+  assert.ok(fpOut && fpOut !== fpMac2)
+
+  // Editing kpsewhich-resolved biber.conf changes fingerprint
+  await fs.writeFile(path.join(texmfDir, 'biber.conf'), '<config>texmf1</config>\n')
+  const fpKpse1 = evalBiberFp(fakeKpse)
+  assert.ok(fpKpse1 && fpKpse1 !== fpOut)
+  await fs.writeFile(path.join(texmfDir, 'biber.conf'), '<config>texmf2</config>\n')
+  const fpKpse2 = evalBiberFp(fakeKpse)
+  assert.ok(fpKpse2 && fpKpse2 !== fpKpse1)
+})

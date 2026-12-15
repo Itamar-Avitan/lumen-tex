@@ -2028,6 +2028,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         hits: syncForwardBufferBatch(build.synctexGzBytes, build.projectDir, resolved, {
           rootDir: build.rootDir,
           overlayDir: build.overlayDir,
+          workDir: build.transport.kind === 'local' && build.overlayDir ? `${path.resolve(build.overlayDir)}-work` : undefined,
           defaultFile: session.file,
           posix: build.transport.kind === 'ssh'
         })
@@ -2038,6 +2039,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         hits: await syncForwardBatch(build.root, build.outDir, resolved, {
           rootDir: build.rootDir,
           overlayDir: build.overlayDir,
+          workDir: build.overlayDir ? `${path.resolve(build.overlayDir)}-work` : undefined,
           defaultFile: session.file,
           posix: false
         })

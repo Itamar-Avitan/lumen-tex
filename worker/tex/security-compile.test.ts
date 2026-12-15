@@ -4,6 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { after, test } from 'node:test'
 import { gzipSync } from 'node:zlib'
+import { LocalTransport } from '../transport/local'
 import { buildLatexmkArgs, compileDocument } from './compile'
 import { resolveRoot } from './discover'
 import {
@@ -459,11 +460,13 @@ test('compileDocument manual BibTeX/Biber fingerprint covers recursive \\@input,
     ].join('\n'),
     { mode: 0o755 }
   )
-  const runBiber = () =>
+  const fakeKpseBiber = path.join(binDir, 'kpsewhich-biber')
+  await fs.writeFile(fakeKpseBiber, '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  const runBiber = (kpse: string | null = fakeKpseBiber) =>
     compileDocument({
       root: mainFile,
       engine: 'pdflatex',
-      tools: { pdflatex: fakePdfForBiber, biber: fakeBiber },
+      tools: { pdflatex: fakePdfForBiber, biber: fakeBiber, kpsewhich: kpse },
       tex: { kind: 'system', bin: binDir },
       searchDirs: [projDir],
       useLatexmk: false,
@@ -471,6 +474,10 @@ test('compileDocument manual BibTeX/Biber fingerprint covers recursive \\@input,
       shellEscape: false
     })
 
+  // Without kpsewhich, Biber conservatively reruns (cannot rule out texmf biber.conf/biblatex.cfg)
+  assert.equal((await runBiber(null)).steps.filter((s) => s.tool === 'biber').length, 1)
+  assert.equal((await runBiber(null)).steps.filter((s) => s.tool === 'biber').length, 1)
+  // With kpsewhich returning exit 1 (not found), caches when unchanged and invalidates on .bbx edit
   assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 1)
   assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 0)
   await fs.writeFile(path.join(projDir, 'mystyle.bbx'), '% bbx v2\n')
@@ -817,4 +824,249 @@ test('compileDocument Round 3 regressions: preamble formatName forces latexmk -g
     shellEscape: false
   })
   assert.equal(k3.steps.filter((s) => s.tool === 'bibtex').length, 1)
+})
+
+test('compileDocument Round 4 regressions: effective Biber config discovery (outDir/.biber.conf, ~/Library/biber/biber.conf, kpsewhich) and L4-1 local overlayFiles metaKey', async () => {
+  // 1. Effective Biber config edits outside searchRoots MUST invalidate manual Biber cache
+  const projDir = path.join(tmp, 'r4-biber-proj')
+  const outDir = path.join(tmp, 'r4-biber-out')
+  const binDir = path.join(tmp, 'r4-biber-bin')
+  const fakeHome = path.join(tmp, 'r4-biber-home')
+  const kpseConfDir = path.join(tmp, 'r4-biber-texmf')
+  await fs.mkdir(projDir, { recursive: true })
+  await fs.mkdir(outDir, { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(path.join(fakeHome, 'Library', 'biber'), { recursive: true })
+  await fs.mkdir(kpseConfDir, { recursive: true })
+
+  const mainFile = path.join(projDir, 'main.tex')
+  await fs.writeFile(mainFile, '\\documentclass{article}\\begin{document}\\cite{b1}\\end{document}\n')
+  await fs.writeFile(path.join(projDir, 'refs.bib'), '@article{b1, title={BiberPaper}}\n')
+  await fs.writeFile(path.join(projDir, 'mystyle.bbx'), '% bbx\n')
+  await fs.writeFile(
+    path.join(outDir, 'main.bcf'),
+    '<bcf:controlfile><bcf:bibstyle>mystyle</bcf:bibstyle><bcf:datasource type="file">refs.bib</bcf:datasource></bcf:controlfile>'
+  )
+
+  const fakePdf = path.join(binDir, 'pdflatex')
+  await fs.writeFile(
+    fakePdf,
+    [
+      '#!/bin/sh',
+      `echo "Output written on main.pdf." > ${JSON.stringify(path.join(outDir, 'main.log'))}`,
+      `printf "%%PDF-1.4\\n1\\n" > ${JSON.stringify(path.join(outDir, 'main.pdf'))}`,
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const fakeBiber = path.join(binDir, 'biber')
+  await fs.writeFile(fakeBiber, '#!/bin/sh\necho "bbl" > main.bbl\nexit 0\n', { mode: 0o755 })
+  const fakeKpse = path.join(binDir, 'kpsewhich')
+  await fs.writeFile(
+    fakeKpse,
+    [
+      '#!/bin/sh',
+      'name=""',
+      'for a in "$@"; do name="$a"; done',
+      `cand=${JSON.stringify(kpseConfDir)}/"$name"`,
+      'if [ -f "$cand" ]; then echo "$cand"; exit 0; fi',
+      'exit 1'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  const origHome = process.env.HOME
+  process.env.HOME = fakeHome
+  try {
+    const runBiber = () =>
+      compileDocument({
+        root: mainFile,
+        engine: 'pdflatex',
+        tools: { pdflatex: fakePdf, biber: fakeBiber, kpsewhich: fakeKpse },
+        tex: { kind: 'system', bin: binDir },
+        searchDirs: [projDir],
+        useLatexmk: false,
+        outDir,
+        shellEscape: false
+      })
+
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 1)
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 0)
+
+    // (a) macOS ~/Library/biber/biber.conf edit invalidates cache
+    await fs.writeFile(path.join(fakeHome, 'Library', 'biber', 'biber.conf'), '<config><!-- v1 --></config>\n')
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 1)
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 0)
+    await fs.writeFile(path.join(fakeHome, 'Library', 'biber', 'biber.conf'), '<config><!-- v2 --></config>\n')
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 1)
+
+    // (b) Working-directory (outDir) .biber.conf edit invalidates cache
+    await fs.writeFile(path.join(outDir, '.biber.conf'), '<config><!-- cwd v1 --></config>\n')
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 1)
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 0)
+
+    // (c) kpsewhich-resolved biber.conf edit invalidates cache
+    await fs.writeFile(path.join(kpseConfDir, 'biber.conf'), '<config><!-- texmf v1 --></config>\n')
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 1)
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 0)
+    await fs.writeFile(path.join(kpseConfDir, 'biber.conf'), '<config><!-- texmf v2 --></config>\n')
+    assert.equal((await runBiber()).steps.filter((s) => s.tool === 'biber').length, 1)
+  } finally {
+    if (origHome === undefined) delete process.env.HOME
+    else process.env.HOME = origHome
+  }
+
+  // 2. L4-1: Local latexmk mode forces -g whenever overlayFiles path set changes (non-main \input / .bib overlay appears or disappears)
+  const ovProj = path.join(tmp, 'r4-ov-proj')
+  const ovOut = path.join(tmp, 'r4-ov-out')
+  const ovDir = path.join(tmp, 'r4-ov-dir')
+  await fs.mkdir(ovProj, { recursive: true })
+  await fs.mkdir(ovOut, { recursive: true })
+  await fs.mkdir(ovDir, { recursive: true })
+
+  const ovMain = path.join(ovProj, 'main.tex')
+  await fs.writeFile(ovMain, '\\documentclass{article}\\begin{document}\\input{ch1}\\end{document}\n')
+  await fs.writeFile(path.join(ovProj, 'ch1.tex'), 'DISKONE\n')
+
+  const ovLmkLog = path.join(tmp, 'r4-ov-lmk.log')
+  const ovLmk = path.join(binDir, 'latexmk-ov')
+  await fs.writeFile(
+    ovLmk,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> ${JSON.stringify(ovLmkLog)}`,
+      'has_g=0',
+      'for a in "$@"; do [ "$a" = "-g" ] && has_g=1; done',
+      `ovch=${JSON.stringify(path.join(ovDir, 'ch1.tex'))}`,
+      `dkch=${JSON.stringify(path.join(ovProj, 'ch1.tex'))}`,
+      `pdf=${JSON.stringify(path.join(ovOut, 'main.pdf'))}`,
+      `log=${JSON.stringify(path.join(ovOut, 'main.log'))}`,
+      'if [ "$has_g" = "1" ] || [ ! -f "$pdf" ]; then',
+      '  if [ -f "$ovch" ]; then body=$(cat "$ovch"); else body=$(cat "$dkch"); fi',
+      '  printf "%%PDF-1.4\\n%s\\n" "$body" > "$pdf"',
+      '  echo "Output written on main.pdf." > "$log"',
+      'else',
+      '  echo "Latexmk: All targets are up-to-date" > "$log"',
+      'fi',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  const runOv = (overlayFiles?: string[]) =>
+    compileDocument({
+      root: ovMain,
+      engine: 'pdflatex',
+      tools: { pdflatex: fakePdf, latexmk: ovLmk },
+      tex: { kind: 'system', bin: binDir },
+      searchDirs: [ovProj],
+      useLatexmk: true,
+      outDir: ovOut,
+      overlayDir: ovDir,
+      overlayFiles,
+      shellEscape: false
+    })
+
+  // Step 1: disk baseline
+  const s1 = await runOv([])
+  assert.match(s1.pdfBytes?.toString('utf8') ?? '', /DISKONE/)
+
+  // Step 2: ch1.tex overlay appears -> overlayFiles changes -> latexmk receives -g -> renders OVONE!
+  await fs.writeFile(path.join(ovDir, 'ch1.tex'), 'OVONE\n')
+  const s2 = await runOv(['ch1.tex'])
+  assert.match(s2.pdfBytes?.toString('utf8') ?? '', /OVONE/)
+
+  // Step 3: ch1.tex overlay removed -> overlayFiles returns to [] -> latexmk receives -g -> renders DISKONE!
+  await fs.rm(path.join(ovDir, 'ch1.tex'))
+  const s3 = await runOv([])
+  assert.match(s3.pdfBytes?.toString('utf8') ?? '', /DISKONE/)
+
+  // Step 4: ch1.tex overlay appears again (with overlayFiles omitted, auto-scanned from overlayDir) -> renders OVTHREE!
+  await fs.writeFile(path.join(ovDir, 'ch1.tex'), 'OVTHREE\n')
+  const s4 = await runOv(undefined)
+  assert.match(s4.pdfBytes?.toString('utf8') ?? '', /OVTHREE/)
+
+  const lmkLines = (await fs.readFile(ovLmkLog, 'utf8')).trim().split('\n')
+  assert.equal(lmkLines.length, 4)
+  assert.equal(lmkLines[1].includes(' -g '), true)
+  assert.equal(lmkLines[2].includes(' -g '), true)
+  assert.equal(lmkLines[3].includes(' -g '), true)
+
+  // 3. LocalTransport stages symlinked workDir when overlays exist so cwd reads overlaid ch1.tex AND refs.bib (L4-1)
+  const ltProj = path.join(tmp, 'r4-lt-proj')
+  const ltOut = path.join(tmp, 'r4-lt-out')
+  const ltOv = path.join(tmp, 'r4-lt-ov')
+  await fs.mkdir(ltProj, { recursive: true })
+  await fs.writeFile(path.join(ltProj, 'main.tex'), '\\documentclass{article}\\begin{document}\\input{ch1}\\end{document}\n')
+  await fs.writeFile(path.join(ltProj, 'ch1.tex'), 'LT_DISK_CH1\n')
+  await fs.writeFile(path.join(ltProj, 'refs.bib'), 'LT_DISK_BIB\n')
+
+  const ltLmk = path.join(binDir, 'latexmk-lt')
+  await fs.writeFile(
+    ltLmk,
+    [
+      '#!/bin/sh',
+      'out="."',
+      'for a in "$@"; do case "$a" in -outdir=*) out="${a#-outdir=}" ;; esac; done',
+      'printf "%%PDF-1.4\\n%s|%s\\n" "$(cat ch1.tex)" "$(cat refs.bib)" > "${out}/main.pdf"',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const lt = new LocalTransport({
+    toolInfo: {
+      tools: { pdflatex: fakePdf, latexmk: ltLmk },
+      tex: { kind: 'system', bin: binDir },
+      dirs: [binDir]
+    }
+  })
+  const ltCtx = {
+    workspace: null,
+    root: path.join(ltProj, 'main.tex'),
+    rootDir: ltProj,
+    projectDir: ltProj,
+    outDir: ltOut,
+    overlayDir: ltOv
+  }
+  const l1 = await lt.compileDocument({
+    ctx: ltCtx,
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map(),
+    outSetting: ''
+  })
+  assert.match(l1.pdfBytes?.toString('utf8') ?? '', /LT_DISK_CH1\|LT_DISK_BIB/)
+
+  const l2 = await lt.compileDocument({
+    ctx: ltCtx,
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map([
+      [path.join(ltProj, 'ch1.tex'), 'LT_OV_CH1\n'],
+      [path.join(ltProj, 'refs.bib'), 'LT_OV_BIB\n']
+    ]),
+    outSetting: ''
+  })
+  assert.match(l2.pdfBytes?.toString('utf8') ?? '', /LT_OV_CH1\|LT_OV_BIB/)
+  // Original project files on disk must stay untouched!
+  assert.equal(await fs.readFile(path.join(ltProj, 'refs.bib'), 'utf8'), 'LT_DISK_BIB\n')
+
+  const l3 = await lt.compileDocument({
+    ctx: ltCtx,
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map(),
+    outSetting: ''
+  })
+  assert.match(l3.pdfBytes?.toString('utf8') ?? '', /LT_DISK_CH1\|LT_DISK_BIB/)
 })

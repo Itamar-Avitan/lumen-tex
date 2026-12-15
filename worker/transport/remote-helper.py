@@ -1165,11 +1165,12 @@ MAX_BIB_HASH_BYTES = 32 * 1024 * 1024
 
 
 def _resolve_via_kpsewhich(kpsewhich_cmd, kpse_format, clean_rel, env=None, cwd_dir=None):
-    if not kpsewhich_cmd or not kpse_format:
-        return None
+    if not kpsewhich_cmd:
+        return ("error", None)
+    cmd = [kpsewhich_cmd, f"-format={kpse_format}", "--", clean_rel] if kpse_format else [kpsewhich_cmd, "--", clean_rel]
     try:
         proc = subprocess.run(
-            [kpsewhich_cmd, f"-format={kpse_format}", "--", clean_rel],
+            cmd,
             cwd=cwd_dir or None,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -1178,26 +1179,29 @@ def _resolve_via_kpsewhich(kpsewhich_cmd, kpse_format, clean_rel, env=None, cwd_
             text=True,
             timeout=5,
         )
+        if proc.returncode == 1 and not (proc.stdout or "").strip():
+            return ("not_found", None)
         if proc.returncode != 0:
-            return None
+            return ("error", None)
         lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
         if not lines:
-            return None
+            return ("error", None)
         resolved = lines[0]
         if os.path.basename(resolved) != os.path.basename(clean_rel):
-            return None
+            return ("error", None)
         st = os.stat(resolved)
         if not stat_mod.S_ISREG(st.st_mode) or st.st_size > MAX_BIB_HASH_BYTES:
-            return None
-        return resolved
+            return ("error", None)
+        return ("found", resolved)
     except Exception:
-        return None
+        return ("error", None)
 
 
 def _hash_bib_search_file(
     search_dirs,
     clean_rel,
     required=True,
+    use_kpsewhich=True,
     kpsewhich_cmd=None,
     kpse_format=None,
     env=None,
@@ -1218,14 +1222,21 @@ def _hash_bib_search_file(
                     return hashlib.sha256(f.read()).hexdigest()
             except OSError:
                 return None
-    if kpsewhich_cmd and kpse_format:
-        resolved = _resolve_via_kpsewhich(kpsewhich_cmd, kpse_format, clean_rel, env=env, cwd_dir=cwd_dir)
-        if resolved:
+    if use_kpsewhich:
+        if not kpsewhich_cmd:
+            return None
+        status, resolved = _resolve_via_kpsewhich(kpsewhich_cmd, kpse_format, clean_rel, env=env, cwd_dir=cwd_dir)
+        if status == "found" and resolved:
             try:
                 with open(resolved, "rb") as f:
                     return "kpse:" + hashlib.sha256(f.read()).hexdigest()
             except OSError:
                 return None
+        if status == "error":
+            return None
+        if required:
+            return None
+        return "absent"
     if required:
         return None
     return "absent"
@@ -1376,7 +1387,6 @@ def _compute_bib_fingerprint(
             else:
                 biber_required_styles.add(s if s.endswith(".cbx") else f"{s}.cbx")
                 biber_optional_styles.add(s if s.endswith(".dbx") else f"{s}.dbx")
-        biber_optional_styles.add("biber.conf")
         biber_optional_styles.add("biblatex.cfg")
         for d in search_dirs:
             if not d or not os.path.isdir(d):
@@ -1390,22 +1400,62 @@ def _compute_bib_fingerprint(
         env_cfg = (eff_env.get("BIBER_CONFIG_FILE") or "").strip()
         h.update(f"biber_cfg_env:{env_cfg}\x00".encode("utf-8"))
         if env_cfg:
-            cfg_digest = _hash_optional_abs_file(env_cfg, require_readable_if_set=True)
+            resolved_env_cfg = env_cfg if os.path.isabs(env_cfg) else os.path.normpath(os.path.join(out_dir, env_cfg))
+            cfg_digest = _hash_optional_abs_file(resolved_env_cfg, require_readable_if_set=True)
             if cfg_digest is None:
                 return None
             h.update(f"biber_cfg_env_bytes:{cfg_digest}\x00".encode("utf-8"))
         home_dir = eff_env.get("HOME") or os.path.expanduser("~")
         xdg_dir = (eff_env.get("XDG_CONFIG_HOME") or "").strip() or (os.path.join(home_dir, ".config") if home_dir else "")
-        user_cfgs = []
+        app_data_dir = (eff_env.get("APPDATA") or "").strip()
+        user_profile_dir = (eff_env.get("USERPROFILE") or "").strip()
+        cfg_candidates = []
+        for root_dir in [out_dir, *(search_dirs or [])]:
+            if root_dir:
+                cfg_candidates.extend([os.path.join(root_dir, "biber.conf"), os.path.join(root_dir, ".biber.conf")])
         if home_dir:
-            user_cfgs.extend([os.path.join(home_dir, ".biber.conf"), os.path.join(home_dir, "biber.conf")])
+            cfg_candidates.extend(
+                [
+                    os.path.join(home_dir, ".biber.conf"),
+                    os.path.join(home_dir, "biber.conf"),
+                    os.path.join(home_dir, "Library", "biber", "biber.conf"),
+                    os.path.join(home_dir, ".config", "biber", "biber.conf"),
+                ]
+            )
         if xdg_dir:
-            user_cfgs.append(os.path.join(xdg_dir, "biber", "biber.conf"))
-        for cfg_path in user_cfgs:
+            cfg_candidates.append(os.path.join(xdg_dir, "biber", "biber.conf"))
+        if app_data_dir:
+            cfg_candidates.extend(
+                [os.path.join(app_data_dir, "biber.conf"), os.path.join(app_data_dir, "biber", "biber.conf")]
+            )
+        if user_profile_dir:
+            cfg_candidates.extend(
+                [os.path.join(user_profile_dir, ".biber.conf"), os.path.join(user_profile_dir, "biber.conf")]
+            )
+        seen_cfgs = set()
+        for raw_cfg in cfg_candidates:
+            cfg_path = os.path.normpath(os.path.abspath(raw_cfg))
+            if cfg_path in seen_cfgs:
+                continue
+            seen_cfgs.add(cfg_path)
             cfg_digest = _hash_optional_abs_file(cfg_path, require_readable_if_set=False)
             if cfg_digest is None:
                 return None
-            h.update(f"biber_user_cfg:{cfg_path}:{cfg_digest}\x00".encode("utf-8"))
+            h.update(f"biber_cfg:{cfg_path}:{cfg_digest}\x00".encode("utf-8"))
+        if not kpsewhich_cmd:
+            return None
+        kpse_status, kpse_biber_path = _resolve_via_kpsewhich(kpsewhich_cmd, None, "biber.conf", env=eff_env, cwd_dir=out_dir)
+        if kpse_status == "error":
+            return None
+        if kpse_status == "found" and kpse_biber_path:
+            try:
+                with open(kpse_biber_path, "rb") as f:
+                    biber_kpse_sha = hashlib.sha256(f.read()).hexdigest()
+                h.update(f"biber_cfg_kpse:{kpse_biber_path}:{biber_kpse_sha}\x00".encode("utf-8"))
+            except OSError:
+                return None
+        else:
+            h.update(b"biber_cfg_kpse:absent\x00")
     else:
         real_out_dir = os.path.realpath(out_dir)
         max_aux_depth = 16
@@ -1538,8 +1588,9 @@ def _compute_bib_fingerprint(
             search_dirs,
             clean_rel,
             required=False,
+            use_kpsewhich=True,
             kpsewhich_cmd=kpsewhich_cmd,
-            kpse_format=None if clean_rel == "biber.conf" else "tex",
+            kpse_format="tex",
             env=eff_env,
             cwd_dir=cwd_dir,
         )

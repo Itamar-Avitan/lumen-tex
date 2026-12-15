@@ -2,7 +2,7 @@
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
@@ -56,6 +56,8 @@ export interface CompileOptions {
   useLatexmk: boolean
   outDir: string
   overlayDir?: string
+  workDir?: string
+  overlayFiles?: string[]
   shellEscape: boolean
   trustProjectLatexmkrc?: boolean
   forceRebuild?: boolean
@@ -127,29 +129,39 @@ export function buildLatexmkArgs({
   return args
 }
 
+type KpseResolveResult =
+  | { status: 'found'; path: string }
+  | { status: 'not_found' }
+  | { status: 'error' }
+
 async function resolveViaKpsewhich(
   kpsewhich: string | null | undefined,
-  format: 'bib' | 'bst' | 'tex',
+  format: 'bib' | 'bst' | 'tex' | null,
   cleanRel: string,
   cwd: string,
   env: NodeJS.ProcessEnv
-): Promise<string | null> {
-  if (!kpsewhich) return null
+): Promise<KpseResolveResult> {
+  if (!kpsewhich) return { status: 'error' }
+  const args = format ? [`-format=${format}`, '--', cleanRel] : ['--', cleanRel]
   try {
-    const { stdout } = await execFileAsync(kpsewhich, [`-format=${format}`, '--', cleanRel], {
+    const { stdout } = await execFileAsync(kpsewhich, args, {
       cwd,
       env,
       timeout: 5000,
       maxBuffer: 256 * 1024
     })
     const resolved = stdout.trim().split(/\r?\n/)[0]?.trim()
-    if (!resolved) return null
-    if (path.basename(resolved) !== path.basename(cleanRel)) return null
+    if (!resolved) return { status: 'error' }
+    if (path.basename(resolved) !== path.basename(cleanRel)) return { status: 'error' }
     const st = await stat(resolved).catch(() => null)
-    if (!st || !st.isFile() || st.size > MAX_BIB_HASH_BYTES) return null
-    return resolved
-  } catch {
-    return null
+    if (!st || !st.isFile() || st.size > MAX_BIB_HASH_BYTES) return { status: 'error' }
+    return { status: 'found', path: resolved }
+  } catch (err) {
+    const e = err as { code?: number | string; killed?: boolean; stdout?: string }
+    if (e && e.code === 1 && !e.killed && !(e.stdout ?? '').trim()) {
+      return { status: 'not_found' }
+    }
+    return { status: 'error' }
   }
 }
 
@@ -158,6 +170,7 @@ async function hashSearchFile(
   searchRoots: string[],
   opts: {
     required: boolean
+    useKpsewhich?: boolean
     kpsewhich?: string | null
     kpseFormat?: 'bib' | 'bst' | 'tex' | null
     cwd?: string
@@ -179,16 +192,40 @@ async function hashSearchFile(
     if (!buf) return null
     return { cleanRel, digest: createHash('sha256').update(buf).digest('hex') }
   }
-  if (opts.kpsewhich && opts.kpseFormat && opts.cwd && opts.env) {
-    const resolved = await resolveViaKpsewhich(opts.kpsewhich, opts.kpseFormat, cleanRel, opts.cwd, opts.env)
-    if (resolved) {
-      const buf = await readFile(resolved).catch(() => null)
+  if (opts.useKpsewhich) {
+    if (!opts.kpsewhich || !opts.cwd || !opts.env) return null
+    const res = await resolveViaKpsewhich(opts.kpsewhich, opts.kpseFormat ?? null, cleanRel, opts.cwd, opts.env)
+    if (res.status === 'found') {
+      const buf = await readFile(res.path).catch(() => null)
       if (!buf) return null
       return { cleanRel, digest: `kpse:${createHash('sha256').update(buf).digest('hex')}` }
     }
+    if (res.status === 'error') return null
+    if (opts.required) return null
+    return { cleanRel, digest: 'absent' }
   }
   if (opts.required) return null
   return { cleanRel, digest: 'absent' }
+}
+
+async function listOverlayFiles(overlayDir?: string): Promise<string[]> {
+  if (!overlayDir) return []
+  const out: string[] = []
+  async function walk(dir: string, prefix: string): Promise<void> {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        await walk(full, rel)
+      } else if (entry.isFile()) {
+        out.push(rel)
+      }
+    }
+  }
+  await walk(overlayDir, '')
+  return out.sort()
 }
 
 async function hashOptionalAbsFile(filePath: string, requireReadableIfSet = false): Promise<string | null> {
@@ -237,6 +274,7 @@ async function computeBibFingerprint({
   dir,
   outDir,
   overlayDir,
+  workDir,
   base
 }: {
   bibTool: 'bibtex' | 'biber'
@@ -246,6 +284,7 @@ async function computeBibFingerprint({
   dir: string
   outDir: string
   overlayDir?: string
+  workDir?: string
   base: string
 }): Promise<string | null> {
   if (!bibToolCmd) return null
@@ -316,27 +355,57 @@ async function computeBibFingerprint({
         }
       }
     }
-    optionalStyleNames.add('biber.conf')
     optionalStyleNames.add('biblatex.cfg')
 
-    // Effective user/environment Biber config inputs
+    // Effective Biber config inputs: working directory (outDir), search roots,
+    // BIBER_CONFIG_FILE, user/platform locations (Linux/macOS/Windows), and kpsewhich fallback.
     const envCfg = (env.BIBER_CONFIG_FILE ?? '').trim()
     hash.update(`biber_cfg_env:${envCfg}\0`)
     if (envCfg) {
-      const cfgDigest = await hashOptionalAbsFile(envCfg, true)
+      const resolvedEnvCfg = path.isAbsolute(envCfg) ? envCfg : path.resolve(outDir, envCfg)
+      const cfgDigest = await hashOptionalAbsFile(resolvedEnvCfg, true)
       if (!cfgDigest) return null
       hash.update(`biber_cfg_env_bytes:${cfgDigest}\0`)
     }
     const homeDir = env.HOME || os.homedir()
     const xdgDir = (env.XDG_CONFIG_HOME || '').trim() || (homeDir ? path.join(homeDir, '.config') : '')
-    const userBiberCfgs = [
-      ...(homeDir ? [path.join(homeDir, '.biber.conf'), path.join(homeDir, 'biber.conf')] : []),
-      ...(xdgDir ? [path.join(xdgDir, 'biber', 'biber.conf')] : [])
+    const appDataDir = (env.APPDATA || '').trim()
+    const userProfileDir = (env.USERPROFILE || '').trim()
+    const biberCfgRoots = [outDir, workDir, overlayDir, dir].filter((x): x is string => Boolean(x))
+    const biberCfgCandidates = [
+      ...biberCfgRoots.flatMap((root) => [path.join(root, 'biber.conf'), path.join(root, '.biber.conf')]),
+      ...(homeDir
+        ? [
+            path.join(homeDir, '.biber.conf'),
+            path.join(homeDir, 'biber.conf'),
+            path.join(homeDir, 'Library', 'biber', 'biber.conf'),
+            path.join(homeDir, '.config', 'biber', 'biber.conf')
+          ]
+        : []),
+      ...(xdgDir ? [path.join(xdgDir, 'biber', 'biber.conf')] : []),
+      ...(appDataDir ? [path.join(appDataDir, 'biber.conf'), path.join(appDataDir, 'biber', 'biber.conf')] : []),
+      ...(userProfileDir
+        ? [path.join(userProfileDir, '.biber.conf'), path.join(userProfileDir, 'biber.conf')]
+        : [])
     ]
-    for (const cfgPath of userBiberCfgs) {
+    const seenCfgPaths = new Set<string>()
+    for (const rawCfgPath of biberCfgCandidates) {
+      const cfgPath = path.resolve(rawCfgPath)
+      if (seenCfgPaths.has(cfgPath)) continue
+      seenCfgPaths.add(cfgPath)
       const cfgDigest = await hashOptionalAbsFile(cfgPath, false)
       if (!cfgDigest) return null
-      hash.update(`biber_user_cfg:${cfgPath}:${cfgDigest}\0`)
+      hash.update(`biber_cfg:${cfgPath}:${cfgDigest}\0`)
+    }
+    if (!kpsewhichCmd) return null
+    const kpseBiberConf = await resolveViaKpsewhich(kpsewhichCmd, null, 'biber.conf', outDir, env)
+    if (kpseBiberConf.status === 'error') return null
+    if (kpseBiberConf.status === 'found') {
+      const buf = await readFile(kpseBiberConf.path).catch(() => null)
+      if (!buf) return null
+      hash.update(`biber_cfg_kpse:${kpseBiberConf.path}:${createHash('sha256').update(buf).digest('hex')}\0`)
+    } else {
+      hash.update('biber_cfg_kpse:absent\0')
     }
   } else {
     const outDirResolved = path.resolve(outDir)
@@ -385,10 +454,11 @@ async function computeBibFingerprint({
     if (bibNames.size === 0) return null
   }
 
-  const searchRoots = [overlayDir, dir].filter((x): x is string => Boolean(x))
+  const searchRoots = [workDir, overlayDir, dir].filter((x): x is string => Boolean(x))
   for (const name of [...bibNames].sort()) {
     const entry = await hashSearchFile(name, searchRoots, {
       required: true,
+      useKpsewhich: true,
       kpsewhich: kpsewhichCmd,
       kpseFormat: 'bib',
       cwd: dir,
@@ -401,6 +471,7 @@ async function computeBibFingerprint({
   for (const name of [...requiredStyleNames].sort()) {
     const entry = await hashSearchFile(name, searchRoots, {
       required: true,
+      useKpsewhich: true,
       kpsewhich: kpsewhichCmd,
       kpseFormat: requiredKpseFmt,
       cwd: dir,
@@ -413,8 +484,9 @@ async function computeBibFingerprint({
     if (requiredStyleNames.has(name)) continue
     const entry = await hashSearchFile(name, searchRoots, {
       required: false,
+      useKpsewhich: true,
       kpsewhich: kpsewhichCmd,
-      kpseFormat: name === 'biber.conf' ? null : 'tex',
+      kpseFormat: 'tex',
       cwd: dir,
       env
     })
@@ -488,7 +560,14 @@ export async function compileDocument(options: CompileOptions): Promise<LocalCom
 }
 
 function buildEnv(options: CompileOptions, dir: string): NodeJS.ProcessEnv {
-  const texInputs = [...new Set([options.overlayDir, options.outDir, dir].filter((entry): entry is string => Boolean(entry))), '']
+  const texInputs = [
+    ...new Set([options.workDir, options.overlayDir, options.outDir, dir].filter((entry): entry is string => Boolean(entry))),
+    ''
+  ]
+  const bibInputs = [
+    ...new Set([options.workDir, options.overlayDir, dir].filter((entry): entry is string => Boolean(entry))),
+    ''
+  ]
   return {
     ...process.env,
     PATH: [...options.searchDirs, process.env.PATH ?? ''].join(path.delimiter),
@@ -496,8 +575,8 @@ function buildEnv(options: CompileOptions, dir: string): NodeJS.ProcessEnv {
     error_line: '254',
     half_error_line: '238',
     TEXINPUTS: texInputs.join(path.delimiter),
-    BIBINPUTS: [options.overlayDir, dir, ''].filter((entry): entry is string => entry !== undefined).join(path.delimiter),
-    BSTINPUTS: [options.overlayDir, dir, ''].filter((entry): entry is string => entry !== undefined).join(path.delimiter),
+    BIBINPUTS: bibInputs.join(path.delimiter),
+    BSTINPUTS: bibInputs.join(path.delimiter),
     TEXFORMATS: [options.outDir, ''].join(path.delimiter)
   }
 }
@@ -505,6 +584,7 @@ function buildEnv(options: CompileOptions, dir: string): NodeJS.ProcessEnv {
 async function compileOnce(options: CompileOptions, format: PreparedFormat | null): Promise<LocalCompileOutput> {
   const started = Date.now()
   const dir = path.dirname(options.root)
+  const cwdDir = options.workDir || dir
   const file = path.basename(options.root)
   const base = file.replace(/\.[^.]+$/, '')
   const outDir = options.outDir
@@ -514,7 +594,7 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
 
   const env = buildEnv(options, dir)
   const common = ['-interaction=nonstopmode', '-file-line-error', '-synctex=1', '-recorder', options.shellEscape ? '-shell-escape' : '-no-shell-escape']
-  if (outDir !== dir) common.push(`-output-directory=${outDir}`)
+  if (outDir !== cwdDir) common.push(`-output-directory=${outDir}`)
 
   const beforeStat = await stat(pdfPath, { bigint: true }).catch(() => null)
   const beforeExists = Boolean(beforeStat?.isFile())
@@ -535,6 +615,10 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
   } else if (options.useLatexmk && options.tools.latexmk) {
     const rc = latexmkRcArgs({ dir, trustProjectRc: Boolean(options.trustProjectLatexmkrc) })
     const metaPath = path.join(outDir, `.lumen-compile-meta-${baseHash}.json`)
+    const overlayFiles =
+      options.overlayFiles !== undefined
+        ? [...new Set(options.overlayFiles)].sort()
+        : await listOverlayFiles(options.overlayDir)
     const metaKey = createHash('sha256')
       .update(
         JSON.stringify({
@@ -544,7 +628,9 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
           shellEscape: options.shellEscape,
           trustProjectLatexmkrc: Boolean(options.trustProjectLatexmkrc),
           rc,
-          formatName: format?.name ?? null
+          formatName: format?.name ?? null,
+          cwdDir,
+          overlayFiles
         })
       )
       .digest('hex')
@@ -565,8 +651,11 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
       forceRebuild,
       commonArgs: common
     })
+    if (outDir === dir && outDir !== cwdDir && !args.some((a) => a.startsWith('-outdir='))) {
+      args.splice(args.length - 1, 0, `-outdir=${outDir}`)
+    }
     const result = await runProcessWithGroupKill(options.tools.latexmk, args, {
-      cwd: dir,
+      cwd: cwdDir,
       env,
       signal: options.signal,
       timeoutMs: STEP_TIMEOUT_MS,
@@ -589,7 +678,7 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
         engineCommand!,
         [...common, ...(format ? [`-fmt=${format.name}`] : []), '--', safeFile],
         {
-          cwd: dir,
+          cwd: cwdDir,
           env,
           signal: options.signal,
           timeoutMs: STEP_TIMEOUT_MS,
@@ -617,7 +706,7 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
         let bibArgs: string[] = []
         if (await exists(bcf)) {
           bibTool = 'biber'
-          bibArgs = [`--input-directory=${dir}`, `--output-directory=${outDir}`, '--', base]
+          bibArgs = [`--input-directory=${cwdDir}`, `--output-directory=${outDir}`, '--', base]
         } else if (await auxTreeHasBibdata(outDir, base)) {
           bibTool = 'bibtex'
           bibArgs = [safeTexInputArg(base)]
@@ -636,6 +725,7 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
               dir,
               outDir,
               overlayDir: options.overlayDir,
+              workDir: options.workDir,
               base
             })
             const prevBibMeta = bblExists
@@ -678,6 +768,8 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
 
   const dirResolved = path.resolve(dir)
   const dirReal = await realpath(dirResolved).catch(() => dirResolved)
+  const workResolved = options.workDir ? path.resolve(options.workDir) : null
+  const workReal = workResolved ? await realpath(workResolved).catch(() => workResolved) : null
   const overlayResolved = options.overlayDir ? path.resolve(options.overlayDir) : null
   const overlayReal = overlayResolved ? await realpath(overlayResolved).catch(() => overlayResolved) : null
   const outResolved = path.resolve(outDir)
@@ -694,8 +786,14 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
   const issues: Issue[] = await Promise.all(
     parseLog(log).map(async (issue) => {
       if (!issue.file) return issue
-      const rawAbs = path.resolve(dirResolved, issue.file)
+      const rawAbs = path.resolve(workResolved ?? dirResolved, issue.file)
       const absReal = await realpath(rawAbs).catch(() => rawAbs)
+      if (workResolved && workReal) {
+        const inWork = relIfInside(rawAbs, absReal, workResolved, workReal)
+        if (inWork !== null) {
+          return { ...issue, file: (inWork || path.basename(rawAbs)).split(path.sep).join('/') }
+        }
+      }
       if (overlayResolved && overlayReal) {
         const inOverlay = relIfInside(rawAbs, absReal, overlayResolved, overlayReal)
         if (inOverlay !== null) {
