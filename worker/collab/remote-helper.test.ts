@@ -1196,4 +1196,21 @@ test('remote-helper.py Round 4 regression: Biber fingerprint discovers outDir/.b
   await fs.writeFile(path.join(texmfDir, 'biber.conf'), '<config>texmf2</config>\n')
   const fpKpse2 = evalBiberFp(fakeKpse)
   assert.ok(fpKpse2 && fpKpse2 !== fpKpse1)
+
+  // latexmk_rc_args emits -norc unconditionally when trust_project_rc=False (even with no on-disk latexmkrc)
+  const rcCheckPy = [
+    'import json',
+    `p = ${JSON.stringify(helperPath)}`,
+    'ns = {"__name__": "helper_mod"}',
+    'exec(compile(open(p, "rb").read(), p, "exec"), ns)',
+    `print(json.dumps({"untrusted": ns["latexmk_rc_args"](${JSON.stringify(dir)}, False), "trusted": ns["latexmk_rc_args"](${JSON.stringify(dir)}, True)}))`
+  ].join('\n')
+  const rcProc = spawnSync('python3', ['-B', '-c', rcCheckPy], {
+    encoding: 'utf8',
+    env: { ...process.env, HOME: fakeHome, PYTHONDONTWRITEBYTECODE: '1' }
+  })
+  assert.equal(rcProc.status, 0, rcProc.stderr)
+  const rcOut = JSON.parse(rcProc.stdout.trim()) as { untrusted: string[]; trusted: string[] }
+  assert.equal(rcOut.untrusted[0], '-norc')
+  assert.deepEqual(rcOut.trusted, [])
 })

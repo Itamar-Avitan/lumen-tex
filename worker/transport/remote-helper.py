@@ -692,8 +692,6 @@ def trusted_rc_files():
 def latexmk_rc_args(main_dir, trust_project_rc):
     if trust_project_rc:
         return []
-    if not any(os.path.exists(os.path.join(main_dir, name)) for name in ("latexmkrc", ".latexmkrc")):
-        return []
     args = ["-norc"]
     for f in trusted_rc_files():
         args.extend(["-r", f])

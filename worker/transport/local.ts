@@ -2,7 +2,7 @@
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
 // Local filesystem CompileTransport wrapping worker/tex/* modules.
 import { createHash } from 'node:crypto'
-import { copyFile, lstat, mkdir, readdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import * as path from 'node:path'
 import type { ProjectData } from '../../src/protocol'
 import { isReviewSidecarName, isReviewSidecarPath } from '../review/store'
@@ -175,12 +175,108 @@ async function removeEntry(target: string): Promise<void> {
   }
 }
 
+const MAX_WORK_COPY_FILES = 10_000
+const MAX_WORK_COPY_BYTES = 512 * 1024 * 1024
+const COPY_SKIP_DIRS = new Set(['.git', 'node_modules', '.lumen-review', '__pycache__'])
+
+function isPathInside(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child)
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+}
+
+async function copyFileIfChanged(src: string, dst: string): Promise<void> {
+  const [srcSt, dstSt] = await Promise.all([stat(src), lstat(dst).catch(() => null)])
+  if (dstSt && (dstSt.isSymbolicLink() || dstSt.isDirectory())) {
+    await removeEntry(dst)
+  } else if (dstSt && dstSt.isFile() && dstSt.size === srcSt.size && dstSt.mtimeMs >= srcSt.mtimeMs) {
+    const [a, b] = await Promise.all([readFile(src), readFile(dst)])
+    if (Buffer.compare(a, b) === 0) return
+  }
+  await copyFile(src, dst)
+}
+
+async function copyEntryFallback(
+  src: string,
+  dst: string,
+  rootReal: string,
+  skipResolved: Set<string>,
+  budget: { files: number; bytes: number; maxFiles: number; maxBytes: number }
+): Promise<void> {
+  const lst = await lstat(src)
+  if (lst.isSymbolicLink()) {
+    const targetReal = await realpath(src).catch(() => null)
+    if (!targetReal || !isPathInside(rootReal, targetReal)) {
+      throw new Error(`Cannot stage external or broken symlink without symlink support: ${path.basename(src)}`)
+    }
+    const targetSt = await stat(targetReal)
+    if (targetSt.isDirectory()) {
+      await copyDirFallback(targetReal, dst, rootReal, skipResolved, budget)
+    } else if (targetSt.isFile()) {
+      budget.files += 1
+      budget.bytes += targetSt.size
+      if (budget.files > budget.maxFiles || budget.bytes > budget.maxBytes) {
+        throw new Error('Copy-based overlay staging exceeded safety budget')
+      }
+      await copyFileIfChanged(targetReal, dst)
+    }
+    return
+  }
+  if (lst.isDirectory()) {
+    await copyDirFallback(src, dst, rootReal, skipResolved, budget)
+    return
+  }
+  if (lst.isFile()) {
+    budget.files += 1
+    budget.bytes += lst.size
+    if (budget.files > budget.maxFiles || budget.bytes > budget.maxBytes) {
+      throw new Error('Copy-based overlay staging exceeded safety budget')
+    }
+    await copyFileIfChanged(src, dst)
+  }
+}
+
+async function copyDirFallback(
+  srcDir: string,
+  dstDir: string,
+  rootReal: string,
+  skipResolved: Set<string>,
+  budget: { files: number; bytes: number; maxFiles: number; maxBytes: number }
+): Promise<void> {
+  const dstSt = await lstat(dstDir).catch(() => null)
+  if (dstSt && (dstSt.isSymbolicLink() || !dstSt.isDirectory())) {
+    await removeEntry(dstDir)
+  }
+  await mkdir(dstDir, { recursive: true })
+  const entries = await readdir(srcDir, { withFileTypes: true })
+  const expected = new Set<string>()
+  for (const entry of entries) {
+    if (COPY_SKIP_DIRS.has(entry.name)) continue
+    const src = path.join(srcDir, entry.name)
+    if (skipResolved.has(path.resolve(src))) continue
+    expected.add(entry.name)
+    await copyEntryFallback(src, path.join(dstDir, entry.name), rootReal, skipResolved, budget)
+  }
+  const existing = await readdir(dstDir).catch(() => [])
+  for (const name of existing) {
+    if (!expected.has(name)) {
+      await removeEntry(path.join(dstDir, name))
+    }
+  }
+}
+
 async function buildWorkDir(
   workDir: string,
   rootDir: string,
   overlayDir: string,
-  overlayFiles: string[]
-): Promise<boolean> {
+  overlayFiles: string[],
+  opts: {
+    outDir?: string
+    symlinkFn?: (target: string, dest: string) => Promise<void>
+    maxCopyFiles?: number
+    maxCopyBytes?: number
+  } = {}
+): Promise<void> {
+  const symlinkFn = opts.symlinkFn ?? ((target: string, dest: string) => symlink(target, dest))
   const overlaidSet = new Set(overlayFiles)
   const ancestorDirs = new Set<string>([''])
   for (const rel of overlaidSet) {
@@ -192,61 +288,43 @@ async function buildWorkDir(
   }
   const workResolved = path.resolve(workDir)
   const overlayResolved = path.resolve(overlayDir)
+  const outResolved = opts.outDir ? path.resolve(opts.outDir) : null
+  const skipResolved = new Set<string>([workResolved, overlayResolved, ...(outResolved ? [outResolved] : [])])
+  const rootReal = await realpath(rootDir).catch(() => path.resolve(rootDir))
+  const budget = {
+    files: 0,
+    bytes: 0,
+    maxFiles: opts.maxCopyFiles ?? MAX_WORK_COPY_FILES,
+    maxBytes: opts.maxCopyBytes ?? MAX_WORK_COPY_BYTES
+  }
 
-  try {
-    await mkdir(workDir, { recursive: true })
-    const sortedDirs = [...ancestorDirs].sort((a, b) => a.length - b.length || a.localeCompare(b))
-    for (const relDir of sortedDirs) {
-      const srcDir = relDir ? path.join(rootDir, ...relDir.split('/')) : rootDir
-      const dstDir = relDir ? path.join(workDir, ...relDir.split('/')) : workDir
-      const dstSt = await lstat(dstDir).catch(() => null)
-      if (dstSt && (dstSt.isSymbolicLink() || !dstSt.isDirectory())) {
-        await removeEntry(dstDir)
-      }
-      await mkdir(dstDir, { recursive: true })
+  await mkdir(workDir, { recursive: true })
+  const sortedDirs = [...ancestorDirs].sort((a, b) => a.length - b.length || a.localeCompare(b))
+  for (const relDir of sortedDirs) {
+    const srcDir = relDir ? path.join(rootDir, ...relDir.split('/')) : rootDir
+    const dstDir = relDir ? path.join(workDir, ...relDir.split('/')) : workDir
+    const dstSt = await lstat(dstDir).catch(() => null)
+    if (dstSt && (dstSt.isSymbolicLink() || !dstSt.isDirectory())) {
+      await removeEntry(dstDir)
+    }
+    await mkdir(dstDir, { recursive: true })
 
-      const expectedNames = new Set<string>()
-      const srcEntries = await readdir(srcDir, { withFileTypes: true }).catch(() => [])
-      for (const entry of srcEntries) {
-        const name = entry.name
-        const entryRel = relDir ? `${relDir}/${name}` : name
-        const src = path.join(srcDir, name)
-        const srcResolved = path.resolve(src)
-        if (srcResolved === workResolved || srcResolved === overlayResolved) continue
-        expectedNames.add(name)
-        const dst = path.join(dstDir, name)
-        if (ancestorDirs.has(entryRel)) {
-          const st = await lstat(dst).catch(() => null)
-          if (st && (st.isSymbolicLink() || !st.isDirectory())) await removeEntry(dst)
-          await mkdir(dst, { recursive: true })
-        } else if (overlaidSet.has(entryRel)) {
-          const ovFile = path.join(overlayDir, ...entryRel.split('/'))
-          const st = await lstat(dst).catch(() => null)
-          if (st && (st.isSymbolicLink() || st.isDirectory())) await removeEntry(dst)
-          const [ovBuf, dstBuf] = await Promise.all([
-            readFile(ovFile),
-            readFile(dst).catch(() => null)
-          ])
-          if (!dstBuf || Buffer.compare(ovBuf, dstBuf) !== 0) {
-            await copyFile(ovFile, dst)
-          }
-        } else {
-          const existingLink = await readlink(dst).catch(() => null)
-          if (existingLink === src) continue
-          await removeEntry(dst)
-          await symlink(src, dst)
-        }
-      }
-
-      // Materialize overlaid files in relDir that do not yet exist on disk
-      for (const ovRel of overlaidSet) {
-        const parent = path.posix.dirname(ovRel)
-        const normParent = parent === '.' ? '' : parent
-        if (normParent !== relDir) continue
-        const name = path.posix.basename(ovRel)
-        expectedNames.add(name)
-        const dst = path.join(dstDir, name)
-        const ovFile = path.join(overlayDir, ...ovRel.split('/'))
+    const expectedNames = new Set<string>()
+    const srcEntries = await readdir(srcDir, { withFileTypes: true }).catch(() => [])
+    for (const entry of srcEntries) {
+      const name = entry.name
+      const entryRel = relDir ? `${relDir}/${name}` : name
+      const src = path.join(srcDir, name)
+      const srcResolved = path.resolve(src)
+      if (srcResolved === workResolved || srcResolved === overlayResolved) continue
+      expectedNames.add(name)
+      const dst = path.join(dstDir, name)
+      if (ancestorDirs.has(entryRel)) {
+        const st = await lstat(dst).catch(() => null)
+        if (st && (st.isSymbolicLink() || !st.isDirectory())) await removeEntry(dst)
+        await mkdir(dst, { recursive: true })
+      } else if (overlaidSet.has(entryRel)) {
+        const ovFile = path.join(overlayDir, ...entryRel.split('/'))
         const st = await lstat(dst).catch(() => null)
         if (st && (st.isSymbolicLink() || st.isDirectory())) await removeEntry(dst)
         const [ovBuf, dstBuf] = await Promise.all([
@@ -256,20 +334,50 @@ async function buildWorkDir(
         if (!dstBuf || Buffer.compare(ovBuf, dstBuf) !== 0) {
           await copyFile(ovFile, dst)
         }
-      }
-
-      // Prune stale entries in dstDir
-      const existingEntries = await readdir(dstDir).catch(() => [])
-      for (const existing of existingEntries) {
-        if (!expectedNames.has(existing)) {
-          await removeEntry(path.join(dstDir, existing))
+      } else {
+        const existingLink = await readlink(dst).catch(() => null)
+        if (existingLink === src) continue
+        try {
+          await removeEntry(dst)
+          await symlinkFn(src, dst)
+        } catch {
+          if (COPY_SKIP_DIRS.has(name) || skipResolved.has(srcResolved)) {
+            expectedNames.delete(name)
+            await removeEntry(dst)
+            continue
+          }
+          await copyEntryFallback(src, dst, rootReal, skipResolved, budget)
         }
       }
     }
-    return true
-  } catch {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {})
-    return false
+
+    // Materialize overlaid files in relDir that do not yet exist on disk
+    for (const ovRel of overlaidSet) {
+      const parent = path.posix.dirname(ovRel)
+      const normParent = parent === '.' ? '' : parent
+      if (normParent !== relDir) continue
+      const name = path.posix.basename(ovRel)
+      expectedNames.add(name)
+      const dst = path.join(dstDir, name)
+      const ovFile = path.join(overlayDir, ...ovRel.split('/'))
+      const st = await lstat(dst).catch(() => null)
+      if (st && (st.isSymbolicLink() || st.isDirectory())) await removeEntry(dst)
+      const [ovBuf, dstBuf] = await Promise.all([
+        readFile(ovFile),
+        readFile(dst).catch(() => null)
+      ])
+      if (!dstBuf || Buffer.compare(ovBuf, dstBuf) !== 0) {
+        await copyFile(ovFile, dst)
+      }
+    }
+
+    // Prune stale entries in dstDir
+    const existingEntries = await readdir(dstDir).catch(() => [])
+    for (const existing of existingEntries) {
+      if (!expectedNames.has(existing)) {
+        await removeEntry(path.join(dstDir, existing))
+      }
+    }
   }
 }
 
@@ -278,6 +386,9 @@ export interface LocalTransportDeps {
   preambleCache?: PreambleCache
   toolInfo?: DetectedTools | null
   remoteFallback?: boolean
+  symlinkFn?: (target: string, dest: string) => Promise<void>
+  maxWorkCopyFiles?: number
+  maxWorkCopyBytes?: number
 }
 
 export class LocalTransport implements CompileTransport {
@@ -286,12 +397,18 @@ export class LocalTransport implements CompileTransport {
   preambleCache: PreambleCache
   toolInfo: DetectedTools | null
   remoteFallback: boolean
+  private symlinkFn?: (target: string, dest: string) => Promise<void>
+  private maxWorkCopyFiles?: number
+  private maxWorkCopyBytes?: number
 
   constructor(deps: LocalTransportDeps = {}) {
     this.extraTexBinDir = deps.extraTexBinDir ?? ''
     this.preambleCache = deps.preambleCache ?? createPreambleCache()
     this.toolInfo = deps.toolInfo ?? null
     this.remoteFallback = Boolean(deps.remoteFallback)
+    this.symlinkFn = deps.symlinkFn
+    this.maxWorkCopyFiles = deps.maxWorkCopyFiles
+    this.maxWorkCopyBytes = deps.maxWorkCopyBytes
   }
 
   async detectTools(extraDir = this.extraTexBinDir) {
@@ -444,8 +561,45 @@ export class LocalTransport implements CompileTransport {
     const workDirPath = `${path.resolve(overlayDir)}-work`
     let activeWorkDir: string | undefined
     if (overlayFiles.length > 0) {
-      const ok = await buildWorkDir(workDirPath, ctx.rootDir, overlayDir, overlayFiles)
-      if (ok) activeWorkDir = workDirPath
+      try {
+        await buildWorkDir(workDirPath, ctx.rootDir, overlayDir, overlayFiles, {
+          outDir,
+          symlinkFn: this.symlinkFn,
+          maxCopyFiles: this.maxWorkCopyFiles,
+          maxCopyBytes: this.maxWorkCopyBytes
+        })
+        activeWorkDir = workDirPath
+      } catch (err) {
+        await rm(workDirPath, { recursive: true, force: true }).catch(() => {})
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          ok: false,
+          produced: false,
+          pdfUnchanged: false,
+          pdfBytes: null,
+          pdfSha256: null,
+          pdfSize: 0,
+          pdfMtime: 0,
+          synctexGzBytes: null,
+          inputsDigest: null,
+          logText: '',
+          issues: [
+            {
+              severity: 'error',
+              file: null,
+              line: null,
+              message: `Failed to stage unsaved edits for compilation (save modified files to compile directly): ${msg}`
+            }
+          ],
+          requirements: [],
+          steps: [],
+          engine,
+          usedLatexmk: Boolean(useLatexmk && toolInfo.tools.latexmk),
+          usedPreamble: false,
+          durationMs: 0,
+          logTail: ''
+        }
+      }
     } else {
       await rm(workDirPath, { recursive: true, force: true }).catch(() => {})
     }

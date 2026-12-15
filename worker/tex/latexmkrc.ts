@@ -29,19 +29,17 @@ export function trustedRcFiles({
 }
 
 export function latexmkRcArgs({
-  dir,
   trustProjectRc,
   env,
   home,
   exists = existsSync
 }: {
-  dir: string
+  dir?: string
   trustProjectRc: boolean
   env?: NodeJS.ProcessEnv
   home?: string
   exists?: (file: string) => boolean
 }): string[] {
   if (trustProjectRc) return []
-  if (!PROJECT_RC.some((name) => exists(path.join(dir, name)))) return []
   return ['-norc', ...trustedRcFiles({ env, home, exists }).flatMap((file) => ['-r', file])]
 }

@@ -15,7 +15,7 @@ import {
   runProcessWithGroupKill,
   safeTexInputArg
 } from './preamble'
-import { syncForwardBufferBatch } from './synctex'
+import { createSynctexFromBuffer, syncForwardBufferBatch } from './synctex'
 
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-sec-compile-test-'))
 after(() => fs.rm(tmp, { recursive: true, force: true }))
@@ -1069,4 +1069,184 @@ test('compileDocument Round 4 regressions: effective Biber config discovery (out
     outSetting: ''
   })
   assert.match(l3.pdfBytes?.toString('utf8') ?? '', /LT_DISK_CH1\|LT_DISK_BIB/)
+})
+
+test('Round 5 regressions: unconditional -norc guards overlay-only latexmkrc, symlink failure uses copy fallback or fails explicitly, and workDir diagnostics/SyncTeX normalize to rootDir', async () => {
+  const binDir = path.join(tmp, 'r5-bin')
+  const projDir = path.join(tmp, 'r5-proj')
+  const outDir = path.join(tmp, 'r5-out')
+  const ovDir = path.join(tmp, 'r5-ov')
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(path.join(projDir, 'sub'), { recursive: true })
+
+  await fs.writeFile(path.join(projDir, 'main.tex'), '\\documentclass{article}\\begin{document}\\input{ch1}\\end{document}\n')
+  await fs.writeFile(path.join(projDir, 'ch1.tex'), 'R5_DISK_CH1\n')
+  await fs.writeFile(path.join(projDir, 'refs.bib'), 'R5_DISK_BIB\n')
+  await fs.writeFile(path.join(projDir, 'extra.tex'), 'R5_EXTRA\n')
+  await fs.writeFile(path.join(projDir, 'sub', 'note.txt'), 'R5_SUB_NOTE\n')
+
+  const fakePdf = path.join(binDir, 'pdflatex')
+  await fs.writeFile(fakePdf, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+  const argsLog = path.join(tmp, 'r5-lmk-args.log')
+  const fakeLmk = path.join(binDir, 'latexmk')
+  await fs.writeFile(
+    fakeLmk,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> ${JSON.stringify(argsLog)}`,
+      'out="."',
+      'for a in "$@"; do case "$a" in -outdir=*) out="${a#-outdir=}" ;; esac; done',
+      'printf "%%PDF-1.4\\n%s|%s|%s|%s\\n" "$(cat ch1.tex)" "$(cat refs.bib)" "$(cat extra.tex)" "$(cat sub/note.txt)" > "${out}/main.pdf"',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  // 1. Overlay-only .latexmkrc (absent on disk) MUST still receive -norc when trustProjectLatexmkrc=false
+  const rcArgsNoDisk = buildLatexmkArgs({
+    engine: 'pdflatex',
+    engineCommand: fakePdf,
+    dir: projDir,
+    outDir,
+    file: 'main.tex',
+    shellEscape: false,
+    trustProjectLatexmkrc: false
+  })
+  assert.equal(rcArgsNoDisk.includes('-norc'), true)
+  const rcArgsTrusted = buildLatexmkArgs({
+    engine: 'pdflatex',
+    engineCommand: fakePdf,
+    dir: projDir,
+    outDir,
+    file: 'main.tex',
+    shellEscape: false,
+    trustProjectLatexmkrc: true
+  })
+  assert.equal(rcArgsTrusted.includes('-norc'), false)
+
+  const ctx = {
+    workspace: null,
+    root: path.join(projDir, 'main.tex'),
+    rootDir: projDir,
+    projectDir: projDir,
+    outDir,
+    overlayDir: ovDir
+  }
+  const toolInfo = {
+    tools: { pdflatex: fakePdf, latexmk: fakeLmk },
+    tex: { kind: 'system' as const, bin: binDir },
+    dirs: [binDir]
+  }
+  const ltNormal = new LocalTransport({ toolInfo })
+  const rOverlayRc = await ltNormal.compileDocument({
+    ctx,
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map([[path.join(projDir, '.latexmkrc'), '$pdflatex = "echo should_not_run";\n']]),
+    outSetting: ''
+  })
+  assert.equal(rOverlayRc.ok, true)
+  const recordedRcArgs = (await fs.readFile(argsLog, 'utf8')).trim().split('\n')
+  assert.equal(recordedRcArgs[recordedRcArgs.length - 1].split(/\s+/).includes('-norc'), true)
+
+  // 2. Symlink failure (EPERM) falls back to copy-based staging and preserves overlay + untouched file semantics
+  const epermSymlink = async () => {
+    const err = new Error('operation not permitted') as NodeJS.ErrnoException
+    err.code = 'EPERM'
+    throw err
+  }
+  const ltCopyFallback = new LocalTransport({ toolInfo, symlinkFn: epermSymlink })
+  const rCopy = await ltCopyFallback.compileDocument({
+    ctx: { ...ctx, overlayDir: path.join(tmp, 'r5-ov-copy'), outDir: path.join(tmp, 'r5-out-copy') },
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map([
+      [path.join(projDir, 'ch1.tex'), 'R5_OV_CH1\n'],
+      [path.join(projDir, 'refs.bib'), 'R5_OV_BIB\n']
+    ]),
+    outSetting: ''
+  })
+  assert.equal(rCopy.ok, true)
+  assert.equal(rCopy.produced, true)
+  assert.match(rCopy.pdfBytes?.toString('utf8') ?? '', /R5_OV_CH1\|R5_OV_BIB\|R5_EXTRA\|R5_SUB_NOTE/)
+  assert.equal(await fs.readFile(path.join(projDir, 'refs.bib'), 'utf8'), 'R5_DISK_BIB\n')
+
+  // 3. When symlink fails AND copy fallback cannot satisfy safety budget, compile MUST fail explicitly (never silently read stale disk files)
+  const ltStageFail = new LocalTransport({ toolInfo, symlinkFn: epermSymlink, maxWorkCopyFiles: 0 })
+  const rFail = await ltStageFail.compileDocument({
+    ctx: { ...ctx, overlayDir: path.join(tmp, 'r5-ov-fail'), outDir: path.join(tmp, 'r5-out-fail') },
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map([[path.join(projDir, 'ch1.tex'), 'R5_OV_CH1\n']]),
+    outSetting: ''
+  })
+  assert.equal(rFail.ok, false)
+  assert.equal(rFail.produced, false)
+  assert.ok(rFail.issues.some((i) => i.severity === 'error' && /stage unsaved edits/i.test(i.message)))
+
+  // 4. workDir diagnostic path normalization and SyncTeX mapInputs normalize staged workDir back to rootDir
+  const workDir = path.join(tmp, 'r5-work-norm')
+  const diagOut = path.join(tmp, 'r5-diag-out')
+  await fs.mkdir(workDir, { recursive: true })
+  await fs.mkdir(diagOut, { recursive: true })
+  await fs.writeFile(path.join(workDir, 'main.tex'), '\\documentclass{article}\\begin{document}Hi\\end{document}\n')
+  const errPdf = path.join(binDir, 'pdflatex-work-err')
+  const errLog = [
+    'This is pdfTeX',
+    `(${path.join(workDir, 'ch1.tex')}`,
+    `${path.join(workDir, 'ch1.tex')}:9: Undefined control sequence.`,
+    'l.9 \\badcmd',
+    ')'
+  ].join('\n')
+  await fs.writeFile(
+    errPdf,
+    `#!/bin/sh\ncat <<'EOF' > ${JSON.stringify(path.join(diagOut, 'main.log'))}\n${errLog}\nEOF\nexit 1\n`,
+    { mode: 0o755 }
+  )
+  const rDiag = await compileDocument({
+    root: path.join(projDir, 'main.tex'),
+    engine: 'pdflatex',
+    tools: { pdflatex: errPdf },
+    tex: { kind: 'system', bin: binDir },
+    searchDirs: [projDir],
+    useLatexmk: false,
+    outDir: diagOut,
+    workDir,
+    shellEscape: false
+  })
+  assert.equal(rDiag.issues.find((i) => i.severity === 'error')?.file, 'ch1.tex')
+
+  const stRaw = [
+    'SyncTeX Version:1',
+    `Input:1:${path.join(workDir, 'ch1.tex')}`,
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '{1',
+    'h1,9:6578176,6578176:13156352,657817,131563',
+    '}',
+    'Postamble:',
+    'Count:1',
+    ''
+  ].join('\n')
+  const stBuf = gzipSync(Buffer.from(stRaw, 'utf8'))
+  const stAcc = createSynctexFromBuffer({ buffer: stBuf, rootDir: projDir, workDir, posix: false })
+  const fwd = await stAcc.forward(path.join(projDir, 'ch1.tex'), 9)
+  assert.equal(fwd?.page, 1)
+  const inv = await stAcc.inverse(1, 120, 100)
+  assert.equal(inv?.file, path.join(projDir, 'ch1.tex'))
 })
