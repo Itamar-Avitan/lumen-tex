@@ -12,9 +12,12 @@ import {
   MAX_TEXT_FILE_BYTES,
   READ_CHUNK_BYTES,
   UPLOAD_CHUNK_BYTES,
+  type CustomFileGroup,
   type FileCategory,
+  type FileTreeViewMode,
   type ImageExtension,
   type ProjectFileEntry,
+  type ProjectTreePrefs,
   type TexLocation
 } from '../src/protocol'
 import { isReviewSidecarPath } from './review/store'
@@ -84,6 +87,11 @@ export interface FilesDeps {
     hostId?: string | null
   }>
   takeText?(input: { text?: string; textId?: string }): string | undefined
+  onProjectEntryMutated?(
+    event:
+      | { target: ResolvedTarget; kind: 'move'; fromRel: string; toRel: string }
+      | { target: ResolvedTarget; kind: 'delete'; rel: string }
+  ): void
   roots?: RootFinder
   toolchains: ToolchainCache
 }
@@ -296,10 +304,47 @@ export async function resolveContainedLocalFile(
   return { realRoot, target: realTarget, relPosix }
 }
 
-export async function listProjectFilesLocal(projectDir: string): Promise<ProjectFileEntry[]> {
+const INTERNAL_PROTECTED_SEGMENTS = new Set(['.git', '.orca', '.lumen', '.lumen-review'])
+const TREE_PREFS_PREFIX = 'lt:treePrefs:'
+const MAX_HIDDEN_PATHS = 500
+const MAX_CUSTOM_GROUPS = 30
+const MAX_GROUP_PATHS = 300
+
+function validateMutableProjectRel(rel: unknown): string {
+  if (typeof rel !== 'string' || !rel.trim()) fail('invalid_params', 'rel is required')
+  const segments = relativeSegments(rel)
+  if (!segments || segments.length === 0) fail('invalid_params', 'rel must be a safe relative path without ..')
+  const relPosix = segments.join('/')
+  if (
+    isSensitiveRelPath(relPosix) ||
+    isReviewSidecarPath(relPosix) ||
+    segments.some((seg) => INTERNAL_PROTECTED_SEGMENTS.has(seg))
+  ) {
+    fail('not_permitted', 'refusing access to sensitive or internal path')
+  }
+  return relPosix
+}
+
+function assertCanonicalSafeRel(realRoot: string, absTarget: string): void {
+  if (!isInside(realRoot, absTarget)) fail('not_permitted', 'path escapes workspace root')
+  const realRel = toPosixRel(realRoot, absTarget)
+  if (!realRel) fail('not_permitted', 'cannot operate on workspace root')
+  const segs = realRel.split('/')
+  if (
+    isSensitiveRelPath(realRel) ||
+    isReviewSidecarPath(realRel) ||
+    segs.some((seg) => INTERNAL_PROTECTED_SEGMENTS.has(seg))
+  ) {
+    fail('not_permitted', 'refusing access to sensitive or internal path')
+  }
+}
+
+export async function listProjectTreeLocal(projectDir: string): Promise<{ files: ProjectFileEntry[]; dirs: string[] }> {
   const realRoot = await fs.realpath(projectDir).catch(() => null)
-  if (!realRoot) return []
+  if (!realRoot) return { files: [], dirs: [] }
   const files: ProjectFileEntry[] = []
+  const dirs: string[] = []
+  const visitedDirs = new Set<string>([realRoot])
   const queue: Array<{ dir: string; relDir: string; depth: number }> = [{ dir: realRoot, relDir: '', depth: 0 }]
   let seen = 0
   while (queue.length > 0 && seen < MAX_ENTRIES && files.length < 1500) {
@@ -313,7 +358,22 @@ export async function listProjectFilesLocal(projectDir: string): Promise<Project
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name
       if (isSensitiveRelPath(rel) || isReviewSidecarPath(rel)) continue
       if (entry.isDirectory()) {
-        if (depth < MAX_DEPTH) queue.push({ dir: full, relDir: rel, depth: depth + 1 })
+        const realSub = await fs.realpath(full).catch(() => null)
+        if (!realSub || !isInside(realRoot, realSub)) continue
+        const realSubRel = path.relative(realRoot, realSub).split(path.sep).join('/')
+        const realSubSegs = realSubRel ? realSubRel.split('/') : []
+        if (
+          isSensitiveRelPath(realSubRel) ||
+          isReviewSidecarPath(realSubRel) ||
+          realSubSegs.some((seg) => INTERNAL_PROTECTED_SEGMENTS.has(seg))
+        ) {
+          continue
+        }
+        dirs.push(rel)
+        if (depth < MAX_DEPTH && !visitedDirs.has(realSub)) {
+          visitedDirs.add(realSub)
+          queue.push({ dir: full, relDir: rel, depth: depth + 1 })
+        }
         continue
       }
       if (!entry.isFile()) continue
@@ -326,7 +386,250 @@ export async function listProjectFilesLocal(projectDir: string): Promise<Project
     }
   }
   const order: Record<FileCategory, number> = { tex: 0, bib: 1, style: 2, image: 3, other: 4 }
-  return files.sort((a, b) => order[a.category] - order[b.category] || a.rel.localeCompare(b.rel))
+  files.sort((a, b) => order[a.category] - order[b.category] || a.rel.localeCompare(b.rel))
+  dirs.sort((a, b) => a.localeCompare(b))
+  return { files, dirs }
+}
+
+export async function listProjectFilesLocal(projectDir: string): Promise<ProjectFileEntry[]> {
+  return (await listProjectTreeLocal(projectDir)).files
+}
+
+async function resolveSafeMutableCandidate(realRoot: string, candidate: string): Promise<string> {
+  let cur = candidate
+  const tail: string[] = []
+  for (;;) {
+    try {
+      const real = await fs.realpath(cur)
+      if (!isInside(realRoot, real)) fail('not_permitted', 'path escapes workspace root')
+      if (real !== realRoot) assertCanonicalSafeRel(realRoot, real)
+      const resolved = tail.length > 0 ? path.join(real, ...tail.reverse()) : real
+      assertCanonicalSafeRel(realRoot, resolved)
+      return resolved
+    } catch (error) {
+      const parent = path.dirname(cur)
+      if (errorCode(error) !== 'ENOENT' || parent === cur) throw error
+      tail.push(path.basename(cur))
+      cur = parent
+    }
+  }
+}
+
+async function makeSafeMutableFolder(realRoot: string, folder: string): Promise<string> {
+  if (folder === realRoot) return realRoot
+  const resolved = await resolveSafeMutableCandidate(realRoot, folder)
+  await fs.mkdir(resolved, { recursive: true })
+  const realCreated = await fs.realpath(resolved)
+  if (!isInside(realRoot, realCreated)) fail('not_permitted', 'path escapes workspace root')
+  if (realCreated !== realRoot) assertCanonicalSafeRel(realRoot, realCreated)
+  return realCreated
+}
+
+export async function createFolderLocal(projectDir: string, rel: string): Promise<{ ok: true; rel: string }> {
+  const relPosix = validateMutableProjectRel(rel)
+  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
+  const candidate = path.resolve(realRoot, ...relPosix.split('/'))
+  if (!isInside(realRoot, candidate)) fail('not_permitted', 'path escapes workspace root')
+  const existing = await fs.lstat(candidate).catch(() => null)
+  if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+    fail('already_exists', `a file already exists at ${relPosix}`)
+  }
+  const realCreated = await makeSafeMutableFolder(realRoot, candidate)
+  assertCanonicalSafeRel(realRoot, realCreated)
+  return { ok: true, rel: relPosix }
+}
+
+export async function createFileLocal(
+  projectDir: string,
+  rel: string,
+  text = ''
+): Promise<{ ok: true; rel: string; sha256: string; size: number; mtimeMs: number }> {
+  const relPosix = validateMutableProjectRel(rel)
+  const buf = Buffer.from(text, 'utf8')
+  assertValidTextBuffer(buf, relPosix)
+  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
+  const candidate = path.resolve(realRoot, ...relPosix.split('/'))
+  if (!isInside(realRoot, candidate)) fail('not_permitted', 'path escapes workspace root')
+  const resolvedTarget = await resolveSafeMutableCandidate(realRoot, candidate)
+  const parentReal = await makeSafeMutableFolder(realRoot, path.dirname(resolvedTarget))
+  const target = path.join(parentReal, path.basename(resolvedTarget))
+  assertCanonicalSafeRel(realRoot, target)
+  let handle: fs.FileHandle
+  try {
+    handle = await fs.open(target, 'wx')
+  } catch (error) {
+    if (errorCode(error) === 'EEXIST') fail('already_exists', `file already exists: ${relPosix}`)
+    throw error
+  }
+  try {
+    await handle.writeFile(buf)
+    await handle.close()
+  } catch (error) {
+    await handle.close().catch(() => undefined)
+    await fs.rm(target, { force: true }).catch(() => undefined)
+    throw error
+  }
+  const st = await fs.stat(target)
+  const sha256 = createHash('sha256').update(buf).digest('hex')
+  return { ok: true, rel: relPosix, sha256, size: st.size, mtimeMs: st.mtimeMs }
+}
+
+export async function moveEntryLocal(
+  projectDir: string,
+  fromRel: string,
+  toRel: string
+): Promise<{ ok: true; fromRel: string; toRel: string; kind: 'file' | 'dir' }> {
+  const fromPosix = validateMutableProjectRel(fromRel)
+  const toPosix = validateMutableProjectRel(toRel)
+  if (fromPosix === toPosix) fail('invalid_params', 'source and destination are identical')
+  if (toPosix.startsWith(`${fromPosix}/`)) fail('invalid_params', 'cannot move a folder inside itself')
+
+  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
+  const fromCand = path.resolve(realRoot, ...fromPosix.split('/'))
+  const toCand = path.resolve(realRoot, ...toPosix.split('/'))
+  if (!isInside(realRoot, fromCand) || !isInside(realRoot, toCand)) fail('not_permitted', 'path escapes workspace root')
+
+  const fromParentReal = await fs.realpath(path.dirname(fromCand)).catch(() => fail('action_failed', `source not found: ${fromPosix}`))
+  if (!isInside(realRoot, fromParentReal)) fail('not_permitted', 'source escapes workspace root')
+  if (fromParentReal !== realRoot) assertCanonicalSafeRel(realRoot, fromParentReal)
+  const fromTarget = path.join(fromParentReal, path.basename(fromCand))
+  assertCanonicalSafeRel(realRoot, fromTarget)
+  const fromLst = await fs.lstat(fromTarget).catch(() => fail('action_failed', `source not found: ${fromPosix}`))
+  if (fromLst.isSymbolicLink()) fail('not_permitted', 'cannot move symbolic links')
+  const fromReal = await fs.realpath(fromTarget).catch(() => fail('not_permitted', 'cannot resolve source path'))
+  assertCanonicalSafeRel(realRoot, fromReal)
+
+  const resolvedToCand = await resolveSafeMutableCandidate(realRoot, toCand)
+  const isCaseOnlySameDir =
+    path.dirname(fromTarget) === path.dirname(resolvedToCand) &&
+    path.basename(fromTarget).toLowerCase() === path.basename(resolvedToCand).toLowerCase() &&
+    path.basename(fromTarget) !== path.basename(resolvedToCand)
+  if (!isCaseOnlySameDir && (resolvedToCand === fromReal || isInside(fromReal, resolvedToCand))) {
+    fail('invalid_params', 'cannot move a folder inside itself')
+  }
+
+  const toParentReal = await makeSafeMutableFolder(realRoot, path.dirname(resolvedToCand))
+  const toTarget = path.join(toParentReal, path.basename(resolvedToCand))
+  assertCanonicalSafeRel(realRoot, toTarget)
+  const existingDest = await fs.lstat(toTarget).catch(() => null)
+  if (existingDest) {
+    const sameInodeCaseRename =
+      isCaseOnlySameDir && existingDest.dev === fromLst.dev && existingDest.ino === fromLst.ino
+    if (!sameInodeCaseRename) fail('already_exists', `destination already exists: ${toPosix}`)
+  }
+
+  await fs.rename(fromTarget, toTarget)
+  return { ok: true, fromRel: fromPosix, toRel: toPosix, kind: fromLst.isDirectory() ? 'dir' : 'file' }
+}
+
+export async function deleteEntryLocal(
+  projectDir: string,
+  rel: string,
+  { recursive = false }: { recursive?: boolean } = {}
+): Promise<{ ok: true; rel: string; kind: 'file' | 'dir' }> {
+  const relPosix = validateMutableProjectRel(rel)
+  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
+  const candidate = path.resolve(realRoot, ...relPosix.split('/'))
+  if (!isInside(realRoot, candidate)) fail('not_permitted', 'path escapes workspace root')
+  const parentReal = await fs.realpath(path.dirname(candidate)).catch(() => fail('action_failed', `not found: ${relPosix}`))
+  if (!isInside(realRoot, parentReal)) fail('not_permitted', 'path escapes workspace root')
+  const target = path.join(parentReal, path.basename(candidate))
+  assertCanonicalSafeRel(realRoot, target)
+  const lst = await fs.lstat(target).catch(() => fail('action_failed', `not found: ${relPosix}`))
+
+  if (lst.isSymbolicLink()) {
+    await fs.unlink(target)
+    return { ok: true, rel: relPosix, kind: 'file' }
+  }
+  const realTarget = await fs.realpath(target).catch(() => fail('action_failed', `not found: ${relPosix}`))
+  assertCanonicalSafeRel(realRoot, realTarget)
+  if (lst.isDirectory()) {
+    if (!recursive) {
+      const children = await fs.readdir(target).catch(() => [])
+      if (children.length > 0) fail('dir_not_empty', `folder is not empty: ${relPosix}`)
+    }
+    await fs.rm(target, { recursive: true, force: false })
+    return { ok: true, rel: relPosix, kind: 'dir' }
+  }
+  await fs.unlink(target)
+  return { ok: true, rel: relPosix, kind: 'file' }
+}
+
+function sanitizeSafePrefRel(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const segs = relativeSegments(raw)
+  if (!segs || segs.length === 0) return null
+  return segs.join('/')
+}
+
+export function sanitizeProjectTreePrefs(raw: unknown): ProjectTreePrefs {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const viewMode: FileTreeViewMode = obj.viewMode === 'folders' ? 'folders' : 'categories'
+  const hiddenSet = new Set<string>()
+  if (Array.isArray(obj.hiddenPaths)) {
+    for (const item of obj.hiddenPaths) {
+      const rel = sanitizeSafePrefRel(item)
+      if (rel) hiddenSet.add(rel)
+      if (hiddenSet.size >= MAX_HIDDEN_PATHS) break
+    }
+  }
+  const customGroups: CustomFileGroup[] = []
+  const seenGroupIds = new Set<string>()
+  if (Array.isArray(obj.customGroups)) {
+    for (const g of obj.customGroups) {
+      if (!g || typeof g !== 'object' || Array.isArray(g)) continue
+      const rec = g as Record<string, unknown>
+      const name = typeof rec.name === 'string' ? rec.name.trim().slice(0, 60) : ''
+      if (!name) continue
+      const rawId = typeof rec.id === 'string' ? rec.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) : ''
+      const id = rawId || `grp_${randomUUID().slice(0, 8)}`
+      if (seenGroupIds.has(id)) continue
+      seenGroupIds.add(id)
+      const pathSet = new Set<string>()
+      if (Array.isArray(rec.paths)) {
+        for (const p of rec.paths) {
+          const rel = sanitizeSafePrefRel(p)
+          if (rel) pathSet.add(rel)
+          if (pathSet.size >= MAX_GROUP_PATHS) break
+        }
+      }
+      customGroups.push({ id, name, paths: [...pathSet].sort() })
+      if (customGroups.length >= MAX_CUSTOM_GROUPS) break
+    }
+  }
+  return {
+    viewMode,
+    hiddenPaths: [...hiddenSet].sort(),
+    customGroups
+  }
+}
+
+export function projectTreePrefsStorageKey(hostKey: string, workspaceId: string | null | undefined, projectDir: string): string {
+  return `${TREE_PREFS_PREFIX}${projectIdentityKey(normalizeHostKey(hostKey), workspaceId ?? null, projectDir)}`
+}
+
+export async function readProjectTreePrefs(
+  orca: OrcaWorkerApi,
+  hostKey: string,
+  workspaceId: string | null | undefined,
+  projectDir: string
+): Promise<ProjectTreePrefs> {
+  try {
+    const raw = await orca.storage.get(projectTreePrefsStorageKey(hostKey, workspaceId, projectDir))
+    return sanitizeProjectTreePrefs(raw)
+  } catch {
+    return { viewMode: 'categories', hiddenPaths: [], customGroups: [] }
+  }
+}
+
+function remapPathPrefix(p: string, fromRel: string, toRel: string): string {
+  if (p === fromRel) return toRel
+  if (p.startsWith(`${fromRel}/`)) return `${toRel}${p.slice(fromRel.length)}`
+  return p
+}
+
+function matchesPathOrPrefix(p: string, targetRel: string): boolean {
+  return p === targetRel || p.startsWith(`${targetRel}/`)
 }
 
 function assertValidTextBuffer(buf: Buffer, label: string): string {
@@ -416,13 +719,224 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     const target = await deps.resolveTarget({ sessionId, workspaceId, projectDir, hostId, hostKey })
     if (!target) fail('invalid_location', 'no workspace or project is active')
     if (target.transport.kind === 'ssh' && target.transport.execHelper) {
-      const res = await target.transport.execHelper<{ files: ProjectFileEntry[] }>('list_files', {
+      const res = await target.transport.execHelper<{ files: ProjectFileEntry[]; dirs?: string[] }>('list_files', {
         workspaceRoot: target.projectDir
       })
-      return { projectDir: target.projectDir, isRemote: true, files: res.files ?? [] }
+      return { projectDir: target.projectDir, isRemote: true, files: res.files ?? [], dirs: res.dirs ?? [] }
     }
-    const files = await listProjectFilesLocal(target.projectDir)
-    return { projectDir: target.projectDir, isRemote: false, files }
+    const { files, dirs } = await listProjectTreeLocal(target.projectDir)
+    return { projectDir: target.projectDir, isRemote: false, files, dirs }
+  })
+
+  async function saveTreePrefsForTarget(target: ResolvedTarget, next: ProjectTreePrefs): Promise<ProjectTreePrefs> {
+    const clean = sanitizeProjectTreePrefs(next)
+    const key = `${TREE_PREFS_PREFIX}${targetIdentityKey(target)}`
+    await orca.storage.set(key, clean as unknown as import('orca/worker').JsonValue)
+    return clean
+  }
+
+  async function loadTreePrefsForTarget(target: ResolvedTarget): Promise<ProjectTreePrefs> {
+    try {
+      const raw = await orca.storage.get(`${TREE_PREFS_PREFIX}${targetIdentityKey(target)}`)
+      return sanitizeProjectTreePrefs(raw)
+    } catch {
+      return { viewMode: 'categories', hiddenPaths: [], customGroups: [] }
+    }
+  }
+
+  orca.panels.handle('project.getTreePrefs', async (input) => {
+    const raw = fields(input) as { sessionId?: string; workspaceId?: string; projectDir?: string; hostId?: string | null; hostKey?: string }
+    const target = await deps.resolveTarget(raw)
+    if (!target) return { viewMode: 'categories' as const, hiddenPaths: [], customGroups: [] }
+    return loadTreePrefsForTarget(target)
+  })
+
+  orca.panels.handle('project.setTreePrefs', async (input) => {
+    const raw = fields(input) as {
+      sessionId?: string
+      workspaceId?: string
+      projectDir?: string
+      hostId?: string | null
+      hostKey?: string
+      viewMode?: FileTreeViewMode
+      hiddenPaths?: string[]
+      customGroups?: CustomFileGroup[]
+    }
+    const target = await deps.resolveTarget(raw)
+    if (!target) fail('invalid_location', 'no workspace or project is active')
+    const current = await loadTreePrefsForTarget(target)
+    return saveTreePrefsForTarget(target, {
+      viewMode: raw.viewMode !== undefined ? raw.viewMode : current.viewMode,
+      hiddenPaths: raw.hiddenPaths !== undefined ? raw.hiddenPaths : current.hiddenPaths,
+      customGroups: raw.customGroups !== undefined ? raw.customGroups : current.customGroups
+    })
+  })
+
+  orca.panels.handle('project.createFolder', async (input) => {
+    const raw = fields(input) as { sessionId?: string; rel?: unknown; workspaceId?: string; projectDir?: string; hostId?: string | null; hostKey?: string }
+    const relPosix = validateMutableProjectRel(raw.rel)
+    const target = await deps.resolveTarget(raw)
+    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (target.transport.kind === 'ssh' && target.transport.execHelper) {
+      const res = await target.transport.execHelper<{ ok: boolean; error?: string; rel?: string }>('create_folder', {
+        workspaceRoot: target.projectDir,
+        rel: relPosix
+      })
+      if (!res.ok) fail(res.error === 'path_traversal_rejected' ? 'not_permitted' : res.error === 'already_exists' ? 'already_exists' : 'action_failed', res.error ?? 'create folder failed')
+      return { ok: true as const, rel: res.rel ?? relPosix }
+    }
+    return createFolderLocal(target.projectDir, relPosix)
+  })
+
+  orca.panels.handle('project.createFile', async (input) => {
+    const raw = fields(input) as {
+      sessionId?: string
+      rel?: unknown
+      text?: unknown
+      workspaceId?: string
+      projectDir?: string
+      hostId?: string | null
+      hostKey?: string
+    }
+    const relPosix = validateMutableProjectRel(raw.rel)
+    const text = typeof raw.text === 'string' ? raw.text : ''
+    assertValidTextBuffer(Buffer.from(text, 'utf8'), relPosix)
+    const target = await deps.resolveTarget(raw)
+    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (target.transport.kind === 'ssh' && target.transport.execHelper) {
+      const res = await target.transport.execHelper<{
+        ok: boolean
+        error?: string
+        rel?: string
+        sha256?: string
+        size?: number
+        mtimeMs?: number
+      }>('create_file', {
+        workspaceRoot: target.projectDir,
+        rel: relPosix,
+        text
+      })
+      if (!res.ok) fail(res.error === 'path_traversal_rejected' ? 'not_permitted' : res.error === 'already_exists' ? 'already_exists' : 'action_failed', res.error ?? 'create file failed')
+      rememberRead(target, res.rel ?? relPosix, res.sha256 ?? '', text)
+      return {
+        ok: true as const,
+        rel: res.rel ?? relPosix,
+        sha256: res.sha256 ?? '',
+        size: res.size ?? Buffer.byteLength(text, 'utf8'),
+        mtimeMs: res.mtimeMs ?? Date.now()
+      }
+    }
+    const created = await createFileLocal(target.projectDir, relPosix, text)
+    rememberRead(target, created.rel, created.sha256, text)
+    return created
+  })
+
+  orca.panels.handle('project.moveEntry', async (input) => {
+    const raw = fields(input) as {
+      sessionId?: string
+      fromRel?: unknown
+      toRel?: unknown
+      workspaceId?: string
+      projectDir?: string
+      hostId?: string | null
+      hostKey?: string
+    }
+    const fromPosix = validateMutableProjectRel(raw.fromRel)
+    const toPosix = validateMutableProjectRel(raw.toRel)
+    if (fromPosix === toPosix) fail('invalid_params', 'source and destination are identical')
+    if (toPosix.startsWith(`${fromPosix}/`)) fail('invalid_params', 'cannot move a folder inside itself')
+    const target = await deps.resolveTarget(raw)
+    if (!target) fail('invalid_location', 'no workspace or project is active')
+
+    let result: { ok: true; fromRel: string; toRel: string; kind: 'file' | 'dir' }
+    if (target.transport.kind === 'ssh' && target.transport.execHelper) {
+      const res = await target.transport.execHelper<{
+        ok: boolean
+        error?: string
+        fromRel?: string
+        toRel?: string
+        kind?: 'file' | 'dir'
+      }>('move_entry', {
+        workspaceRoot: target.projectDir,
+        fromRel: fromPosix,
+        toRel: toPosix
+      })
+      if (!res.ok) fail(res.error === 'path_traversal_rejected' ? 'not_permitted' : res.error === 'already_exists' ? 'already_exists' : 'action_failed', res.error ?? 'move failed')
+      result = { ok: true, fromRel: res.fromRel ?? fromPosix, toRel: res.toRel ?? toPosix, kind: res.kind ?? 'file' }
+    } else {
+      result = await moveEntryLocal(target.projectDir, fromPosix, toPosix)
+    }
+
+    // Keep lastReadText cache, hiddenPaths, and customGroups in sync when moved/renamed
+    const prefixKey = `${targetIdentityKey(target)}\0`
+    for (const [k, v] of [...lastReadText.entries()]) {
+      if (!k.startsWith(prefixKey)) continue
+      const cachedRel = k.slice(prefixKey.length)
+      const remapped = remapPathPrefix(cachedRel, result.fromRel, result.toRel)
+      if (remapped !== cachedRel) {
+        lastReadText.delete(k)
+        lastReadText.set(`${prefixKey}${remapped}`, v)
+      }
+    }
+    const prefs = await loadTreePrefsForTarget(target)
+    const nextHidden = prefs.hiddenPaths.map((p) => remapPathPrefix(p, result.fromRel, result.toRel))
+    const nextGroups = prefs.customGroups.map((g) => ({
+      ...g,
+      paths: g.paths.map((p) => remapPathPrefix(p, result.fromRel, result.toRel))
+    }))
+    await saveTreePrefsForTarget(target, { ...prefs, hiddenPaths: nextHidden, customGroups: nextGroups }).catch(() => undefined)
+    deps.onProjectEntryMutated?.({ target, kind: 'move', fromRel: result.fromRel, toRel: result.toRel })
+    return result
+  })
+
+  orca.panels.handle('project.deleteEntry', async (input) => {
+    const raw = fields(input) as {
+      sessionId?: string
+      rel?: unknown
+      recursive?: unknown
+      workspaceId?: string
+      projectDir?: string
+      hostId?: string | null
+      hostKey?: string
+    }
+    const relPosix = validateMutableProjectRel(raw.rel)
+    const recursive = Boolean(raw.recursive)
+    const target = await deps.resolveTarget(raw)
+    if (!target) fail('invalid_location', 'no workspace or project is active')
+
+    let result: { ok: true; rel: string; kind: 'file' | 'dir' }
+    if (target.transport.kind === 'ssh' && target.transport.execHelper) {
+      const res = await target.transport.execHelper<{
+        ok: boolean
+        error?: string
+        rel?: string
+        kind?: 'file' | 'dir'
+      }>('delete_entry', {
+        workspaceRoot: target.projectDir,
+        rel: relPosix,
+        recursive
+      })
+      if (!res.ok) fail(res.error === 'path_traversal_rejected' ? 'not_permitted' : res.error === 'dir_not_empty' ? 'dir_not_empty' : 'action_failed', res.error ?? 'delete failed')
+      result = { ok: true, rel: res.rel ?? relPosix, kind: res.kind ?? 'file' }
+    } else {
+      result = await deleteEntryLocal(target.projectDir, relPosix, { recursive })
+    }
+
+    const prefixKey = `${targetIdentityKey(target)}\0`
+    for (const k of [...lastReadText.keys()]) {
+      if (!k.startsWith(prefixKey)) continue
+      const cachedRel = k.slice(prefixKey.length)
+      if (matchesPathOrPrefix(cachedRel, result.rel)) lastReadText.delete(k)
+    }
+    const prefs = await loadTreePrefsForTarget(target)
+    const nextHidden = prefs.hiddenPaths.filter((p) => !matchesPathOrPrefix(p, result.rel))
+    const nextGroups = prefs.customGroups.map((g) => ({
+      ...g,
+      paths: g.paths.filter((p) => !matchesPathOrPrefix(p, result.rel))
+    }))
+    await saveTreePrefsForTarget(target, { ...prefs, hiddenPaths: nextHidden, customGroups: nextGroups }).catch(() => undefined)
+    deps.onProjectEntryMutated?.({ target, kind: 'delete', rel: result.rel })
+    return result
   })
 
   orca.panels.handle('project.readFile', async (input) => {

@@ -22,10 +22,16 @@ See [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) for full license text
 ## Install & Requirements
 
 ### Install in Orca
-Install **Lumen TeX** (`itamar-avitan.lumen-tex`) from the Orca Plugin Directory, or install locally from this repository in Orca.
+Install **Lumen TeX** (`itamar-avitan.lumen-tex`) directly from GitHub or via the Orca Plugin Directory:
+
+```bash
+orca plugin install Itamar-Avitan/lumen-tex
+```
+
+Orca prints the requested capabilities and a content-bound `--approve <fingerprint>` command on first install. Future updates (`orca plugin update itamar-avitan.lumen-tex`) keep your approval automatically unless permissions expand.
 
 - Opens `.tex`, `.ltx`, and `.latex` files directly in the Lumen TeX custom editor (`editor/index.html`).
-- Secondary project files (`.bib`, `.sty`, `.cls`, `.bst`) open in-window in Code mode through the **File Sidebar** with live overlay builds and draft recovery.
+- Secondary project files (`.bib`, `.sty`, `.cls`, `.bst`) open in-window in Code mode through the **Project Files** sidebar with live overlay builds and draft recovery.
 
 ### Requirements
 - **TeX distribution (not bundled)**: TeX Live, MacTeX, or MiKTeX (`pdflatex`, `xelatex`, or `lualatex`) on your local machine or on your remote SSH host.
@@ -42,6 +48,7 @@ Install **Lumen TeX** (`itamar-avitan.lumen-tex`) from the Orca Plugin Directory
 ## Key Features
 
 - **Unified Visual + Code Editing**: Switch between rendered inline KaTeX math, tables, and TikZ SVGs (**Visual**) and raw LaTeX (**Code**) on a single CodeMirror 6 buffer with preserved cursor, scroll position, and undo history.
+- **Project Files Explorer (`Categories` | `Folders`)**: Switch between a smart categorized view (with optional user-defined **Custom Groups**) and a full nested **Folders** view with create file/folder, rename/move, drag-and-drop, delete (local and over SSH), and **Hide / Unhide** rules (tucking venue templates or reference folders into a collapsible `Hidden` drawer and silencing their unused-figure Preflight warnings).
 - **Live PDF Preview & Bidirectional SyncTeX**: Lazy `pdf.js` viewer with viewport-centered zoom, Home/Reset view, in-PDF search, forward (`Mod-Shift-J`) and double-click inverse SyncTeX, **PDF Reader Modes** (`Auto`, `Paper`, `Sepia`, `Night`, `Smart-Dark`), and `git-latexdiff` **Visual PDF Diff**.
 - **Line-Aligned Review Rail & Track Changes**: Scroll-synced margin **Review Rail** with comment threads, suggested edits, **Suggesting mode**, single-click accept/reject hunks, and `changes`-package markup export/import (`\added`, `\deleted`, `\replaced`, `\comment`).
 - **Upgraded Figure & Float Peek**: Hover `\ref`, `\eqref`, or `\cite` to inspect figure images, KaTeX-rendered captions, or SyncTeX PDF crops (for tables, TikZ, algorithms, and equations), and click to jump straight to `\label`.
@@ -135,6 +142,12 @@ Lumen TeX is a `trusted-worker` plugin (`main: worker/main.ts` in `orca-plugin.j
 | **Workspace files created** | When used: `.lumen-review/` (review threads/suggestions), `.lumen/agent-suggestions/` (agent proposals), `.git/info/exclude` (private review excludes), and cached `lumen-results.tex` virtual overlays. |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for architecture details and [`SECURITY.md`](SECURITY.md) for vulnerability reporting.
+
+---
+
+## Contributing & Releasing
+
+Contributions are welcome! See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup, test commands, and security invariants, and [`docs/RELEASING.md`](docs/RELEASING.md) for tagging GitHub releases and publishing updates to the Orca Plugin Store.
 
 ---
 

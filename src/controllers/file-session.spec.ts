@@ -840,3 +840,37 @@ test('reconcileExternalFileUpdate with { mode: "replace" } replaces dirty buffer
   assert.equal(h.getActiveText(), 'Main')
   h.ctrl.dispose()
 })
+
+test('handleEntryMoved remaps active secondary session and draft keys; handleEntryDeleted switches back to primary', async () => {
+  const h = createReconcileTestHarness({
+    initialFiles: {
+      'main.tex': { text: 'Main doc', sha256: 'sha-m' },
+      'sections/intro.tex': { text: 'Intro base', sha256: 'sha-i' }
+    }
+  })
+
+  await h.ctrl.switchToFile('sections/intro.tex')
+  h.setActiveText('Intro dirty edit')
+  h.ctrl.noteLocalEdit('sections/intro.tex', h.getActiveText)
+  await new Promise((r) => setTimeout(r, 20))
+
+  const oldDraftKey = draftStorageKey('local', 'ws-1', '/paper', 'sections/intro.tex')
+  const newDraftKey = draftStorageKey('local', 'ws-1', '/paper', 'chapters/intro.tex')
+  assert.equal(h.storage.map.has(oldDraftKey), true)
+
+  h.ctrl.handleEntryMoved('sections', 'chapters')
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(h.ctrl.getActiveRel(), 'chapters/intro.tex')
+  assert.equal(h.ctrl.getSecondary('sections/intro.tex'), undefined)
+  assert.ok(h.ctrl.getSecondary('chapters/intro.tex'))
+  assert.equal(h.storage.map.has(oldDraftKey), false)
+  assert.equal(h.storage.map.has(newDraftKey), true)
+
+  h.ctrl.handleEntryDeleted('chapters')
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(h.ctrl.getActiveRel(), 'main.tex')
+  assert.equal(h.getActiveText(), 'Main doc')
+  assert.equal(h.ctrl.getSecondary('chapters/intro.tex'), undefined)
+  assert.equal(h.storage.map.has(newDraftKey), false)
+  h.ctrl.dispose()
+})

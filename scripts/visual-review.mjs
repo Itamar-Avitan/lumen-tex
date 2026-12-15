@@ -222,6 +222,7 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
 (() => {
   const initialTex = ${JSON.stringify(initialTex)};
   let reviewState = ${JSON.stringify(initialReviewState)};
+  let treePrefs = { viewMode: 'categories', hiddenPaths: ['venue_kit'], customGroups: [] };
   const pdfBase64 = ${JSON.stringify(pdfBase64)};
   const storageMap = new Map();
   const listeners = new Map();
@@ -361,8 +362,25 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
             return {
               projectDir: '/tmp/lumen-harness',
               isRemote: false,
-              files: [{ rel: 'main.tex', editable: true, kind: 'tex', size: initialTex.length }]
+              dirs: ['sections', 'figs', 'venue_kit'],
+              files: [
+                { rel: 'main.tex', name: 'main.tex', editable: true, category: 'tex', size: initialTex.length, mtimeMs: 1700000000000 },
+                { rel: 'sections/method.tex', name: 'method.tex', editable: true, category: 'tex', size: 1024, mtimeMs: 1700000000000 },
+                { rel: 'references.bib', name: 'references.bib', editable: true, category: 'bib', size: 640, mtimeMs: 1700000000000 },
+                { rel: 'figs/fig1.png', name: 'fig1.png', editable: false, category: 'image', size: 4200, mtimeMs: 1700000000000 },
+                { rel: 'venue_kit/example_paper.tex', name: 'example_paper.tex', editable: true, category: 'tex', size: 2048, mtimeMs: 1700000000000 },
+                { rel: 'venue_kit/venue.sty', name: 'venue.sty', editable: true, category: 'style', size: 1200, mtimeMs: 1700000000000 }
+              ]
             };
+          case 'project.getTreePrefs':
+            return treePrefs;
+          case 'project.setTreePrefs':
+            treePrefs = {
+              viewMode: data?.viewMode === 'folders' ? 'folders' : 'categories',
+              hiddenPaths: Array.isArray(data?.hiddenPaths) ? data.hiddenPaths : treePrefs.hiddenPaths,
+              customGroups: Array.isArray(data?.customGroups) ? data.customGroups : treePrefs.customGroups
+            };
+            return treePrefs;
           case 'review.load':
             return reviewState;
           case 'review.apply':
@@ -1066,6 +1084,65 @@ with sync_playwright() as p:
           return { top: r ? r.top : -1, scrollY: window.scrollY, docScrollTop: document.documentElement.scrollTop };
         }""")
         record("toolbar_not_clipped_after_scroll_into_view", tb_rect["top"] >= 0 and tb_rect["docScrollTop"] == 0, json.dumps(tb_rect))
+
+    # ---- 3b. Project Files Explorer (Categories | Folders + Hidden drawer)
+    if overflow_btn.count() > 0:
+        overflow_btn.click()
+        page.wait_for_timeout(120)
+        files_item = page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='files']")
+        if files_item.count() > 0:
+            files_item.first.click()
+            page.wait_for_timeout(200)
+            cat_info = page.evaluate("""() => {
+              const sidebar = document.querySelector('.lt-file-sidebar:not([hidden])');
+              if (!sidebar) return { open: false };
+              const hiddenHeader = sidebar.querySelector('.lt-hidden-group .lt-file-group-header');
+              if (hiddenHeader) hiddenHeader.click();
+              const hiddenText = sidebar.querySelector('.lt-hidden-group')?.textContent || '';
+              const modeBtns = Array.from(sidebar.querySelectorAll('.lt-sidebar-seg button')).map(b => b.textContent?.trim());
+              return {
+                open: true,
+                modeBtns,
+                hasHiddenKit: hiddenText.includes('venue_kit'),
+                overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth
+              };
+            }""")
+            page.wait_for_timeout(120)
+            shot_cat = os.path.join(out_dir, "harness-files-categories.png")
+            page.screenshot(path=shot_cat)
+            results["screenshots"].append(shot_cat)
+            folders_seg = page.locator(".lt-file-sidebar .lt-sidebar-seg button", has_text="Folders")
+            if folders_seg.count() > 0:
+                folders_seg.first.click()
+                page.wait_for_timeout(200)
+            folders_info = page.evaluate("""() => {
+              const sidebar = document.querySelector('.lt-file-sidebar:not([hidden])');
+              if (!sidebar) return { open: false };
+              const folderNames = Array.from(sidebar.querySelectorAll('.lt-folder-row')).map(r => r.textContent?.trim() || '');
+              return {
+                open: true,
+                folderCount: folderNames.length,
+                hasSections: folderNames.some(t => t.includes('sections')),
+                hasHiddenKitInMain: folderNames.some(t => t.includes('venue_kit') && !t.includes('Hidden')),
+                overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth
+              };
+            }""")
+            shot_fld = os.path.join(out_dir, "harness-files-folders.png")
+            page.screenshot(path=shot_fld)
+            results["screenshots"].append(shot_fld)
+            record(
+                "files_explorer_categories_and_folders",
+                bool(cat_info.get("open"))
+                and bool(cat_info.get("hasHiddenKit"))
+                and not bool(cat_info.get("overflow"))
+                and bool(folders_info.get("hasSections"))
+                and not bool(folders_info.get("overflow")),
+                json.dumps({"categories": cat_info, "folders": folders_info})
+            )
+            close_files = page.locator(".lt-file-sidebar .lt-file-sidebar-header .lt-icon-btn").last
+            if close_files.count() > 0:
+                close_files.click()
+                page.wait_for_timeout(120)
 
     # ---- 4. prefers-reduced-motion honored
     page.emulate_media(reduced_motion="reduce")

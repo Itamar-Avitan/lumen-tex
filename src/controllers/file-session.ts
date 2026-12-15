@@ -144,6 +144,8 @@ export interface FileSessionController {
   reconcileExternalFileUpdate(rel: string, text: string, sha256: string, opts?: { mode?: 'merge' | 'replace' }): void
   snapshotActiveState(): void
   updateDirtyIndicators(): void
+  handleEntryMoved(fromRel: string, toRel: string): void
+  handleEntryDeleted(deletedRel: string): void
   dispose(): void
   isDestroyed(): boolean
 }
@@ -731,6 +733,80 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
 
     snapshotActiveState,
     updateDirtyIndicators,
+
+    handleEntryMoved(fromRel: string, toRel: string) {
+      const cleanFrom = normRel(fromRel)
+      const cleanTo = normRel(toRel)
+      if (!cleanFrom || !cleanTo || cleanFrom === cleanTo) return
+      const remap = (p: string) =>
+        p === cleanFrom ? cleanTo : p.startsWith(`${cleanFrom}/`) ? `${cleanTo}${p.slice(cleanFrom.length)}` : p
+
+      let movedDirty = false
+      const entries = [...secondaryFiles.entries()]
+      for (const [rel, sec] of entries) {
+        const nextRel = remap(rel)
+        if (nextRel !== rel) {
+          secondaryFiles.delete(rel)
+          sec.rel = nextRel
+          secondaryFiles.set(nextRel, sec)
+          inFlightReads.delete(rel)
+          const oldTimer = draftTimers.get(rel)
+          if (oldTimer !== undefined) {
+            clearTimeout(oldTimer)
+            draftTimers.delete(rel)
+          }
+          if (loc.projectDir) {
+            void deps.storage
+              .delete(draftStorageKey(loc.hostId, loc.workspaceId, loc.projectDir, rel))
+              .catch(() => undefined)
+          }
+          if (sec.dirty) {
+            movedDirty = true
+            void persistSecondaryDraft(nextRel)
+          }
+        }
+      }
+      const nextActive = remap(activeRel)
+      if (nextActive !== activeRel) {
+        activeRel = nextActive
+        deps.onFileSwitched(activeRel)
+      }
+      if (movedDirty) deps.onOverlaySyncNeeded(80)
+      updateDirtyIndicators()
+    },
+
+    handleEntryDeleted(deletedRel: string) {
+      const clean = normRel(deletedRel)
+      if (!clean) return
+      const matches = (p: string) => p === clean || p.startsWith(`${clean}/`)
+      let deletedDirty = false
+      for (const rel of [...secondaryFiles.keys()]) {
+        if (matches(rel)) {
+          if (secondaryFiles.get(rel)?.dirty) deletedDirty = true
+          secondaryFiles.delete(rel)
+          inFlightReads.delete(rel)
+          const t = draftTimers.get(rel)
+          if (t !== undefined) {
+            clearTimeout(t)
+            draftTimers.delete(rel)
+          }
+          if (loc.projectDir) {
+            void deps.storage
+              .delete(draftStorageKey(loc.hostId, loc.workspaceId, loc.projectDir, rel))
+              .catch(() => undefined)
+          }
+        }
+      }
+      if (activeRel !== loc.primaryRelPath && matches(activeRel)) {
+        if (primaryState) {
+          activeRel = loc.primaryRelPath
+          deps.setViewState(primaryState)
+          deps.onFileSwitched(activeRel)
+        }
+      }
+      if (deletedDirty) deps.onOverlaySyncNeeded(80)
+      updateDirtyIndicators()
+    },
 
     dispose() {
       destroyed = true

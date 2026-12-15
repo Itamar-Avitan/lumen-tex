@@ -918,6 +918,64 @@ export async function boot(): Promise<void> {
     onClose() {
       filesOpen = false
       toolbar.setFilesOpen(false)
+    },
+    async onCreateFile(rel) {
+      if (!sessionId) throw new Error('No active project session.')
+      const created = await orca.plugin.request('project.createFile', { sessionId, rel, text: '' }, { timeoutMs: 20_000 })
+      await refreshProjectFiles()
+      void refreshProjectMetadata()
+      const ext = created.rel.slice(created.rel.lastIndexOf('.')).toLowerCase()
+      if (['.tex', '.ltx', '.latex', '.bib', '.sty', '.cls', '.bst', '.txt', '.md'].includes(ext)) {
+        await switchToFile(created.rel)
+      }
+      pdfPane.showToast(`Created ${created.rel}`)
+    },
+    async onCreateFolder(rel) {
+      if (!sessionId) throw new Error('No active project session.')
+      const created = await orca.plugin.request('project.createFolder', { sessionId, rel }, { timeoutMs: 20_000 })
+      await refreshProjectFiles()
+      pdfPane.showToast(`Created folder ${created.rel}/`)
+    },
+    async onMoveEntry(fromRel, toRel) {
+      if (!sessionId) throw new Error('No active project session.')
+      if (fromRel === primaryRelPath || primaryRelPath.startsWith(`${fromRel}/`)) {
+        throw new Error('Rename or move the currently open root document from Orca\u2019s file tree so the open tab stays linked.')
+      }
+      const moved = await orca.plugin.request('project.moveEntry', { sessionId, fromRel, toRel }, { timeoutMs: 20_000 })
+      for (const k of [...sentOverlayTexts.keys()]) {
+        if (k === moved.fromRel || k.startsWith(`${moved.fromRel}/`)) sentOverlayTexts.delete(k)
+      }
+      fileSession.handleEntryMoved(moved.fromRel, moved.toRel)
+      await refreshProjectFiles()
+      void refreshProjectMetadata()
+      pdfPane.showToast(`Moved ${moved.fromRel} \u2192 ${moved.toRel}`)
+    },
+    async onDeleteEntry(rel, recursive) {
+      if (!sessionId) throw new Error('No active project session.')
+      if (rel === primaryRelPath || primaryRelPath.startsWith(`${rel}/`)) {
+        throw new Error('Cannot delete the active root document from inside Lumen TeX.')
+      }
+      const deleted = await orca.plugin.request('project.deleteEntry', { sessionId, rel, recursive }, { timeoutMs: 20_000 })
+      for (const k of [...sentOverlayTexts.keys()]) {
+        if (k === deleted.rel || k.startsWith(`${deleted.rel}/`)) sentOverlayTexts.delete(k)
+      }
+      fileSession.handleEntryDeleted(deleted.rel)
+      await refreshProjectFiles()
+      void refreshProjectMetadata()
+      pdfPane.showToast(`Deleted ${deleted.rel}`)
+    },
+    async onUpdateTreePrefs(nextPrefs) {
+      if (!sessionId) return
+      try {
+        const saved = await orca.plugin.request(
+          'project.setTreePrefs',
+          { sessionId, viewMode: nextPrefs.viewMode, hiddenPaths: nextPrefs.hiddenPaths, customGroups: nextPrefs.customGroups },
+          { timeoutMs: 10_000 }
+        )
+        fileSidebar.setTreePrefs(saved)
+      } catch {
+        // Non-fatal
+      }
     }
   })
 
@@ -2510,7 +2568,10 @@ export async function boot(): Promise<void> {
   async function refreshProjectFiles(): Promise<void> {
     if (!sessionId) return
     try {
-      const res = await orca.plugin.request('project.listFiles', { sessionId }, { timeoutMs: 20_000 })
+      const [res, treePrefs] = await Promise.all([
+        orca.plugin.request('project.listFiles', { sessionId }, { timeoutMs: 20_000 }),
+        orca.plugin.request('project.getTreePrefs', { sessionId }, { timeoutMs: 10_000 }).catch(() => null)
+      ])
       projectFiles = res.files
       if (res.projectDir) projectDir = res.projectDir
       fileSession.setLocation({
@@ -2520,7 +2581,8 @@ export async function boot(): Promise<void> {
         projectDir,
         primaryRelPath
       })
-      fileSidebar.setFiles(res.files, { projectDir: res.projectDir, isRemote: res.isRemote })
+      if (treePrefs) fileSidebar.setTreePrefs(treePrefs)
+      fileSidebar.setFiles(res.files, { dirs: res.dirs ?? [], projectDir: res.projectDir, isRemote: res.isRemote })
       fileSidebar.setActiveFile(activeRel)
       fileSession.updateDirtyIndicators()
     } catch {

@@ -28,7 +28,7 @@ import { createCollabBackend } from './collab/backend'
 import { detectCollabStatus, getCachedProbe, hostKeyOf, invalidateCollabCache } from './collab/detect'
 import { redact } from './collab/redact'
 import { registerCollabHandlers } from './collab/register'
-import { fail, listProjectFilesLocal, makeFolder, registerFilesAndImages, resolveContainedLocalFile, type ResolvedTarget } from './files'
+import { fail, listProjectFilesLocal, makeFolder, readProjectTreePrefs, registerFilesAndImages, resolveContainedLocalFile, type ResolvedTarget } from './files'
 import { registerPictures } from './pictures'
 import { DiffJobManager, gitDiff, gitLog } from './review/git-diff'
 import { overleafStatus } from './review/overleaf'
@@ -1623,6 +1623,44 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     takeText,
     roots,
     toolchains,
+    onProjectEntryMutated: (ev) => {
+      const evHost = normalizeHostKey(ev.target.hostKey ?? ev.target.workspace?.hostId ?? (ev.target.transport.kind === 'ssh' ? 'ssh' : 'local'))
+      const evWs = ev.target.workspaceId ?? ev.target.workspace?.id ?? null
+      const evId = projectIdentityKey(evHost, evWs, ev.target.projectDir)
+      for (const rec of builds.values()) {
+        if (projectIdentityKey(rec.hostKey, rec.workspaceId, rec.projectDir) !== evId) continue
+        const isSsh = rec.transport.kind === 'ssh'
+        const joinProj = (rel: string) => (isSsh ? path.posix.join(rec.projectDir, rel) : path.resolve(rec.projectDir, ...rel.split('/')))
+        const sep = isSsh ? '/' : path.sep
+        if (ev.kind === 'move') {
+          const oldAbs = joinProj(ev.fromRel)
+          const newAbs = joinProj(ev.toRel)
+          const remapAbs = (k: string) => (k === oldAbs ? newAbs : k.startsWith(`${oldAbs}${sep}`) ? `${newAbs}${k.slice(oldAbs.length)}` : k)
+          for (const map of [rec.overlays, rec.saved] as Array<Map<string, string>>) {
+            for (const [k, v] of [...map.entries()]) {
+              const next = remapAbs(k)
+              if (next !== k) {
+                map.delete(k)
+                map.set(next, v)
+              }
+            }
+          }
+          for (const map of [rec.remoteDiskTexts, rec.remoteStats] as Array<Map<string, unknown>>) {
+            for (const k of [...map.keys()]) {
+              if (k === oldAbs || k.startsWith(`${oldAbs}${sep}`)) map.delete(k)
+            }
+          }
+        } else {
+          const delAbs = joinProj(ev.rel)
+          for (const map of [rec.overlays, rec.saved, rec.remoteDiskTexts, rec.remoteStats] as Array<Map<string, unknown>>) {
+            for (const k of [...map.keys()]) {
+              if (k === delAbs || k.startsWith(`${delAbs}${sep}`)) map.delete(k)
+            }
+          }
+        }
+        rec.project = undefined
+      }
+    },
     locateTex: async ({ sha256, bytes, text }) => {
       const { focused, all, settings: transportSettings } = await workspaces()
       const exact: Array<{ file: string; workspace: WorkspaceEntry }> = []
@@ -2446,10 +2484,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       const reviewAuthor = String(await setting('reviewAuthor', '')).trim() || undefined
       const gitUserName = probe?.gitUserName ?? null
+      const treePrefs = await readProjectTreePrefs(orca, hostKey, build.workspace?.id ?? null, build.projectDir)
       return {
         projectDir: build.projectDir,
         reviewAuthor,
         gitUserName,
+        hiddenPaths: treePrefs.hiddenPaths,
         readFile: async (rel) => {
           const info = await readProjectTextWithStat(build, rel)
           return info?.text ?? null

@@ -7,7 +7,12 @@ import { after, test } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
+  createFileLocal,
+  createFolderLocal,
+  deleteEntryLocal,
   listProjectFilesLocal,
+  listProjectTreeLocal,
+  moveEntryLocal,
   readProjectFileLocal,
   registerFilesAndImages,
   resolveContainedLocalFile
@@ -259,6 +264,149 @@ test('resolveContainedLocalFile rejects symlinked sensitive aliases and files.re
     await assert.rejects(() =>
       worker.request('project.readFile', { projectDir: wsA, workspaceId: 'ws-local', rel: 'notes.tex' })
     )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('local folder/file explorer ops enforce containment, no-clobber, symlink safety, and anti-self-move', async () => {
+  const ws = path.join(tmp, 'explorer-local-ws')
+  const outside = path.join(tmp, 'explorer-outside')
+  await fs.mkdir(path.join(ws, '.git'), { recursive: true })
+  await fs.mkdir(path.join(ws, '.lumen-review'), { recursive: true })
+  await fs.mkdir(path.join(ws, 'empty-dir'), { recursive: true })
+  await fs.mkdir(outside, { recursive: true })
+  const outsideFile = path.join(outside, 'keep.txt')
+  await fs.writeFile(outsideFile, 'must survive')
+  await fs.writeFile(path.join(ws, 'main.tex'), '\\documentclass{article}\n')
+  await fs.symlink(path.join(ws, '.git'), path.join(ws, 'git-alias'))
+  await fs.symlink(outside, path.join(ws, 'ext-dir-link'))
+  await fs.symlink(outsideFile, path.join(ws, 'ext-file-link'))
+
+  // listProjectTreeLocal includes empty folders and hides .git / external symlinked dirs
+  const tree0 = await listProjectTreeLocal(ws)
+  assert.ok(tree0.dirs.includes('empty-dir'))
+  assert.ok(!tree0.dirs.includes('git-alias'))
+  assert.ok(!tree0.dirs.includes('ext-dir-link'))
+
+  // Create nested folder and file
+  const cf = await createFolderLocal(ws, 'sections/drafts')
+  assert.equal(cf.rel, 'sections/drafts')
+  const cfile = await createFileLocal(ws, 'sections/drafts/intro.tex', '\\section{Intro}\n')
+  assert.equal(cfile.rel, 'sections/drafts/intro.tex')
+  await assert.rejects(() => createFileLocal(ws, 'sections/drafts/intro.tex', 'overwrite'), /already_exists/)
+
+  // Reject creating folder/file through symlinked ancestor into .git or outside BEFORE touching disk
+  await assert.rejects(() => createFolderLocal(ws, 'git-alias/injected'), /not_permitted/)
+  await assert.rejects(() => createFileLocal(ws, 'git-alias/evil.tex', 'x'), /not_permitted/)
+  await assert.rejects(() => createFolderLocal(ws, 'ext-dir-link/escaped'), /not_permitted/)
+  assert.equal(await fs.lstat(path.join(ws, '.git', 'injected')).catch(() => null), null)
+  assert.equal(await fs.lstat(path.join(outside, 'escaped')).catch(() => null), null)
+
+  // Move file and folder; reject no-clobber, self-move (direct and via symlink alias), and moving symlinks
+  const mv1 = await moveEntryLocal(ws, 'sections/drafts/intro.tex', 'sections/intro.tex')
+  assert.equal(mv1.kind, 'file')
+  await assert.rejects(() => moveEntryLocal(ws, 'sections/intro.tex', 'main.tex'), /already_exists/)
+  await assert.rejects(() => moveEntryLocal(ws, 'sections', 'sections/sub'), /invalid_params/)
+  await fs.symlink(path.join(ws, 'sections'), path.join(ws, 'sec-alias'))
+  await assert.rejects(() => moveEntryLocal(ws, 'sections', 'sec-alias/nested'), /invalid_params/)
+  await assert.rejects(() => moveEntryLocal(ws, 'sec-alias', 'moved-alias'), /not_permitted/)
+  await assert.rejects(() => moveEntryLocal(ws, 'sections/intro.tex', '.git/intro.tex'), /not_permitted/)
+  await assert.rejects(() => moveEntryLocal(ws, 'sections/intro.tex', '.lumen-review/intro.tex'), /not_permitted/)
+
+  // Delete empty dir vs non-empty dir vs recursive dir vs symlink-only unlink
+  await assert.rejects(() => deleteEntryLocal(ws, 'sections', { recursive: false }), /dir_not_empty/)
+  await deleteEntryLocal(ws, 'sections/drafts', { recursive: false })
+  await deleteEntryLocal(ws, 'ext-file-link', { recursive: true })
+  assert.equal(await fs.readFile(outsideFile, 'utf8'), 'must survive')
+  await deleteEntryLocal(ws, 'ext-dir-link', { recursive: true })
+  assert.equal(await fs.readFile(outsideFile, 'utf8'), 'must survive')
+  await assert.rejects(() => deleteEntryLocal(ws, '.git', { recursive: true }), /not_permitted/)
+  await assert.rejects(() => deleteEntryLocal(ws, '.lumen-review', { recursive: true }), /not_permitted/)
+  await deleteEntryLocal(ws, 'sections', { recursive: true })
+  assert.equal(await fs.lstat(path.join(ws, 'sections')).catch(() => null), null)
+})
+
+test('project tree prefs RPC persists viewMode, hiddenPaths, customGroups and remaps/prunes on move/delete', async () => {
+  const ws = path.join(tmp, 'prefs-rpc-ws')
+  await fs.mkdir(path.join(ws, 'venue_template', 'figs'), { recursive: true })
+  await fs.writeFile(path.join(ws, 'main.tex'), '\\documentclass{article}\n')
+  await fs.writeFile(path.join(ws, 'venue_template', 'sample.tex'), 'sample\n')
+  await fs.writeFile(path.join(ws, 'venue_template', 'figs', 'demo.png'), Buffer.from([137, 80, 78, 71]))
+
+  const host = mockHost()
+  const mutations: Array<{ kind: string; fromRel?: string; toRel?: string; rel?: string }> = []
+  const worker = await mountWorker(
+    {
+      default: function activate(orca: OrcaWorkerApi) {
+        registerFilesAndImages(orca, {
+          resolveTarget: async () => ({
+            projectDir: ws,
+            rootDir: ws,
+            workspace: { id: 'ws-prefs', name: 'prefs', path: ws, branch: null, hostId: 'local' },
+            transport: new LocalTransport()
+          }),
+          takeText: (i) => (typeof i.text === 'string' ? i.text : ''),
+          onProjectEntryMutated: (ev) => {
+            if (ev.kind === 'move') mutations.push({ kind: 'move', fromRel: ev.fromRel, toRel: ev.toRel })
+            else mutations.push({ kind: 'delete', rel: ev.rel })
+          },
+          roots: { resolve: async () => '' } as unknown as Parameters<typeof registerFilesAndImages>[1]['roots'],
+          toolchains: { lookup: async () => null } as unknown as Parameters<typeof registerFilesAndImages>[1]['toolchains'],
+          locateTex: async () => ({ location: null, workspace: null })
+        })
+      },
+      deactivate() {}
+    },
+    { host }
+  )
+  try {
+    const listed = (await worker.request('project.listFiles', { projectDir: ws })) as {
+      files: Array<{ rel: string }>
+      dirs: string[]
+    }
+    assert.ok(listed.dirs.includes('venue_template'))
+    assert.ok(listed.dirs.includes('venue_template/figs'))
+
+    const initial = (await worker.request('project.getTreePrefs', { projectDir: ws })) as {
+      viewMode: string
+      hiddenPaths: string[]
+      customGroups: Array<{ id: string; name: string; paths: string[] }>
+    }
+    assert.equal(initial.viewMode, 'categories')
+    assert.deepEqual(initial.hiddenPaths, [])
+
+    const saved = (await worker.request('project.setTreePrefs', {
+      projectDir: ws,
+      viewMode: 'folders',
+      hiddenPaths: ['venue_template', '../escape'],
+      customGroups: [{ id: 'grp_main', name: 'Drafts', paths: ['venue_template/sample.tex', 'main.tex'] }]
+    })) as typeof initial
+    assert.equal(saved.viewMode, 'folders')
+    assert.deepEqual(saved.hiddenPaths, ['venue_template'])
+    assert.deepEqual(saved.customGroups[0]?.paths, ['main.tex', 'venue_template/sample.tex'])
+
+    // Rename folder -> prefs auto-remap & mutation callback fires
+    await worker.request('project.moveEntry', {
+      projectDir: ws,
+      fromRel: 'venue_template',
+      toRel: 'archive_venue'
+    })
+    const afterMove = (await worker.request('project.getTreePrefs', { projectDir: ws })) as typeof initial
+    assert.deepEqual(afterMove.hiddenPaths, ['archive_venue'])
+    assert.deepEqual(afterMove.customGroups[0]?.paths, ['archive_venue/sample.tex', 'main.tex'])
+    assert.deepEqual(mutations[0], { kind: 'move', fromRel: 'venue_template', toRel: 'archive_venue' })
+
+    // Delete folder -> prefs auto-prune & mutation callback fires
+    await worker.request('project.deleteEntry', {
+      projectDir: ws,
+      rel: 'archive_venue',
+      recursive: true
+    })
+    const afterDelete = (await worker.request('project.getTreePrefs', { projectDir: ws })) as typeof initial
+    assert.deepEqual(afterDelete.hiddenPaths, [])
+    assert.deepEqual(afterDelete.customGroups[0]?.paths, ['main.tex'])
+    assert.deepEqual(mutations[1], { kind: 'delete', rel: 'archive_venue' })
   } finally {
     await worker.deactivate()
   }

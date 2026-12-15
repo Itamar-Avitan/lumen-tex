@@ -233,3 +233,36 @@ test('runPreflight scopes scans to scan.sources include closure and uses readFil
   assert.equal(report.anonymity.length, 0, 'Unincluded archive/old_draft.tex must not leak into anonymity findings')
   assert.equal(report.warnings.some((w) => w.rule === 'todo-marker'), false)
 })
+
+test('runPreflight suppresses unused-figure warnings for hidden folders and files', async () => {
+  const mainTex = '\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n'
+  const report = await runPreflight({
+    projectDir: '/proj',
+    readFile: async (rel) => (rel === 'main.tex' ? mainTex : null),
+    listFiles: async () => ['main.tex', 'venue_kit/example_plot.png', 'figs/real_unused.png', 'figs/scratch.png'],
+    hiddenPaths: ['venue_kit', 'figs/scratch.png'],
+    scan: {
+      outline: [],
+      labels: [],
+      commands: [],
+      environments: [],
+      packages: [],
+      citations: [],
+      citationSources: 0,
+      files: {
+        tex: ['main'],
+        images: ['venue_kit/example_plot.png', 'figs/real_unused.png', 'figs/scratch.png'],
+        bib: []
+      },
+      sources: ['/proj/main.tex'],
+      words: 5,
+      documentClass: 'article',
+      documentClassOptions: [],
+      authorNames: []
+    },
+    blind: false
+  })
+  const unused = report.warnings.filter((w) => w.rule === 'unused-figure')
+  assert.equal(unused.length, 1)
+  assert.equal(unused[0]?.file, 'figs/real_unused.png')
+})

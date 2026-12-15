@@ -3016,6 +3016,8 @@ def op_list_files(req):
         return {"ok": False, "error": "workspace_not_found"}
     real_ws = os.path.realpath(ws)
     files = []
+    dirs = []
+    visited_dirs = {real_ws}
     queue = [(real_ws, "", 0)]
     seen = 0
     while queue and seen < 5000 and len(files) < 1500:
@@ -3043,7 +3045,19 @@ def op_list_files(req):
             except OSError:
                 continue
             if is_dir:
-                if depth < 8:
+                real_sub = os.path.realpath(full)
+                if not inside_dir(real_sub, real_ws):
+                    continue
+                real_sub_rel = os.path.relpath(real_sub, real_ws).replace(os.sep, "/")
+                if (
+                    is_sensitive_rel(real_sub_rel, allow_review_sidecar=False)
+                    or is_review_sidecar_path(real_sub_rel)
+                    or any(seg in PROTECTED_MUTABLE_SEGMENTS for seg in real_sub_rel.split("/"))
+                ):
+                    continue
+                dirs.append(rel)
+                if depth < 8 and real_sub not in visited_dirs:
+                    visited_dirs.add(real_sub)
                     queue.append((full, rel, depth + 1))
                 continue
             if not is_file:
@@ -3068,7 +3082,8 @@ def op_list_files(req):
             )
     order = {"tex": 0, "bib": 1, "style": 2, "image": 3, "other": 4}
     files.sort(key=lambda item: (order.get(item["category"], 9), item["rel"]))
-    return {"ok": True, "files": files}
+    dirs.sort()
+    return {"ok": True, "files": files, "dirs": dirs}
 
 
 def _is_canonical_sensitive_target(real_ws, target, allow_review_sidecar=True):
@@ -3220,6 +3235,205 @@ def op_write_file(req):
         "size": len(raw),
         "mtimeMs": st.st_mtime * 1000.0,
     }
+
+
+PROTECTED_MUTABLE_SEGMENTS = {".git", ".orca", ".lumen", ".lumen-review"}
+
+
+def _validate_mutable_rel(rel):
+    if not is_safe_rel(rel, allow_empty=False):
+        raise PathTraversalError("path_traversal_rejected")
+    rel_clean = posixpath.normpath(rel.replace("\\", "/"))
+    if not rel_clean or rel_clean in (".", "..") or rel_clean.startswith("/"):
+        raise PathTraversalError("path_traversal_rejected")
+    segs = rel_clean.split("/")
+    if (
+        is_sensitive_rel(rel_clean, allow_review_sidecar=False)
+        or is_review_sidecar_path(rel_clean)
+        or any(seg in PROTECTED_MUTABLE_SEGMENTS for seg in segs)
+    ):
+        raise PathTraversalError("path_traversal_rejected")
+    return rel_clean
+
+
+def _assert_canonical_mutable(real_ws, abs_target):
+    if not inside_dir(abs_target, real_ws) or os.path.normpath(abs_target) == os.path.normpath(real_ws):
+        raise PathTraversalError("path_traversal_rejected")
+    real_rel = os.path.relpath(abs_target, real_ws).replace(os.sep, "/")
+    if not real_rel or real_rel in (".", "..") or real_rel.startswith(".."):
+        raise PathTraversalError("path_traversal_rejected")
+    segs = real_rel.split("/")
+    if (
+        is_sensitive_rel(real_rel, allow_review_sidecar=False)
+        or is_review_sidecar_path(real_rel)
+        or any(seg in PROTECTED_MUTABLE_SEGMENTS for seg in segs)
+    ):
+        raise PathTraversalError("path_traversal_rejected")
+
+
+def op_create_folder(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    rel_clean = _validate_mutable_rel(req.get("rel"))
+    real_ws = os.path.realpath(ws)
+    cand = os.path.normpath(os.path.join(real_ws, rel_clean))
+    if not inside_dir(cand, real_ws):
+        raise PathTraversalError("path_traversal_rejected")
+    if os.path.lexists(cand) and (os.path.islink(cand) or not os.path.isdir(cand)):
+        return {"ok": False, "error": "already_exists"}
+    target = resolve_contained(real_ws, rel_clean, allow_empty=False, allow_missing=True)
+    _assert_canonical_mutable(real_ws, target)
+    if os.path.lexists(target) and (os.path.islink(target) or not os.path.isdir(target)):
+        return {"ok": False, "error": "already_exists"}
+    os.makedirs(target, exist_ok=True)
+    real_created = os.path.realpath(target)
+    _assert_canonical_mutable(real_ws, real_created)
+    return {"ok": True, "rel": rel_clean}
+
+
+def op_create_file(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    rel_clean = _validate_mutable_rel(req.get("rel"))
+    text = req.get("text")
+    if text is None:
+        text = ""
+    if not isinstance(text, str):
+        return {"ok": False, "error": "invalid_text"}
+    raw = text.encode("utf-8")
+    if len(raw) > MAX_TEX_BYTES:
+        return {"ok": False, "error": "file_too_large"}
+    if b"\x00" in raw:
+        return {"ok": False, "error": "binary_file_rejected"}
+    real_ws = os.path.realpath(ws)
+    target = resolve_contained(real_ws, rel_clean, allow_empty=False, allow_missing=True)
+    _assert_canonical_mutable(real_ws, target)
+    parent = os.path.dirname(target)
+    if parent != real_ws:
+        _assert_canonical_mutable(real_ws, parent)
+    os.makedirs(parent, exist_ok=True)
+    real_parent = os.path.realpath(parent)
+    if not inside_dir(real_parent, real_ws):
+        raise PathTraversalError("path_traversal_rejected")
+    if real_parent != real_ws:
+        _assert_canonical_mutable(real_ws, real_parent)
+    final_target = os.path.join(real_parent, os.path.basename(target))
+    _assert_canonical_mutable(real_ws, final_target)
+    try:
+        fd = os.open(final_target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return {"ok": False, "error": "already_exists"}
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+    except Exception:
+        try:
+            os.unlink(final_target)
+        except OSError:
+            pass
+        raise
+    st = os.stat(final_target)
+    return {
+        "ok": True,
+        "rel": rel_clean,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": len(raw),
+        "mtimeMs": st.st_mtime * 1000.0,
+    }
+
+
+def op_move_entry(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    from_rel = _validate_mutable_rel(req.get("fromRel"))
+    to_rel = _validate_mutable_rel(req.get("toRel"))
+    if from_rel == to_rel or to_rel.startswith(from_rel + "/"):
+        return {"ok": False, "error": "invalid_move_target"}
+    real_ws = os.path.realpath(ws)
+    from_cand = os.path.normpath(os.path.join(real_ws, from_rel))
+    if not inside_dir(from_cand, real_ws):
+        raise PathTraversalError("path_traversal_rejected")
+    from_parent = os.path.realpath(os.path.dirname(from_cand))
+    if not inside_dir(from_parent, real_ws):
+        raise PathTraversalError("path_traversal_rejected")
+    if from_parent != real_ws:
+        _assert_canonical_mutable(real_ws, from_parent)
+    from_target = os.path.join(from_parent, os.path.basename(from_cand))
+    _assert_canonical_mutable(real_ws, from_target)
+    if not os.path.lexists(from_target):
+        return {"ok": False, "error": "not_found"}
+    if os.path.islink(from_target):
+        raise PathTraversalError("path_traversal_rejected")
+    from_real = os.path.realpath(from_target)
+    _assert_canonical_mutable(real_ws, from_real)
+    is_dir = os.path.isdir(from_target)
+
+    to_target_cand = resolve_contained(real_ws, to_rel, allow_empty=False, allow_missing=True)
+    _assert_canonical_mutable(real_ws, to_target_cand)
+    is_case_only_same_dir = (
+        os.path.dirname(from_target) == os.path.dirname(to_target_cand)
+        and os.path.basename(from_target).lower() == os.path.basename(to_target_cand).lower()
+        and os.path.basename(from_target) != os.path.basename(to_target_cand)
+    )
+    if not is_case_only_same_dir and (to_target_cand == from_real or inside_dir(to_target_cand, from_real)):
+        return {"ok": False, "error": "invalid_move_target"}
+    to_parent = os.path.dirname(to_target_cand)
+    if to_parent != real_ws:
+        _assert_canonical_mutable(real_ws, to_parent)
+    os.makedirs(to_parent, exist_ok=True)
+    real_to_parent = os.path.realpath(to_parent)
+    if not inside_dir(real_to_parent, real_ws):
+        raise PathTraversalError("path_traversal_rejected")
+    if real_to_parent != real_ws:
+        _assert_canonical_mutable(real_ws, real_to_parent)
+    to_target = os.path.join(real_to_parent, os.path.basename(to_target_cand))
+    _assert_canonical_mutable(real_ws, to_target)
+    if os.path.lexists(to_target):
+        same_inode_case = False
+        if is_case_only_same_dir:
+            try:
+                same_inode_case = os.path.samefile(from_target, to_target)
+            except OSError:
+                same_inode_case = False
+        if not same_inode_case:
+            return {"ok": False, "error": "already_exists"}
+    os.rename(from_target, to_target)
+    return {"ok": True, "fromRel": from_rel, "toRel": to_rel, "kind": "dir" if is_dir else "file"}
+
+
+def op_delete_entry(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    rel_clean = _validate_mutable_rel(req.get("rel"))
+    recursive = bool(req.get("recursive", False))
+    real_ws = os.path.realpath(ws)
+    cand = os.path.normpath(os.path.join(real_ws, rel_clean))
+    if not inside_dir(cand, real_ws):
+        raise PathTraversalError("path_traversal_rejected")
+    parent_real = os.path.realpath(os.path.dirname(cand))
+    if not inside_dir(parent_real, real_ws):
+        raise PathTraversalError("path_traversal_rejected")
+    target = os.path.join(parent_real, os.path.basename(cand))
+    _assert_canonical_mutable(real_ws, target)
+    if not os.path.lexists(target):
+        return {"ok": False, "error": "not_found"}
+    if os.path.islink(target):
+        os.unlink(target)
+        return {"ok": True, "rel": rel_clean, "kind": "file"}
+    real_target = os.path.realpath(target)
+    _assert_canonical_mutable(real_ws, real_target)
+    if os.path.isdir(target):
+        if not recursive and os.listdir(target):
+            return {"ok": False, "error": "dir_not_empty"}
+        shutil.rmtree(target)
+        return {"ok": True, "rel": rel_clean, "kind": "dir"}
+    os.unlink(target)
+    return {"ok": True, "rel": rel_clean, "kind": "file"}
 
 
 def find_image_contained(real_ws, tex_dir, ref, graphics_path):
@@ -5187,6 +5401,10 @@ OPS = {
     "read_file": op_read_file,
     "read_files": op_read_files,
     "write_file": op_write_file,
+    "create_folder": op_create_folder,
+    "create_file": op_create_file,
+    "move_entry": op_move_entry,
+    "delete_entry": op_delete_entry,
     "stat_binary": op_stat_binary,
     "read_binary": op_read_binary,
     "write_binary": op_write_binary,

@@ -274,6 +274,20 @@ export interface ProjectFileEntry {
   editable: boolean
 }
 
+export type FileTreeViewMode = 'categories' | 'folders'
+
+export interface CustomFileGroup {
+  id: string
+  name: string
+  paths: string[]
+}
+
+export interface ProjectTreePrefs {
+  viewMode: FileTreeViewMode
+  hiddenPaths: string[]
+  customGroups: CustomFileGroup[]
+}
+
 // ------------------------------------------------------------------ Collaboration tiers
 
 export type CollabTier = 'personal' | 'overleaf' | 'shared'
@@ -634,7 +648,31 @@ declare module 'orca' {
 
     'project.listFiles': {
       input: { sessionId?: string; workspaceId?: string; projectDir?: string }
-      output: { projectDir: string; isRemote: boolean; files: ProjectFileEntry[] }
+      output: { projectDir: string; isRemote: boolean; files: ProjectFileEntry[]; dirs?: string[] }
+    }
+    'project.createFolder': {
+      input: Loc & { rel: string }
+      output: { ok: true; rel: string }
+    }
+    'project.createFile': {
+      input: Loc & { rel: string; text?: string }
+      output: { ok: true; rel: string; sha256: string; size: number; mtimeMs: number }
+    }
+    'project.moveEntry': {
+      input: Loc & { fromRel: string; toRel: string }
+      output: { ok: true; fromRel: string; toRel: string; kind: 'file' | 'dir' }
+    }
+    'project.deleteEntry': {
+      input: Loc & { rel: string; recursive?: boolean }
+      output: { ok: true; rel: string; kind: 'file' | 'dir' }
+    }
+    'project.getTreePrefs': {
+      input: Loc
+      output: ProjectTreePrefs
+    }
+    'project.setTreePrefs': {
+      input: Loc & Partial<ProjectTreePrefs>
+      output: ProjectTreePrefs
     }
     'project.readFile': {
       input: { sessionId?: string; rel: string; workspaceId?: string; projectDir?: string }

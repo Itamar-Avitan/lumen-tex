@@ -16,6 +16,7 @@ export interface PreflightInput {
   blind?: boolean
   reviewAuthor?: string
   gitUserName?: string | null
+  hiddenPaths?: string[]
 }
 
 const IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.pdf', '.eps', '.svg', '.gif', '.tif', '.tiff']
@@ -569,9 +570,12 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightRepo
     }
   }
 
-  // 8. Unused figures
+  // 8. Unused figures (skipping user-hidden folders/files like venue instruction packs)
+  const hiddenList = (input.hiddenPaths ?? []).map((p) => p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean)
+  const isHiddenPath = (rel: string) => hiddenList.some((hp) => rel === hp || rel.startsWith(`${hp}/`))
   for (const imgRel of scan.files?.images ?? []) {
     const cleanImg = imgRel.replace(/\\/g, '/').replace(/^\.\//, '')
+    if (isHiddenPath(cleanImg)) continue
     if (!referencedImages.has(cleanImg)) {
       pushItem(warnings, 'warning', 'unused-figure', cleanImg, null, `Image \`${cleanImg}\` is not included by any \\includegraphics.`, cleanImg)
     }
@@ -666,6 +670,7 @@ export interface PreflightHandlerDeps {
     issues?: Issue[]
     reviewAuthor?: string
     gitUserName?: string | null
+    hiddenPaths?: string[]
   } | null>
 }
 

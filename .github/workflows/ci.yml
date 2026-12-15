@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Build & Editor Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Python remote helper syntax check
+        run: python3 -B -c "import ast; ast.parse(open('worker/transport/remote-helper.py').read()); print('remote-helper.py OK')"
+
+      - name: Validate manifest JSON
+        run: node -e "const m = JSON.parse(require('fs').readFileSync('orca-plugin.json','utf8')); if (m.manifestVersion !== 2 || !m.id || !m.publisher || !m.version) process.exit(1); console.log(m.publisher + '.' + m.id + '@' + m.version);"
+
+      - name: Build editor bundle and verify clean artifacts
+        run: |
+          npm run build
+          git diff --exit-code editor/app.js editor/chunks/
+          test -z "$(git status --porcelain editor/app.js editor/chunks/)"
+
+      - name: Run editor & model unit tests
+        env:
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_TERMINAL_PROMPT: '0'
+          GCM_INTERACTIVE: never
+        run: npm run test:editor

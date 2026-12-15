@@ -1214,3 +1214,138 @@ test('remote-helper.py Round 4 regression: Biber fingerprint discovers outDir/.b
   assert.equal(rcOut.untrusted[0], '-norc')
   assert.deepEqual(rcOut.trusted, [])
 })
+
+test('remote-helper.py list_files dirs + create_folder/create_file/move_entry/delete_entry enforce security invariants', async () => {
+  const ws = path.join(tmp, 'remote-explorer-ws')
+  const outside = path.join(tmp, 'remote-explorer-outside')
+  await fs.mkdir(path.join(ws, '.git'), { recursive: true })
+  await fs.mkdir(path.join(ws, '.lumen-review'), { recursive: true })
+  await fs.mkdir(path.join(ws, 'empty_folder'), { recursive: true })
+  await fs.mkdir(outside, { recursive: true })
+  const outsideFile = path.join(outside, 'keep.txt')
+  await fs.writeFile(outsideFile, 'remote keep')
+  await fs.writeFile(path.join(ws, 'main.tex'), '\\documentclass{article}\n')
+  await fs.symlink(path.join(ws, '.git'), path.join(ws, 'git_alias'))
+  await fs.symlink(outside, path.join(ws, 'outside_dir_link'))
+  await fs.symlink(outsideFile, path.join(ws, 'outside_file_link'))
+
+  const listed = runHelper<{ ok: boolean; files: Array<{ rel: string }>; dirs: string[] }>({
+    op: 'list_files',
+    workspaceRoot: ws
+  })
+  assert.equal(listed.ok, true)
+  assert.ok(listed.dirs.includes('empty_folder'))
+  assert.ok(!listed.dirs.includes('git_alias'))
+  assert.ok(!listed.dirs.includes('outside_dir_link'))
+
+  const mkDir = runHelper<{ ok: boolean; rel?: string }>({
+    op: 'create_folder',
+    workspaceRoot: ws,
+    rel: 'chapters/part1'
+  })
+  assert.equal(mkDir.ok, true)
+  assert.equal(mkDir.rel, 'chapters/part1')
+
+  const mkFile = runHelper<{ ok: boolean; rel?: string; error?: string }>({
+    op: 'create_file',
+    workspaceRoot: ws,
+    rel: 'chapters/part1/sec.tex',
+    text: '\\section{One}\n'
+  })
+  assert.equal(mkFile.ok, true)
+
+  const dupFile = runHelper<{ ok: boolean; error?: string }>({
+    op: 'create_file',
+    workspaceRoot: ws,
+    rel: 'chapters/part1/sec.tex',
+    text: 'clobber'
+  })
+  assert.equal(dupFile.ok, false)
+  assert.equal(dupFile.error, 'already_exists')
+
+  // Symlinked ancestor into .git must be rejected without creating folders
+  const badGitDir = runHelper<{ ok: boolean; error?: string }>({
+    op: 'create_folder',
+    workspaceRoot: ws,
+    rel: 'git_alias/injected'
+  })
+  assert.equal(badGitDir.ok, false)
+  assert.equal(badGitDir.error, 'path_traversal_rejected')
+  assert.equal(await fs.lstat(path.join(ws, '.git', 'injected')).catch(() => null), null)
+
+  // Move file + reject self-move (direct and via symlink alias) + reject moving symlinks + reject no-clobber
+  const mv = runHelper<{ ok: boolean; kind?: string }>({
+    op: 'move_entry',
+    workspaceRoot: ws,
+    fromRel: 'chapters/part1/sec.tex',
+    toRel: 'chapters/sec.tex'
+  })
+  assert.equal(mv.ok, true)
+  assert.equal(mv.kind, 'file')
+
+  await fs.symlink(path.join(ws, 'chapters'), path.join(ws, 'chap_alias'))
+  const badAliasSelf = runHelper<{ ok: boolean; error?: string }>({
+    op: 'move_entry',
+    workspaceRoot: ws,
+    fromRel: 'chapters',
+    toRel: 'chap_alias/sub'
+  })
+  assert.equal(badAliasSelf.ok, false)
+  assert.equal(badAliasSelf.error, 'invalid_move_target')
+
+  const badLinkMove = runHelper<{ ok: boolean; error?: string }>({
+    op: 'move_entry',
+    workspaceRoot: ws,
+    fromRel: 'chap_alias',
+    toRel: 'moved_alias'
+  })
+  assert.equal(badLinkMove.ok, false)
+  assert.equal(badLinkMove.error, 'path_traversal_rejected')
+
+  const badClobber = runHelper<{ ok: boolean; error?: string }>({
+    op: 'move_entry',
+    workspaceRoot: ws,
+    fromRel: 'chapters/sec.tex',
+    toRel: 'main.tex'
+  })
+  assert.equal(badClobber.ok, false)
+  assert.equal(badClobber.error, 'already_exists')
+
+  // Delete non-empty dir fails unless recursive, symlink unlink preserves external file, .git rejected
+  const delNonEmpty = runHelper<{ ok: boolean; error?: string }>({
+    op: 'delete_entry',
+    workspaceRoot: ws,
+    rel: 'chapters',
+    recursive: false
+  })
+  assert.equal(delNonEmpty.ok, false)
+  assert.equal(delNonEmpty.error, 'dir_not_empty')
+
+  const delLink = runHelper<{ ok: boolean }>({
+    op: 'delete_entry',
+    workspaceRoot: ws,
+    rel: 'outside_file_link',
+    recursive: true
+  })
+  assert.equal(delLink.ok, true)
+  assert.equal(await fs.readFile(outsideFile, 'utf8'), 'remote keep')
+
+  const delGit = runHelper<{ ok: boolean; error?: string }>({
+    op: 'delete_entry',
+    workspaceRoot: ws,
+    rel: '.git',
+    recursive: true
+  })
+  assert.equal(delGit.ok, false)
+  assert.equal(delGit.error, 'path_traversal_rejected')
+
+  const delRec = runHelper<{ ok: boolean; kind?: string }>({
+    op: 'delete_entry',
+    workspaceRoot: ws,
+    rel: 'chapters',
+    recursive: true
+  })
+  assert.equal(delRec.ok, true)
+  assert.equal(delRec.kind, 'dir')
+  assert.equal(await fs.lstat(path.join(ws, 'chapters')).catch(() => null), null)
+})
