@@ -33,15 +33,31 @@ Orca prints the requested capabilities and a content-bound `--approve <fingerpri
 - Opens `.tex`, `.ltx`, and `.latex` files directly in the Lumen TeX custom editor (`editor/index.html`).
 - Secondary project files (`.bib`, `.sty`, `.cls`, `.bst`) open in-window in Code mode through the **Project Files** sidebar with live overlay builds and draft recovery.
 
-### Requirements
-- **TeX distribution (not bundled)**: TeX Live, MacTeX, or MiKTeX (`pdflatex`, `xelatex`, or `lualatex`) on your local machine or on your remote SSH host.
-- **Optional local / remote tools**:
-  - `latexmk` for automatic multi-pass & BibTeX/Biber scheduling (without it, Lumen runs the engine, BibTeX/Biber, and reruns directly)
-  - `dvisvgm` for inline TikZ SVG rendering in Visual mode
-  - `latexdiff` / `git-latexdiff` for Visual PDF Diff
-  - `gh` (GitHub CLI) for Shared GitHub PR review sync
-  - `python3` on remote SSH / paired runtime hosts (zero server-side plugin install required)
-  - **Zotero** with **Better BibTeX** running locally (`127.0.0.1:23119`) for direct citation picking and collection `.bib` sync (completely silent when offline)
+### Quick Setup & Requirements
+
+> Visual editing (rendered KaTeX math, tables, Review Rail, Cite Anything) works **immediately with zero TeX installed**. To compile PDFs and run SyncTeX, you need a TeX engine either **on your remote SSH server** or **locally**:
+
+- **Remote SSH server (zero local TeX needed):** Just open your SSH / paired Orca workspace — only `python3` and `pdflatex`/`xelatex` are needed on the server (no server-side plugin install).
+- **macOS (local):**
+  ```bash
+  # Full MacTeX (~5 GB, everything included) — or use `basictex` (~100 MB) for a lighter install:
+  brew install --cask mactex
+  brew install gh latexdiff   # optional: GitHub PR sync & Visual PDF Diff
+  ```
+- **Ubuntu / Debian Linux (local or SSH server):**
+  ```bash
+  sudo apt-get update && sudo apt-get install -y \
+    texlive-latex-recommended texlive-latex-extra texlive-fonts-recommended \
+    texlive-science texlive-bibtex-extra latexmk biber latexdiff python3
+  ```
+- **Windows (local):**
+  ```powershell
+  winget install MiKTeX.MiKTeX
+  winget install GitHub.cli   # optional: GitHub PR sync
+  ```
+- **Optional tools:** `latexmk` (fast multi-pass; falls back to direct multi-pass if absent), `dvisvgm` (inline TikZ SVGs in Visual mode), `latexdiff` / `git-latexdiff` (Visual PDF Diff), `gh` (GitHub PR review sync), and **Zotero + Better BibTeX** running locally (`127.0.0.1:23119`, completely silent when offline).
+
+See [`docs/SETUP.md`](docs/SETUP.md) for the complete setup & troubleshooting guide (including BasicTeX packages, MiKTeX auto-install, SSH `~/.ssh/config`, and PATH setup).
 
 ---
 
