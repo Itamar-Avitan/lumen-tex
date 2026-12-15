@@ -1249,4 +1249,73 @@ test('Round 5 regressions: unconditional -norc guards overlay-only latexmkrc, sy
   assert.equal(fwd?.page, 1)
   const inv = await stAcc.inverse(1, 120, 100)
   assert.equal(inv?.file, path.join(projDir, 'ch1.tex'))
+
+  // 5. Canonical symlink containment & excluded-directory alias checks during copy fallback (Round 6)
+  const symProj = path.join(tmp, 'r6-sym-proj')
+  const symOutside = path.join(tmp, 'r6-outside')
+  const symOutInside = path.join(symProj, 'build')
+  const symOv = path.join(tmp, 'r6-sym-ov')
+  await fs.mkdir(path.join(symProj, '.git'), { recursive: true })
+  await fs.mkdir(symOutInside, { recursive: true })
+  await fs.mkdir(symOutside, { recursive: true })
+  await fs.writeFile(path.join(symProj, 'main.tex'), '\\documentclass{article}\\begin{document}\\input{ch1}\\end{document}\n')
+  await fs.writeFile(path.join(symProj, 'ch1.tex'), 'R6_DISK_CH1\n')
+  await fs.writeFile(path.join(symProj, 'refs.bib'), 'R6_DISK_BIB\n')
+  await fs.writeFile(path.join(symProj, 'extra.tex'), 'R6_EXTRA\n')
+  await fs.mkdir(path.join(symProj, 'sub'), { recursive: true })
+  await fs.writeFile(path.join(symProj, 'sub', 'note.txt'), 'R6_NOTE\n')
+  await fs.writeFile(path.join(symProj, '.git', 'secret-obj'), 'SHOULD_NOT_COPY\n')
+  await fs.writeFile(path.join(symOutInside, 'artifact.bin'), 'SHOULD_NOT_COPY_OUT\n')
+  await fs.writeFile(path.join(symOutside, 'external.tex'), 'OUTSIDE_DATA\n')
+  await fs.symlink(path.join(symProj, '.git'), path.join(symProj, 'git-mirror'))
+  await fs.symlink(symOutInside, path.join(symProj, 'out-alias'))
+  await fs.symlink(symProj, path.join(symProj, 'self-loop'))
+
+  // (a) Internal aliases to .git, in-project outDir, and self-loop MUST be skipped cleanly under EPERM copy fallback
+  const rAlias = await ltCopyFallback.compileDocument({
+    ctx: {
+      workspace: null,
+      root: path.join(symProj, 'main.tex'),
+      rootDir: symProj,
+      projectDir: symProj,
+      outDir: symOutInside,
+      overlayDir: symOv
+    },
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map([[path.join(symProj, 'ch1.tex'), 'R6_OV_CH1\n']]),
+    outSetting: ''
+  })
+  assert.equal(rAlias.ok, true)
+  assert.match(rAlias.pdfBytes?.toString('utf8') ?? '', /R6_OV_CH1\|R6_DISK_BIB\|R6_EXTRA\|R6_NOTE/)
+  const aliasWorkDir = `${path.resolve(symOv)}-work`
+  await assert.rejects(() => fs.stat(path.join(aliasWorkDir, 'git-mirror')))
+  await assert.rejects(() => fs.stat(path.join(aliasWorkDir, 'out-alias')))
+  await assert.rejects(() => fs.stat(path.join(aliasWorkDir, 'self-loop')))
+
+  // (b) External directory symlink used as an overlay ancestor MUST be rejected explicitly (never read or copy external siblings)
+  await fs.symlink(symOutside, path.join(symProj, 'linked-ext'))
+  const rExtAnc = await ltCopyFallback.compileDocument({
+    ctx: {
+      workspace: null,
+      root: path.join(symProj, 'main.tex'),
+      rootDir: symProj,
+      projectDir: symProj,
+      outDir: symOutInside,
+      overlayDir: path.join(tmp, 'r6-sym-ov-ext')
+    },
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map([[path.join(symProj, 'linked-ext', 'ch1.tex'), 'R6_EXT_OV\n']]),
+    outSetting: ''
+  })
+  assert.equal(rExtAnc.ok, false)
+  assert.equal(rExtAnc.produced, false)
+  assert.ok(rExtAnc.issues.some((i) => i.severity === 'error' && /external or broken symlink directory/i.test(i.message)))
 })

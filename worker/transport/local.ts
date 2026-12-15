@@ -184,6 +184,29 @@ function isPathInside(parent: string, child: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
 }
 
+async function classifyCanonicalSource(
+  absPath: string,
+  rootReal: string,
+  skipRealPaths: ReadonlyArray<string>
+): Promise<{ kind: 'ok'; real: string } | { kind: 'skip' } | { kind: 'external' }> {
+  const targetReal = await realpath(absPath).catch(() => null)
+  if (!targetReal || !isPathInside(rootReal, targetReal)) {
+    return { kind: 'external' }
+  }
+  for (const skipRoot of skipRealPaths) {
+    if (isPathInside(skipRoot, targetReal)) {
+      return { kind: 'skip' }
+    }
+  }
+  const relFromRoot = path.relative(rootReal, targetReal)
+  if (relFromRoot) {
+    for (const seg of relFromRoot.split(path.sep)) {
+      if (COPY_SKIP_DIRS.has(seg)) return { kind: 'skip' }
+    }
+  }
+  return { kind: 'ok', real: targetReal }
+}
+
 async function copyFileIfChanged(src: string, dst: string): Promise<void> {
   const [srcSt, dstSt] = await Promise.all([stat(src), lstat(dst).catch(() => null)])
   if (dstSt && (dstSt.isSymbolicLink() || dstSt.isDirectory())) {
@@ -199,62 +222,76 @@ async function copyEntryFallback(
   src: string,
   dst: string,
   rootReal: string,
-  skipResolved: Set<string>,
+  skipRealPaths: ReadonlyArray<string>,
+  activeAncestors: ReadonlySet<string>,
   budget: { files: number; bytes: number; maxFiles: number; maxBytes: number }
-): Promise<void> {
-  const lst = await lstat(src)
-  if (lst.isSymbolicLink()) {
-    const targetReal = await realpath(src).catch(() => null)
-    if (!targetReal || !isPathInside(rootReal, targetReal)) {
-      throw new Error(`Cannot stage external or broken symlink without symlink support: ${path.basename(src)}`)
-    }
-    const targetSt = await stat(targetReal)
-    if (targetSt.isDirectory()) {
-      await copyDirFallback(targetReal, dst, rootReal, skipResolved, budget)
-    } else if (targetSt.isFile()) {
-      budget.files += 1
-      budget.bytes += targetSt.size
-      if (budget.files > budget.maxFiles || budget.bytes > budget.maxBytes) {
-        throw new Error('Copy-based overlay staging exceeded safety budget')
-      }
-      await copyFileIfChanged(targetReal, dst)
-    }
-    return
+): Promise<boolean> {
+  const canon = await classifyCanonicalSource(src, rootReal, skipRealPaths)
+  if (canon.kind === 'external') {
+    throw new Error(`Cannot stage external or broken symlink without symlink support: ${path.basename(src)}`)
   }
-  if (lst.isDirectory()) {
-    await copyDirFallback(src, dst, rootReal, skipResolved, budget)
-    return
+  if (canon.kind === 'skip') {
+    await removeEntry(dst)
+    return false
   }
-  if (lst.isFile()) {
+  const targetSt = await stat(canon.real)
+  if (targetSt.isDirectory()) {
+    if (activeAncestors.has(canon.real)) {
+      await removeEntry(dst)
+      return false
+    }
+    const nextAncestors = new Set(activeAncestors)
+    nextAncestors.add(canon.real)
+    await copyDirFallback(canon.real, dst, rootReal, skipRealPaths, nextAncestors, budget)
+    return true
+  }
+  if (targetSt.isFile()) {
     budget.files += 1
-    budget.bytes += lst.size
+    budget.bytes += targetSt.size
     if (budget.files > budget.maxFiles || budget.bytes > budget.maxBytes) {
       throw new Error('Copy-based overlay staging exceeded safety budget')
     }
-    await copyFileIfChanged(src, dst)
+    await copyFileIfChanged(canon.real, dst)
+    return true
   }
+  return false
 }
 
 async function copyDirFallback(
   srcDir: string,
   dstDir: string,
   rootReal: string,
-  skipResolved: Set<string>,
+  skipRealPaths: ReadonlyArray<string>,
+  activeAncestors: ReadonlySet<string>,
   budget: { files: number; bytes: number; maxFiles: number; maxBytes: number }
 ): Promise<void> {
+  const canonDir = await classifyCanonicalSource(srcDir, rootReal, skipRealPaths)
+  if (canonDir.kind === 'external') {
+    throw new Error(`Cannot stage external directory without symlink support: ${path.basename(srcDir)}`)
+  }
+  if (canonDir.kind === 'skip') {
+    await removeEntry(dstDir)
+    return
+  }
   const dstSt = await lstat(dstDir).catch(() => null)
   if (dstSt && (dstSt.isSymbolicLink() || !dstSt.isDirectory())) {
     await removeEntry(dstDir)
   }
   await mkdir(dstDir, { recursive: true })
-  const entries = await readdir(srcDir, { withFileTypes: true })
+  const entries = await readdir(canonDir.real, { withFileTypes: true })
   const expected = new Set<string>()
   for (const entry of entries) {
     if (COPY_SKIP_DIRS.has(entry.name)) continue
-    const src = path.join(srcDir, entry.name)
-    if (skipResolved.has(path.resolve(src))) continue
-    expected.add(entry.name)
-    await copyEntryFallback(src, path.join(dstDir, entry.name), rootReal, skipResolved, budget)
+    const src = path.join(canonDir.real, entry.name)
+    const staged = await copyEntryFallback(
+      src,
+      path.join(dstDir, entry.name),
+      rootReal,
+      skipRealPaths,
+      activeAncestors,
+      budget
+    )
+    if (staged) expected.add(entry.name)
   }
   const existing = await readdir(dstDir).catch(() => [])
   for (const name of existing) {
@@ -286,11 +323,14 @@ async function buildWorkDir(
       cur = path.posix.dirname(cur)
     }
   }
+  await mkdir(workDir, { recursive: true })
   const workResolved = path.resolve(workDir)
   const overlayResolved = path.resolve(overlayDir)
   const outResolved = opts.outDir ? path.resolve(opts.outDir) : null
-  const skipResolved = new Set<string>([workResolved, overlayResolved, ...(outResolved ? [outResolved] : [])])
   const rootReal = await realpath(rootDir).catch(() => path.resolve(rootDir))
+  const skipRealPaths = await Promise.all(
+    [workResolved, overlayResolved, ...(outResolved ? [outResolved] : [])].map((p) => realpath(p).catch(() => p))
+  )
   const budget = {
     files: 0,
     bytes: 0,
@@ -298,11 +338,24 @@ async function buildWorkDir(
     maxBytes: opts.maxCopyBytes ?? MAX_WORK_COPY_BYTES
   }
 
-  await mkdir(workDir, { recursive: true })
   const sortedDirs = [...ancestorDirs].sort((a, b) => a.length - b.length || a.localeCompare(b))
   for (const relDir of sortedDirs) {
     const srcDir = relDir ? path.join(rootDir, ...relDir.split('/')) : rootDir
     const dstDir = relDir ? path.join(workDir, ...relDir.split('/')) : workDir
+    let srcDirReal = rootReal
+    if (relDir) {
+      const srcDirLst = await lstat(srcDir).catch(() => null)
+      if (srcDirLst) {
+        const canonAnc = await classifyCanonicalSource(srcDir, rootReal, skipRealPaths)
+        if (canonAnc.kind === 'external') {
+          throw new Error(`Cannot stage overlay inside external or broken symlink directory: ${relDir}`)
+        }
+        if (canonAnc.kind === 'skip') {
+          throw new Error(`Cannot stage overlay inside excluded or build output directory: ${relDir}`)
+        }
+        srcDirReal = canonAnc.real
+      }
+    }
     const dstSt = await lstat(dstDir).catch(() => null)
     if (dstSt && (dstSt.isSymbolicLink() || !dstSt.isDirectory())) {
       await removeEntry(dstDir)
@@ -311,6 +364,7 @@ async function buildWorkDir(
 
     const expectedNames = new Set<string>()
     const srcEntries = await readdir(srcDir, { withFileTypes: true }).catch(() => [])
+    const activeAncestors = new Set<string>([rootReal, srcDirReal])
     for (const entry of srcEntries) {
       const name = entry.name
       const entryRel = relDir ? `${relDir}/${name}` : name
@@ -341,12 +395,11 @@ async function buildWorkDir(
           await removeEntry(dst)
           await symlinkFn(src, dst)
         } catch {
-          if (COPY_SKIP_DIRS.has(name) || skipResolved.has(srcResolved)) {
+          const staged = await copyEntryFallback(src, dst, rootReal, skipRealPaths, activeAncestors, budget)
+          if (!staged) {
             expectedNames.delete(name)
             await removeEntry(dst)
-            continue
           }
-          await copyEntryFallback(src, dst, rootReal, skipResolved, budget)
         }
       }
     }
