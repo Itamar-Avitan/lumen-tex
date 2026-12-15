@@ -36,7 +36,6 @@ export type UiIconName =
   | 'trash'
   | 'suggesting'
   | 'rail'
-  | 'sparkle'
   | 'agent'
   | 'shieldCheck'
   | 'preflight'
@@ -91,7 +90,6 @@ const ICON_PATHS: Record<UiIconName, string> = {
   trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
   suggesting: '<path d="M16 3l5 5L8 21H3v-5L16 3z"/><path d="M13 6l5 5"/>',
   rail: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/><path d="M18 8h1M18 12h1M18 16h1"/>',
-  sparkle: '<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>',
   agent: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M12 2v3"/><path d="m7.5 10 2.5 2-2.5 2"/><path d="M12.5 14h4"/>',
   shieldCheck: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>',
   preflight: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>',
@@ -120,7 +118,6 @@ export function createIcon(name: UiIconName, className = 'lt-icon'): SVGSVGEleme
 export const suggestingIcon = (className?: string): SVGSVGElement => createIcon('suggesting', className)
 export const railIcon = (className?: string): SVGSVGElement => createIcon('rail', className)
 export const diffIcon = (className?: string): SVGSVGElement => createIcon('diff', className)
-export const sparkleIcon = (className?: string): SVGSVGElement => createIcon('sparkle', className)
 export const agentIcon = (className?: string): SVGSVGElement => createIcon('agent', className)
 export const shieldCheckIcon = (className?: string): SVGSVGElement => createIcon('shieldCheck', className)
 export const preflightIcon = (className?: string): SVGSVGElement => createIcon('preflight', className)

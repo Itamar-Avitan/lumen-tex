@@ -18,7 +18,7 @@ import {
   selectPublishFidelity
 } from './gh/convert'
 import { buildCommentableLines, buildLineMapFromDiffU0 } from './gh/linemap'
-import { enqueueOutboxItem, flushOutbox, readOutbox, writeOutbox } from './gh/outbox'
+import { enqueueOutboxItem, flushOutbox, publishItemsToPr, readOutbox, writeOutbox } from './gh/outbox'
 import { registerCollabHandlers } from './register'
 import { registerReviewHandlers } from '../review/register'
 
@@ -1086,6 +1086,305 @@ reply(404, { message: 'unknown: ' + endpoint });
       `Expected page=2 call, got: ${JSON.stringify(icCalls.map((c) => c.args[c.args.length - 1]))}`
     )
     assert.equal(icCalls.some((c) => c.args.includes('POST') && c.args[c.args.length - 1].includes('/issues/101/comments')), false)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Outbox Round 3 regressions: pagination exhaustion fails closed and needs-push retry preserves opId (0 duplicates)', async () => {
+  const repoDir = path.join(tmp, 'gh-r3-repo')
+  const stateDir = path.join(tmp, 'gh-r3-state')
+  await fs.mkdir(repoDir, { recursive: true })
+  await fs.mkdir(stateDir, { recursive: true })
+
+  const gitEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never'
+  }
+  const git = (args: string[]) => execFileSync('git', ['-c', 'credential.helper=', ...args], { env: gitEnv, encoding: 'utf8' })
+  git(['init', repoDir])
+  git(['-C', repoDir, 'config', 'user.email', 'a@example.com'])
+  git(['-C', repoDir, 'config', 'user.name', 'Alice'])
+  git(['-C', repoDir, 'remote', 'add', 'origin', 'https://github.com/acme/paper.git'])
+  await fs.writeFile(path.join(repoDir, 'main.tex'), 'Line 1\nLine 2\n')
+  git(['-C', repoDir, 'add', 'main.tex'])
+  git(['-C', repoDir, 'commit', '-m', 'base'])
+  const headOid1 = git(['-C', repoDir, 'rev-parse', 'HEAD']).trim()
+
+  const logFile = path.join(stateDir, 'calls.jsonl')
+  const modeFile = path.join(stateDir, 'mode.json')
+  const postedFile = path.join(stateDir, 'posted.json')
+  const setMode = (m: Record<string, unknown>) => fs.writeFile(modeFile, JSON.stringify(m))
+  await fs.writeFile(postedFile, JSON.stringify({ reviews: [], issues: [] }))
+
+  const fakeGhPath = path.join(stateDir, 'fake-gh-r3')
+  const fakeGhScript = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const stdinData = fs.readFileSync(0, 'utf8');
+const mode = JSON.parse(fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8'));
+const posted = JSON.parse(fs.readFileSync(${JSON.stringify(postedFile)}, 'utf8'));
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, stdinData }) + '\\n');
+if (args[0] === 'auth' && args[1] === 'status') { console.log('Logged in to github.com as alice'); process.exit(0); }
+const endpoint = args[args.length - 1];
+const isPost = args.includes('POST');
+function reply(status, bodyObj) {
+  const hdrs = ['HTTP/1.1 ' + status + ' OK', 'x-ratelimit-remaining: 4990', 'x-ratelimit-reset: ' + Math.floor(Date.now() / 1000 + 3600)];
+  process.stdout.write(hdrs.join('\\r\\n') + '\\r\\n\\r\\n' + (bodyObj === null ? '' : JSON.stringify(bodyObj)));
+  process.exit(status >= 400 ? 1 : 0);
+}
+if (endpoint === 'user') reply(200, { login: 'alice' });
+if (endpoint === 'repos/acme/paper/pulls/102') {
+  reply(200, { number: 102, updated_at: '2026-12-15T00:00:00Z', head: { sha: mode.headOid } });
+}
+if (endpoint.startsWith('repos/acme/paper/pulls/102/files')) {
+  reply(200, [{ filename: 'main.tex', patch: '@@ -1,2 +1,3 @@\\n Line 1\\n Line 2\\n+Line 3' }]);
+}
+if (endpoint === 'repos/acme/paper/pulls/102/reviews' && isPost) {
+  const payload = JSON.parse(stdinData || '{}');
+  for (const c of payload.comments || []) {
+    posted.reviews.push({ path: c.path, line: c.line || 1, body: c.body });
+  }
+  fs.writeFileSync(${JSON.stringify(postedFile)}, JSON.stringify(posted));
+  if (mode.ambiguousPost502) reply(502, { message: 'upstream gateway timeout' });
+  reply(200, { id: 9001, html_url: 'https://github.com/acme/paper/pull/102#pullrequestreview-9001' });
+}
+if (endpoint.startsWith('repos/acme/paper/issues/102/comments') && !isPost) {
+  if (mode.exhaustIssuePages) {
+    reply(200, Array.from({ length: 100 }, (_, i) => ({ id: i + 1, body: 'unrelated ' + i })));
+  }
+  reply(200, posted.issues);
+}
+if (endpoint === 'repos/acme/paper/issues/102/comments' && isPost) {
+  const payload = JSON.parse(stdinData || '{}');
+  posted.issues.push({ id: 700 + posted.issues.length, body: payload.body });
+  fs.writeFileSync(${JSON.stringify(postedFile)}, JSON.stringify(posted));
+  if (mode.ambiguousPost502) reply(502, { message: 'upstream gateway timeout' });
+  reply(200, { id: 700, html_url: 'https://github.com/acme/paper/pull/102#issuecomment-700' });
+}
+if (endpoint === 'graphql') {
+  const reviewNodes = posted.reviews.map((r, i) => ({
+    id: 'PRRT_R_' + i,
+    isResolved: false,
+    isOutdated: false,
+    path: r.path,
+    diffSide: 'RIGHT',
+    subjectType: 'LINE',
+    line: r.line,
+    startLine: r.line,
+    originalLine: r.line,
+    originalStartLine: r.line,
+    comments: {
+      pageInfo: { hasNextPage: false, endCursor: null },
+      nodes: [{
+        id: 'C_R_' + i,
+        databaseId: 800 + i,
+        body: r.body,
+        createdAt: '2026-12-15T00:00:00Z',
+        updatedAt: '2026-12-15T00:00:00Z',
+        url: 'https://github.com/acme/paper/pull/102#discussion_r' + (800 + i),
+        author: { login: 'alice' },
+        commit: { oid: mode.headOid },
+        originalCommit: { oid: mode.headOid }
+      }]
+    }
+  }));
+  reply(200, {
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid: mode.headOid,
+          baseRefOid: ${JSON.stringify(headOid1)},
+          updatedAt: '2026-12-15T00:00:00Z',
+          state: 'OPEN',
+          isDraft: true,
+          url: 'https://github.com/acme/paper/pull/102',
+          reviewThreads: {
+            pageInfo: mode.exhaustThreadPages
+              ? { hasNextPage: true, endCursor: null }
+              : { hasNextPage: false, endCursor: null },
+            nodes: reviewNodes
+          }
+        }
+      }
+    }
+  });
+}
+reply(404, { message: 'unknown: ' + endpoint });
+`
+  await fs.writeFile(fakeGhPath, fakeGhScript, { mode: 0o755 })
+  invalidateGhAuthCache()
+
+  const host = mockHost({ capabilities: ['storage:own', 'settings:own', 'secrets:own'] })
+  let capturedOrca!: OrcaWorkerApi
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        capturedOrca = orca
+      }
+    },
+    { host }
+  )
+  const backend = new LocalCollabBackend(repoDir)
+
+  try {
+    // 1. Exhausted GraphQL thread pagination (hasNextPage=true with missing cursor) -> fails closed with 0 POSTs
+    await setMode({ headOid: headOid1, exhaustThreadPages: true, exhaustIssuePages: false, ambiguousPost502: false })
+    await enqueueOutboxItem(capturedOrca, 'github.com', 'acme', 'paper', 102, {
+      opId: 'op_exhaust_gql_1',
+      kind: 'reply',
+      state: 'pending',
+      itemId: 'gh-PRRT_1',
+      summary: 'Exhausted GQL reply',
+      payload: { rootCommentId: 1, text: 'Wait when incomplete' }
+    })
+    const exGql = await flushOutbox({
+      orca: capturedOrca,
+      backend,
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'paper',
+      prNumber: 102,
+      headOid: headOid1,
+      projectRelToTop: '',
+      viewerLogin: 'alice',
+      runner: 'local',
+      ghPath: fakeGhPath
+    })
+    assert.equal(exGql.flushed, 0)
+    assert.equal(exGql.entries[0].state, 'pending')
+    assert.match(exGql.entries[0].lastError ?? '', /pagination limit/i)
+
+    // 2. Exhausted REST issue-comment pagination (20 full 100-item pages) -> fails closed with 0 POSTs
+    await writeOutbox(capturedOrca, 'github.com', 'acme', 'paper', 102, [])
+    await setMode({ headOid: headOid1, exhaustThreadPages: false, exhaustIssuePages: true, ambiguousPost502: false })
+    await enqueueOutboxItem(capturedOrca, 'github.com', 'acme', 'paper', 102, {
+      opId: 'op_exhaust_ic_1',
+      kind: 'publish',
+      state: 'pending',
+      itemId: 't_ic_ex',
+      summary: 'Exhausted issue comments',
+      payload: {
+        headOid: headOid1,
+        comment: {
+          itemId: 't_ic_ex',
+          opId: 'op_exhaust_ic_1',
+          fidelity: 'conversation',
+          repoPath: 'other.tex',
+          startLine: 1,
+          endLine: 1,
+          body: 'Note\n\n<!-- lumen-tex:item=t_ic_ex op=op_exhaust_ic_1 -->',
+          quotedExcerpt: ''
+        }
+      }
+    })
+    const exIc = await flushOutbox({
+      orca: capturedOrca,
+      backend,
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'paper',
+      prNumber: 102,
+      headOid: headOid1,
+      projectRelToTop: '',
+      viewerLogin: 'alice',
+      runner: 'local',
+      ghPath: fakeGhPath
+    })
+    assert.equal(exIc.flushed, 0)
+    assert.equal(exIc.entries[0].state, 'pending')
+    assert.match(exIc.entries[0].lastError ?? '', /pagination limit/i)
+    assert.equal(JSON.parse(await fs.readFile(postedFile, 'utf8')).issues.length, 0)
+
+    // 3. R3-1: needs-push raw item preserves opId across ambiguous 502 + Retry (0 duplicates!)
+    await writeOutbox(capturedOrca, 'github.com', 'acme', 'paper', 102, [])
+    await fs.writeFile(path.join(repoDir, 'main.tex'), 'Line 1\nLine 2\nLine 3\n')
+    await setMode({ headOid: headOid1, exhaustThreadPages: false, exhaustIssuePages: false, ambiguousPost502: true })
+    const nowMs = Date.now()
+    const rawThread: ReviewThread = {
+      id: 't_needspush_1',
+      status: 'open',
+      source: 'local',
+      createdAt: nowMs,
+      updatedAt: nowMs,
+      anchor: {
+        file: 'main.tex',
+        line: 3,
+        startCol: 0,
+        endCol: 6,
+        anchorText: 'Line 3',
+        beforeText: 'Line 2\n',
+        afterText: '\n',
+        originalText: 'Line 3'
+      },
+      messages: [{ id: 'm1', author: 'alice', createdAt: nowMs, text: 'Check line 3' }]
+    }
+    const pubNeedPush = await publishItemsToPr({
+      orca: capturedOrca,
+      backend,
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'paper',
+      prNumber: 102,
+      headOid: headOid1,
+      projectRelToTop: '',
+      items: [{ kind: 'thread', thread: rawThread }],
+      mode: 'review',
+      runner: 'local',
+      ghPath: fakeGhPath
+    })
+    assert.equal(pubNeedPush.results[0].fidelity, 'queued-needs-push')
+
+    // User commits & pushes -> new headOid2
+    git(['-C', repoDir, 'add', 'main.tex'])
+    git(['-C', repoDir, 'commit', '-m', 'add line 3'])
+    const headOid2 = git(['-C', repoDir, 'rev-parse', 'HEAD']).trim()
+    await setMode({ headOid: headOid2, exhaustThreadPages: false, exhaustIssuePages: false, ambiguousPost502: true })
+
+    // First flush commits review on GitHub with entry.opId, then gets ambiguous 502
+    const flush1 = await flushOutbox({
+      orca: capturedOrca,
+      backend,
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'paper',
+      prNumber: 102,
+      headOid: headOid2,
+      projectRelToTop: '',
+      viewerLogin: 'alice',
+      runner: 'local',
+      ghPath: fakeGhPath
+    })
+    assert.equal(flush1.flushed, 0)
+    assert.equal(flush1.entries.length, 1)
+    assert.equal(JSON.parse(await fs.readFile(postedFile, 'utf8')).reviews.length, 1)
+
+    // Simulate manual Retry button (reset state='pending', nextAttemptAt=0) and flush again -> MUST reconcile via preserved opId with 0 duplicates!
+    const obRetry = await readOutbox(capturedOrca, 'github.com', 'acme', 'paper', 102)
+    obRetry[0].state = 'pending'
+    obRetry[0].nextAttemptAt = 0
+    await writeOutbox(capturedOrca, 'github.com', 'acme', 'paper', 102, obRetry)
+    await setMode({ headOid: headOid2, exhaustThreadPages: false, exhaustIssuePages: false, ambiguousPost502: false })
+
+    const flush2 = await flushOutbox({
+      orca: capturedOrca,
+      backend,
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'paper',
+      prNumber: 102,
+      headOid: headOid2,
+      projectRelToTop: '',
+      viewerLogin: 'alice',
+      runner: 'local',
+      ghPath: fakeGhPath
+    })
+    assert.equal(flush2.flushed, 1)
+    assert.equal(flush2.entries.length, 0)
+    assert.equal(JSON.parse(await fs.readFile(postedFile, 'utf8')).reviews.length, 1, 'Expected 0 duplicate PR comments after Retry!')
   } finally {
     await worker.deactivate()
   }

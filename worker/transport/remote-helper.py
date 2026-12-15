@@ -17,6 +17,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat as stat_mod
 import subprocess
 import sys
 import tempfile
@@ -1160,7 +1161,48 @@ def build_work_dir(work_dir, main_dir, overlay_dir, staged_rels):
                 _remove_entry(os.path.join(dst_dir, existing))
 
 
-def _hash_bib_search_file(search_dirs, clean_rel):
+MAX_BIB_HASH_BYTES = 32 * 1024 * 1024
+
+
+def _resolve_via_kpsewhich(kpsewhich_cmd, kpse_format, clean_rel, env=None, cwd_dir=None):
+    if not kpsewhich_cmd or not kpse_format:
+        return None
+    try:
+        proc = subprocess.run(
+            [kpsewhich_cmd, f"-format={kpse_format}", "--", clean_rel],
+            cwd=cwd_dir or None,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode != 0:
+            return None
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if not lines:
+            return None
+        resolved = lines[0]
+        if os.path.basename(resolved) != os.path.basename(clean_rel):
+            return None
+        st = os.stat(resolved)
+        if not stat_mod.S_ISREG(st.st_mode) or st.st_size > MAX_BIB_HASH_BYTES:
+            return None
+        return resolved
+    except Exception:
+        return None
+
+
+def _hash_bib_search_file(
+    search_dirs,
+    clean_rel,
+    required=True,
+    kpsewhich_cmd=None,
+    kpse_format=None,
+    env=None,
+    cwd_dir=None,
+):
     for d in search_dirs:
         if not d:
             continue
@@ -1170,14 +1212,94 @@ def _hash_bib_search_file(search_dirs, clean_rel):
             continue
         if os.path.isfile(cand):
             try:
+                if os.path.getsize(cand) > MAX_BIB_HASH_BYTES:
+                    return None
                 with open(cand, "rb") as f:
                     return hashlib.sha256(f.read()).hexdigest()
             except OSError:
                 return None
-    return "missing"
+    if kpsewhich_cmd and kpse_format:
+        resolved = _resolve_via_kpsewhich(kpsewhich_cmd, kpse_format, clean_rel, env=env, cwd_dir=cwd_dir)
+        if resolved:
+            try:
+                with open(resolved, "rb") as f:
+                    return "kpse:" + hashlib.sha256(f.read()).hexdigest()
+            except OSError:
+                return None
+    if required:
+        return None
+    return "absent"
 
 
-def _compute_bib_fingerprint(bib_tool, search_dirs, out_dir, main_base, aux_text, tool_cmd=None):
+def _hash_optional_abs_file(file_path, require_readable_if_set=False):
+    if not os.path.exists(file_path):
+        return None if require_readable_if_set else "absent"
+    if not os.path.isfile(file_path):
+        return None
+    try:
+        if os.path.getsize(file_path) > MAX_BIB_HASH_BYTES:
+            return None
+        with open(file_path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _aux_tree_has_bibdata(out_dir, main_base, aux_text=""):
+    real_out_dir = os.path.realpath(out_dir)
+    max_aux_depth = 16
+    max_aux_files = 256
+    visited = set()
+    queue = [(f"{main_base}.aux", 0)]
+    while queue:
+        rel_aux, depth = queue.pop(0)
+        if depth > max_aux_depth:
+            return False
+        if not is_safe_rel(rel_aux, allow_empty=False):
+            continue
+        clean_aux_rel = posixpath.normpath(rel_aux.replace("\\", "/"))
+        if clean_aux_rel in visited:
+            continue
+        if len(visited) >= max_aux_files:
+            return False
+        visited.add(clean_aux_rel)
+        cand_aux = os.path.normpath(os.path.join(real_out_dir, clean_aux_rel))
+        if not inside_dir(cand_aux, real_out_dir):
+            continue
+        real_aux = os.path.realpath(cand_aux)
+        if not inside_dir(real_aux, real_out_dir):
+            continue
+        cur_text = None
+        if os.path.isfile(cand_aux):
+            try:
+                with open(cand_aux, "r", encoding="utf-8", errors="replace") as f:
+                    cur_text = f.read()
+            except OSError:
+                continue
+        elif depth == 0 and isinstance(aux_text, str) and aux_text:
+            cur_text = aux_text
+        else:
+            continue
+        if BIBDATA_RE.search(cur_text):
+            return True
+        for m in re.finditer(r"\\@input\{([^}]+)\}", cur_text):
+            child_rel = m.group(1).strip()
+            if child_rel:
+                queue.append((child_rel, depth + 1))
+    return False
+
+
+def _compute_bib_fingerprint(
+    bib_tool,
+    search_dirs,
+    out_dir,
+    main_base,
+    aux_text,
+    tool_cmd=None,
+    kpsewhich_cmd=None,
+    env=None,
+    cwd_dir=None,
+):
     if not tool_cmd or not isinstance(tool_cmd, str):
         return None
     try:
@@ -1185,16 +1307,19 @@ def _compute_bib_fingerprint(bib_tool, search_dirs, out_dir, main_base, aux_text
     except OSError:
         return None
 
+    eff_env = env if isinstance(env, dict) else os.environ
     h = hashlib.sha256()
     h.update(bib_tool.encode("utf-8"))
     h.update(b"\x00")
     h.update(tool_cmd.encode("utf-8"))
     h.update(b"\x00")
     h.update(f"tool:{st_tool.st_size}:{st_tool.st_mtime_ns}\x00".encode("utf-8"))
+    h.update(f"env:{eff_env.get('BIBINPUTS', '')}\x00{eff_env.get('BSTINPUTS', '')}\x00{eff_env.get('TEXINPUTS', '')}\x00".encode("utf-8"))
 
     bib_names = set()
     bst_names = set()
-    biber_style_files = set()
+    biber_required_styles = set()
+    biber_optional_styles = set()
 
     if bib_tool == "biber":
         bcf_path = os.path.join(out_dir, f"{main_base}.bcf")
@@ -1218,39 +1343,69 @@ def _compute_bib_fingerprint(bib_tool, search_dirs, out_dir, main_base, aux_text
                 if not is_safe_rel(raw_name, allow_empty=False):
                     return None
                 bib_names.add(raw_name)
-        style_names = set()
-        for m in re.finditer(r"<bcf:(?:bibstyle|citestyle)\b[^>]*>([^<]+)</bcf:(?:bibstyle|citestyle)>", bcf_text, re.I):
-            s = m.group(1).strip()
-            if s:
-                style_names.add(s)
+        if not bib_names:
+            return None
+        for m in re.finditer(r"<bcf:(bibstyle|citestyle)\b[^>]*>([^<]+)</bcf:(?:bibstyle|citestyle)>", bcf_text, re.I):
+            kind = m.group(1).lower()
+            s = m.group(2).strip()
+            if not s:
+                continue
+            if not is_safe_rel(s, allow_empty=False):
+                return None
+            if kind == "bibstyle":
+                biber_required_styles.add(s if s.endswith(".bbx") else f"{s}.bbx")
+            else:
+                biber_required_styles.add(s if s.endswith(".cbx") else f"{s}.cbx")
+            biber_optional_styles.add(s if s.endswith(".dbx") else f"{s}.dbx")
         for m in re.finditer(
-            r"<bcf:key>\s*(?:bibstyle|citestyle|datamodel)\s*</bcf:key>\s*<bcf:value>([^<]+)</bcf:value>",
+            r"<bcf:key>\s*(bibstyle|citestyle|datamodel)\s*</bcf:key>\s*<bcf:value>([^<]+)</bcf:value>",
             bcf_text,
             re.I,
         ):
-            s = m.group(1).strip()
-            if s:
-                style_names.add(s)
-        for s in style_names:
+            kind = m.group(1).lower()
+            s = m.group(2).strip()
+            if not s:
+                continue
             if not is_safe_rel(s, allow_empty=False):
                 return None
-            if s.endswith((".bbx", ".cbx", ".dbx")):
-                biber_style_files.add(s)
+            if kind == "datamodel":
+                biber_required_styles.add(s if s.endswith(".dbx") else f"{s}.dbx")
+            elif kind == "bibstyle":
+                biber_required_styles.add(s if s.endswith(".bbx") else f"{s}.bbx")
+                biber_optional_styles.add(s if s.endswith(".dbx") else f"{s}.dbx")
             else:
-                biber_style_files.add(f"{s}.bbx")
-                biber_style_files.add(f"{s}.cbx")
-                biber_style_files.add(f"{s}.dbx")
-        biber_style_files.add("biber.conf")
-        biber_style_files.add("biblatex.cfg")
+                biber_required_styles.add(s if s.endswith(".cbx") else f"{s}.cbx")
+                biber_optional_styles.add(s if s.endswith(".dbx") else f"{s}.dbx")
+        biber_optional_styles.add("biber.conf")
+        biber_optional_styles.add("biblatex.cfg")
         for d in search_dirs:
             if not d or not os.path.isdir(d):
                 continue
             try:
                 for entry in os.scandir(d):
                     if entry.is_file(follow_symlinks=True) and entry.name.endswith((".bbx", ".cbx", ".dbx")):
-                        biber_style_files.add(entry.name)
+                        biber_optional_styles.add(entry.name)
             except OSError:
                 pass
+        env_cfg = (eff_env.get("BIBER_CONFIG_FILE") or "").strip()
+        h.update(f"biber_cfg_env:{env_cfg}\x00".encode("utf-8"))
+        if env_cfg:
+            cfg_digest = _hash_optional_abs_file(env_cfg, require_readable_if_set=True)
+            if cfg_digest is None:
+                return None
+            h.update(f"biber_cfg_env_bytes:{cfg_digest}\x00".encode("utf-8"))
+        home_dir = eff_env.get("HOME") or os.path.expanduser("~")
+        xdg_dir = (eff_env.get("XDG_CONFIG_HOME") or "").strip() or (os.path.join(home_dir, ".config") if home_dir else "")
+        user_cfgs = []
+        if home_dir:
+            user_cfgs.extend([os.path.join(home_dir, ".biber.conf"), os.path.join(home_dir, "biber.conf")])
+        if xdg_dir:
+            user_cfgs.append(os.path.join(xdg_dir, "biber", "biber.conf"))
+        for cfg_path in user_cfgs:
+            cfg_digest = _hash_optional_abs_file(cfg_path, require_readable_if_set=False)
+            if cfg_digest is None:
+                return None
+            h.update(f"biber_user_cfg:{cfg_path}:{cfg_digest}\x00".encode("utf-8"))
     else:
         real_out_dir = os.path.realpath(out_dir)
         max_aux_depth = 16
@@ -1309,6 +1464,8 @@ def _compute_bib_fingerprint(bib_tool, search_dirs, out_dir, main_base, aux_text
                 if child_rel:
                     queue.append((child_rel, depth + 1))
 
+        if not bib_names:
+            return None
         for clean_aux_rel, rel_lines in aux_records:
             h.update(f"aux:{clean_aux_rel}\n".encode("utf-8"))
             h.update("\n".join(rel_lines).encode("utf-8"))
@@ -1318,7 +1475,15 @@ def _compute_bib_fingerprint(bib_tool, search_dirs, out_dir, main_base, aux_text
         if not is_safe_rel(name, allow_empty=False):
             return None
         clean_rel = posixpath.normpath(name.replace("\\", "/"))
-        digest = _hash_bib_search_file(search_dirs, clean_rel)
+        digest = _hash_bib_search_file(
+            search_dirs,
+            clean_rel,
+            required=True,
+            kpsewhich_cmd=kpsewhich_cmd,
+            kpse_format="bib",
+            env=eff_env,
+            cwd_dir=cwd_dir,
+        )
         if digest is None:
             return None
         h.update(f"bib:{clean_rel}:{digest}\x00".encode("utf-8"))
@@ -1328,24 +1493,59 @@ def _compute_bib_fingerprint(bib_tool, search_dirs, out_dir, main_base, aux_text
             return None
         clean_rel = posixpath.normpath(name.replace("\\", "/"))
         cands = (clean_rel,) if clean_rel.endswith(".bst") else (f"{clean_rel}.bst", clean_rel)
-        digest = "missing"
+        digest = None
         for cand_rel in cands:
-            d_res = _hash_bib_search_file(search_dirs, cand_rel)
-            if d_res is None:
-                return None
-            if d_res != "missing":
+            d_res = _hash_bib_search_file(
+                search_dirs,
+                cand_rel,
+                required=True,
+                kpsewhich_cmd=kpsewhich_cmd,
+                kpse_format="bst",
+                env=eff_env,
+                cwd_dir=cwd_dir,
+            )
+            if d_res is not None:
                 digest = d_res
                 break
+        if digest is None:
+            return None
         h.update(f"bst:{clean_rel}:{digest}\x00".encode("utf-8"))
 
-    for name in sorted(biber_style_files):
+    for name in sorted(biber_required_styles):
         if not is_safe_rel(name, allow_empty=False):
             return None
         clean_rel = posixpath.normpath(name.replace("\\", "/"))
-        digest = _hash_bib_search_file(search_dirs, clean_rel)
+        digest = _hash_bib_search_file(
+            search_dirs,
+            clean_rel,
+            required=True,
+            kpsewhich_cmd=kpsewhich_cmd,
+            kpse_format="tex",
+            env=eff_env,
+            cwd_dir=cwd_dir,
+        )
         if digest is None:
             return None
         h.update(f"style:{clean_rel}:{digest}\x00".encode("utf-8"))
+
+    for name in sorted(biber_optional_styles):
+        if name in biber_required_styles:
+            continue
+        if not is_safe_rel(name, allow_empty=False):
+            return None
+        clean_rel = posixpath.normpath(name.replace("\\", "/"))
+        digest = _hash_bib_search_file(
+            search_dirs,
+            clean_rel,
+            required=False,
+            kpsewhich_cmd=kpsewhich_cmd,
+            kpse_format=None if clean_rel == "biber.conf" else "tex",
+            env=eff_env,
+            cwd_dir=cwd_dir,
+        )
+        if digest is None:
+            return None
+        h.update(f"optstyle:{clean_rel}:{digest}\x00".encode("utf-8"))
 
     return h.hexdigest()
 
@@ -1386,11 +1586,20 @@ def op_compile(req):
     os.makedirs(cache_base, exist_ok=True)
     real_out_dir = os.path.realpath(out_dir)
     out_target_key = hashlib.sha256(f"{real_out_dir}\x00{main_base}".encode("utf-8")).hexdigest()[:16]
-    lock_path = os.path.expanduser(f"~/.cache/lumen-tex/remote-locks/compile-{out_target_key}.lock")
-    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    lock_dir = os.path.expanduser("~/.cache/lumen-tex/remote-locks")
+    os.makedirs(lock_dir, exist_ok=True)
+    lock_paths = sorted(
+        {
+            os.path.join(lock_dir, f"staging-{build_hash}.lock"),
+            os.path.join(lock_dir, f"compile-{out_target_key}.lock"),
+        }
+    )
+    lock_fds = []
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        for lp in lock_paths:
+            fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+            lock_fds.append(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
         return _op_compile_locked(
             req,
             started,
@@ -1406,11 +1615,15 @@ def op_compile(req):
             out_dir,
         )
     finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(lock_fd)
+        for fd in reversed(lock_fds):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _op_compile_locked(
@@ -1531,13 +1744,15 @@ def _op_compile_locked(
     used_latexmk = bool(use_latexmk and tools.get("latexmk"))
     safe_main_file = _safe_tex_input_arg(main_file)
 
+    base_hash = hashlib.sha256(main_base.encode("utf-8")).hexdigest()[:12]
+
     if missing_engine:
         tool_error = f"{engine} is not installed."
     elif used_latexmk:
         flag = {"pdflatex": "-pdf", "xelatex": "-pdfxe", "lualatex": "-pdflua"}[engine]
         rc = latexmk_rc_args(main_dir, trust_rc)
         shell_opt = "-shell-escape" if shell_escape else "-no-shell-escape"
-        compile_meta_path = os.path.join(cache_base, "compile.meta.json")
+        compile_meta_path = os.path.join(out_dir, f".lumen-compile-meta-{base_hash}.json")
         compile_meta_key = hashlib.sha256(
             json.dumps(
                 {
@@ -1547,6 +1762,7 @@ def _op_compile_locked(
                     "shellEscape": shell_escape,
                     "trustRc": trust_rc,
                     "rc": rc,
+                    "formatName": fmt["name"] if fmt else None,
                 },
                 sort_keys=True,
             ).encode("utf-8")
@@ -1582,7 +1798,7 @@ def _op_compile_locked(
         latexmk_args.append(safe_main_file)
         res = run_step(latexmk_args, cwd_dir, env, STEP_TIMEOUT_S)
         steps.append({"tool": "latexmk", "code": res["code"], "timedOut": res["timedOut"]})
-        if not _ABORT_EVENT.is_set():
+        if not _ABORT_EVENT.is_set() and not res["timedOut"] and res["code"] == 0:
             try:
                 with open(compile_meta_path, "w", encoding="utf-8") as f:
                     json.dump({"key": compile_meta_key}, f)
@@ -1593,6 +1809,8 @@ def _op_compile_locked(
     else:
         runs = 0
         bib_done = False
+        post_bib_aux_sha = None
+        aux_path = os.path.join(out_dir, f"{main_base}.aux")
         while True:
             if _ABORT_EVENT.is_set():
                 break
@@ -1621,7 +1839,6 @@ def _op_compile_locked(
             if not bib_done:
                 bib_done = True
                 bcf = os.path.join(out_dir, f"{main_base}.bcf")
-                aux_path = os.path.join(out_dir, f"{main_base}.aux")
                 try:
                     with open(aux_path, "r", encoding="utf-8", errors="replace") as f:
                         aux_text = f.read()
@@ -1632,7 +1849,7 @@ def _op_compile_locked(
                 if os.path.isfile(bcf):
                     bib_tool = "biber"
                     bib_args = [f"--input-directory={cwd_dir}", f"--output-directory={out_dir}", "--", main_base]
-                elif BIBDATA_RE.search(aux_text):
+                elif _aux_tree_has_bibdata(out_dir, main_base, aux_text):
                     bib_tool = "bibtex"
                     bib_args = [_safe_tex_input_arg(main_base)]
                 if bib_tool:
@@ -1640,7 +1857,7 @@ def _op_compile_locked(
                         steps.append({"tool": bib_tool, "code": -1, "missing": True})
                     else:
                         bbl_path = os.path.join(out_dir, f"{main_base}.bbl")
-                        bib_meta_path = os.path.join(cache_base, "bib.meta.json")
+                        bib_meta_path = os.path.join(out_dir, f".lumen-bib-meta-{base_hash}.json")
                         bib_fp = _compute_bib_fingerprint(
                             bib_tool,
                             [d for d in (work_dir, overlay_dir, main_dir) if d],
@@ -1648,6 +1865,9 @@ def _op_compile_locked(
                             main_base,
                             aux_text,
                             tools.get(bib_tool),
+                            kpsewhich_cmd=tools.get("kpsewhich"),
+                            env=env,
+                            cwd_dir=cwd_dir,
                         )
                         prev_bib_fp = None
                         if os.path.isfile(bbl_path):
@@ -1665,8 +1885,24 @@ def _op_compile_locked(
                                         json.dump({"key": bib_fp}, f)
                                 except OSError:
                                     pass
-                            if runs < MAX_ENGINE_RUNS:
+                            if runs < MAX_ENGINE_RUNS and not _ABORT_EVENT.is_set():
+                                try:
+                                    with open(aux_path, "rb") as f:
+                                        post_bib_aux_sha = hashlib.sha256(f.read()).hexdigest()
+                                except OSError:
+                                    post_bib_aux_sha = ""
                                 continue
+            elif post_bib_aux_sha is not None:
+                prev_aux_sha = post_bib_aux_sha
+                post_bib_aux_sha = None
+                if runs < MAX_ENGINE_RUNS:
+                    try:
+                        with open(aux_path, "rb") as f:
+                            next_aux_sha = hashlib.sha256(f.read()).hexdigest()
+                    except OSError:
+                        next_aux_sha = ""
+                    if next_aux_sha != prev_aux_sha:
+                        continue
             if runs >= MAX_ENGINE_RUNS or not RERUN_RE.search(log_now):
                 break
 
@@ -1713,7 +1949,7 @@ def _op_compile_locked(
         and not steps[-1].get("timedOut")
     )
     produced = newly_produced or up_to_date_reuse
-    pdf_unchanged = bool(up_to_date_reuse or (known_pdf_sha and after_sha256 == known_pdf_sha))
+    pdf_unchanged = bool(produced and known_pdf_sha and after_sha256 and after_sha256 == known_pdf_sha)
 
     synctex_gz_b64 = None
     if os.path.isfile(synctex_path):

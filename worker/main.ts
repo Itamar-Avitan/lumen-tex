@@ -1177,11 +1177,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
 
         const hasPdf = Boolean(result.pdfBytes && result.pdfBytes.length > 0)
-        if (result.pdfUnchanged && result.produced && build.pdf) {
+        const existingPdfSha =
+          build.pdf?.sha256 ?? (build.pdf ? createHash('sha256').update(build.pdf.bytes).digest('hex') : null)
+        const verifiedUnchanged = Boolean(
+          result.pdfUnchanged &&
+            result.produced &&
+            build.pdf &&
+            existingPdfSha &&
+            result.pdfSha256 &&
+            result.pdfSha256 === existingPdfSha
+        )
+        if (verifiedUnchanged && build.pdf) {
           build.pdf.mtime = result.pdfMtime
           build.pdf.sources = sources
           if (result.inputsDigest) build.pdf.inputs = result.inputsDigest
-          if (result.pdfSha256) build.pdf.sha256 = result.pdfSha256
+          build.pdf.sha256 = existingPdfSha!
         } else {
           const pdfChanged =
             hasPdf &&

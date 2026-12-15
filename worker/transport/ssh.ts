@@ -395,7 +395,12 @@ export class SshTransport implements CompileTransport {
 
   private async processCompileResponse(
     res: Record<string, unknown>,
-    { ctx, engine, shellEscape }: { ctx: TransportContext; engine: EngineName; shellEscape: boolean }
+    {
+      ctx,
+      engine,
+      shellEscape,
+      knownPdfSha256
+    }: { ctx: TransportContext; engine: EngineName; shellEscape: boolean; knownPdfSha256?: string | null }
   ): Promise<CompileDocumentResult & { remotePaths: RemotePathOpts }> {
     const mapOpts: RemotePathOpts = {
       rootDir: ctx.rootDir,
@@ -453,16 +458,18 @@ export class SshTransport implements CompileTransport {
     }
 
     const errorCount = issues.filter((issue) => issue.severity === 'error').length
-    const pdfUnchanged = Boolean(res.pdfUnchanged)
     const pdfBytes = res.pdfB64 ? Buffer.from(String(res.pdfB64), 'base64') : null
     const synctexGzBytes = res.synctexGzB64 ? Buffer.from(String(res.synctexGzB64), 'base64') : null
+    const pdfSha256 =
+      (typeof res.pdfSha256 === 'string' ? res.pdfSha256 : null) ??
+      (pdfBytes ? sha256Hex(pdfBytes) : null)
+    const pdfUnchanged = Boolean(
+      res.pdfUnchanged && knownPdfSha256 && pdfSha256 && pdfSha256 === knownPdfSha256
+    )
     let produced = Boolean(res.produced && (pdfUnchanged || (pdfBytes && pdfBytes.length > 0)))
     if (errorCount > 0 && res.newlyProduced === false) {
       produced = false
     }
-    const pdfSha256 =
-      (typeof res.pdfSha256 === 'string' ? res.pdfSha256 : null) ??
-      (pdfBytes ? sha256Hex(pdfBytes) : null)
 
     return {
       ok: produced && errorCount === 0,
@@ -533,7 +540,7 @@ export class SshTransport implements CompileTransport {
       timeoutMs: 240_000,
       workspace: ctx.workspace
     })
-    const processed = await this.processCompileResponse(res, { ctx, engine, shellEscape })
+    const processed = await this.processCompileResponse(res, { ctx, engine, shellEscape, knownPdfSha256 })
 
     if (precompilePreamble && res.usedPreamble && res.preambleFresh) {
       const errors = processed.issues.filter((issue) => issue.severity === 'error').length
@@ -543,7 +550,12 @@ export class SshTransport implements CompileTransport {
           { ...payload, disablePreamble: true },
           { signal, timeoutMs: 240_000, workspace: ctx.workspace }
         )
-        const plainProcessed = await this.processCompileResponse(plainRes, { ctx, engine, shellEscape })
+        const plainProcessed = await this.processCompileResponse(plainRes, {
+          ctx,
+          engine,
+          shellEscape,
+          knownPdfSha256
+        })
         const plainErrors = plainProcessed.issues.filter((issue) => issue.severity === 'error').length
         if (plainErrors < errors) {
           if (typeof res.preambleKey === 'string' && typeof res.outDir === 'string') {

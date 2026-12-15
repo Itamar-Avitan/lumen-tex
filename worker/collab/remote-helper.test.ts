@@ -459,6 +459,7 @@ test('remote-helper.py direct-mode BibTeX refreshes .bbl on .bib edit and prepar
 
   await fs.writeFile(path.join(ws, 'macros.tex'), '\\newcommand{\\foo}{v1}\n')
   await fs.writeFile(path.join(ws, 'refs.bib'), '@article{k1, title={Initial}}\n')
+  await fs.writeFile(path.join(ws, 'plain.bst'), '% local plain bst fixture\n')
   await fs.writeFile(
     path.join(ws, 'main.tex'),
     '\\documentclass{article}\n\\input{macros.tex}\n\\begin{document}\n\\cite{k1}\n\\bibliography{refs}\n\\end{document}\n'
@@ -815,4 +816,305 @@ test('remote-helper.py compile.lock serializes shared outDir+mainBase and review
   const conflictCount = [wA, wB].filter((w) => (w.conflicts as string[]).includes('.lumen-review/threads/t_race.json')).length
   assert.equal(okCount, 1)
   assert.equal(conflictCount, 1)
+})
+
+test('remote-helper.py Round 3 regressions: preamble latexmk -g, stale-viewer pdfUnchanged, dual staging+output lock, child-aux bibdata, and unresolved bib/bst', async () => {
+  const ws = path.join(tmp, 'r3-remote-ws')
+  const binDir = path.join(tmp, 'r3-remote-bin')
+  const fakeHome = path.join(tmp, 'r3-remote-home')
+  await fs.mkdir(ws, { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(fakeHome, { recursive: true })
+
+  // 1. Remote latexmk + precompilePreamble: editing macros.tex forces -g and rebuilds PDF; stale knownPdfSha256 returns pdfUnchanged=false + pdfB64
+  const fakeKpse = path.join(binDir, 'kpsewhich')
+  await fs.writeFile(fakeKpse, '#!/bin/sh\necho /usr/share/texmf/mylatexformat.ltx\n', { mode: 0o755 })
+  const fakePdflatex = path.join(binDir, 'pdflatex')
+  await fs.writeFile(
+    fakePdflatex,
+    [
+      '#!/bin/sh',
+      'job=""; out="."',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -jobname=*) job="${a#-jobname=}" ;;',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '  esac',
+      'done',
+      'echo "fmt" > "${out}/${job}.fmt"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const fakeLatexmk = path.join(binDir, 'latexmk')
+  await fs.writeFile(
+    fakeLatexmk,
+    [
+      '#!/bin/sh',
+      'out="."; has_g=0',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -outdir=*) out="${a#-outdir=}" ;;',
+      '    -g) has_g=1 ;;',
+      '  esac',
+      'done',
+      'if [ "$has_g" = "1" ] || [ ! -f "${out}/main.pdf" ]; then',
+      '  printf "%%PDF-1.4\\n%s\\n" "$(cat macros.tex)" > "${out}/main.pdf"',
+      '  echo "Output written on main.pdf." > "${out}/main.log"',
+      'else',
+      '  echo "Latexmk: All targets are up-to-date" > "${out}/main.log"',
+      'fi',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  await fs.writeFile(path.join(ws, 'macros.tex'), 'RVONE\n')
+  await fs.writeFile(
+    path.join(ws, 'main.tex'),
+    '\\documentclass{article}\n\\input{macros}\n\\begin{document}\nHi\n\\end{document}\n'
+  )
+  const env = { ...process.env, HOME: fakeHome }
+
+  const r1 = runHelper<{
+    ok: boolean
+    produced: boolean
+    pdfUnchanged: boolean
+    pdfSha256: string | null
+    pdfB64: string | null
+    preambleKey: string | null
+  }>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: true,
+      precompilePreamble: true,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(r1.ok, true)
+  assert.equal(r1.produced, true)
+  assert.equal(r1.pdfUnchanged, false)
+  assert.ok(r1.pdfB64)
+  assert.match(Buffer.from(r1.pdfB64!, 'base64').toString('utf8'), /RVONE/)
+
+  // Stale viewer (wrong knownPdfSha256) on no-op reuse MUST return pdfUnchanged=false AND ship pdfB64
+  const rStale = runHelper<typeof r1>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: true,
+      precompilePreamble: true,
+      knownPdfSha256: 'a'.repeat(64),
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(rStale.produced, true)
+  assert.equal(rStale.pdfUnchanged, false)
+  assert.ok(rStale.pdfB64)
+  assert.equal(rStale.pdfSha256, r1.pdfSha256)
+
+  // Missing knownPdfSha256 (fresh viewer) on no-op reuse MUST ALSO return pdfUnchanged=false AND ship pdfB64
+  const rNullKnown = runHelper<typeof r1>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: true,
+      precompilePreamble: true,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(rNullKnown.produced, true)
+  assert.equal(rNullKnown.pdfUnchanged, false)
+  assert.ok(rNullKnown.pdfB64)
+
+  // Matching knownPdfSha256 on no-op reuse skips transfer and sets pdfUnchanged=true
+  const rSame = runHelper<typeof r1>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: true,
+      precompilePreamble: true,
+      knownPdfSha256: r1.pdfSha256,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(rSame.produced, true)
+  assert.equal(rSame.pdfUnchanged, true)
+  assert.equal(rSame.pdfB64, null)
+
+  // Edit macros.tex -> new preamble formatName -> compile_meta_key changes -> latexmk runs with -g -> PDF updates to RVTWO
+  await fs.writeFile(path.join(ws, 'macros.tex'), 'RVTWO\n')
+  const r2 = runHelper<typeof r1>(
+    {
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: true,
+      precompilePreamble: true,
+      knownPdfSha256: r1.pdfSha256,
+      extraTexBinDir: binDir
+    },
+    env
+  )
+  assert.equal(r2.produced, true)
+  assert.equal(r2.pdfUnchanged, false)
+  assert.notEqual(r2.preambleKey, r1.preambleKey)
+  assert.match(Buffer.from(r2.pdfB64!, 'base64').toString('utf8'), /RVTWO/)
+
+  // 2. Dual lock: same main.tex compiling concurrently into TWO different outDirRels with differing overlays serializes cleanly
+  const dualBin = path.join(tmp, 'r3-dual-bin')
+  await fs.mkdir(dualBin, { recursive: true })
+  const dualTrace = path.join(tmp, 'r3-dual-trace.log')
+  const dualPdf = path.join(dualBin, 'pdflatex')
+  await fs.writeFile(
+    dualPdf,
+    [
+      '#!/bin/sh',
+      `echo "ENTER $$" >> ${JSON.stringify(dualTrace)}`,
+      'out="."',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '  esac',
+      'done',
+      'sleep 0.2',
+      'body=$(cat main.tex)',
+      'printf "%%PDF-1.4\\n%s\\n" "$body" > "${out}/main.pdf"',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      `echo "EXIT $$" >> ${JSON.stringify(dualTrace)}`,
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  const spawnHelperAsync = (req: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      const child = spawn('python3', ['-B', helperPath], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, HOME: fakeHome, PYTHONDONTWRITEBYTECODE: '1' }
+      })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (c: Buffer) => {
+        stdout += c.toString('utf8')
+      })
+      child.stderr.on('data', (c: Buffer) => {
+        stderr += c.toString('utf8')
+      })
+      child.on('error', reject)
+      child.on('close', (code) => {
+        if (code !== 0) return reject(new Error(`exit ${code}: ${stderr}`))
+        resolve(JSON.parse(stdout.trim()) as Record<string, unknown>)
+      })
+      child.stdin.end(JSON.stringify(req))
+    })
+
+  const [dA, dB] = await Promise.all([
+    spawnHelperAsync({
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      outDirRel: 'out-a',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: false,
+      extraTexBinDir: dualBin,
+      overlays: [{ rel: 'main.tex', contentB64: Buffer.from('OVERLAY_ALPHA', 'utf8').toString('base64') }]
+    }),
+    spawnHelperAsync({
+      op: 'compile',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      outDirRel: 'out-b',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: false,
+      extraTexBinDir: dualBin,
+      overlays: [{ rel: 'main.tex', contentB64: Buffer.from('OVERLAY_BETA', 'utf8').toString('base64') }]
+    })
+  ])
+  assert.equal(dA.ok, true)
+  assert.equal(dB.ok, true)
+  assert.match(Buffer.from(String(dA.pdfB64), 'base64').toString('utf8'), /OVERLAY_ALPHA/)
+  assert.match(Buffer.from(String(dB.pdfB64), 'base64').toString('utf8'), /OVERLAY_BETA/)
+  const dualLines = (await fs.readFile(dualTrace, 'utf8')).trim().split('\n')
+  assert.equal(dualLines.length, 4)
+  assert.ok(dualLines[0].startsWith('ENTER '))
+  assert.ok(dualLines[1].startsWith('EXIT '))
+  assert.ok(dualLines[2].startsWith('ENTER '))
+  assert.ok(dualLines[3].startsWith('EXIT '))
+
+  // 3. Remote child-aux \bibdata dispatch + unresolved required .bib/.bst returns None (conservatively reruns bibtex)
+  const childWs = path.join(tmp, 'r3-child-bib-ws')
+  const childBin = path.join(tmp, 'r3-child-bib-bin')
+  await fs.mkdir(path.join(childWs, 'sections'), { recursive: true })
+  await fs.mkdir(childBin, { recursive: true })
+  await fs.writeFile(path.join(childWs, 'main.tex'), '\\documentclass{article}\\begin{document}\\include{sections/ch1}\\end{document}\n')
+  await fs.writeFile(path.join(childWs, 'sections', 'ch1.tex'), 'Hi \\cite{c1}\n')
+  await fs.writeFile(path.join(childWs, 'refs.bib'), '@article{c1, title={ChildBib}}\n')
+
+  const childPdf = path.join(childBin, 'pdflatex')
+  await fs.writeFile(
+    childPdf,
+    [
+      '#!/bin/sh',
+      'out="."',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '  esac',
+      'done',
+      'mkdir -p "${out}/sections"',
+      'printf "%s\\n" "\\relax" "\\@input{sections/ch1.aux}" > "${out}/main.aux"',
+      'printf "%s\\n" "\\bibdata{refs}" "\\citation{c1}" "\\bibstyle{external_missing_bst}" > "${out}/sections/ch1.aux"',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      'printf "%%PDF-1.4\\n1\\n" > "${out}/main.pdf"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const childBib = path.join(childBin, 'bibtex')
+  await fs.writeFile(childBib, '#!/bin/sh\necho "child-bbl" > main.bbl\nexit 0\n', { mode: 0o755 })
+
+  const cb1 = runHelper<{ ok: boolean; steps: Array<{ tool: string; code: number }> }>(
+    {
+      op: 'compile',
+      workspaceRoot: childWs,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: false,
+      extraTexBinDir: childBin
+    },
+    env
+  )
+  // Unresolved external_missing_bst must conservatively rerun bibtex on second compile too
+  const cb2 = runHelper<typeof cb1>(
+    {
+      op: 'compile',
+      workspaceRoot: childWs,
+      mainTexRel: 'main.tex',
+      engine: 'pdflatex',
+      useLatexmk: false,
+      precompilePreamble: false,
+      extraTexBinDir: childBin
+    },
+    env
+  )
+  assert.equal(cb1.steps.filter((s) => s.tool === 'bibtex').length, 1)
+  assert.equal(cb2.steps.filter((s) => s.tool === 'bibtex').length, 1)
 })

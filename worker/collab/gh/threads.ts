@@ -296,6 +296,7 @@ export async function syncPrThreads({
   threads: ReviewThread[]
   suggestions: ReviewSuggestion[]
   rawNodes?: GraphqlReviewThreadNode[]
+  complete?: boolean
   message?: string
   unauthorized?: boolean
   retryAfterSec?: number
@@ -445,6 +446,7 @@ export async function syncPrThreads({
   let headRefOid: string | null = null
   let prUpdatedAt: string | null = null
   let prState: 'OPEN' | 'CLOSED' | 'MERGED' | undefined
+  let threadsPaginationComplete = true
 
   for (let page = 0; page < MAX_GRAPHQL_PAGES; page += 1) {
     const fields: Record<string, string> = {
@@ -508,11 +510,18 @@ export async function syncPrThreads({
     prState = prData.state
     const rt = prData.reviewThreads
     if (rt?.nodes) allNodes.push(...rt.nodes)
-    if (!rt?.pageInfo?.hasNextPage || !rt.pageInfo.endCursor) break
-    cursor = rt.pageInfo.endCursor
+    const hasNext = Boolean(rt?.pageInfo?.hasNextPage)
+    const endCursor = rt?.pageInfo?.endCursor ?? null
+    if (!hasNext) break
+    if (!endCursor || page + 1 >= MAX_GRAPHQL_PAGES) {
+      threadsPaginationComplete = false
+      break
+    }
+    cursor = endCursor
   }
 
   // Paginate remaining comments on threads that have > 50 comments
+  let commentsPaginationComplete = true
   for (const node of allNodes) {
     const commentConn = node.comments as {
       pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }
@@ -520,7 +529,11 @@ export async function syncPrThreads({
     }
     let cPageInfo = commentConn?.pageInfo
     let commentPages = 0
-    while (cPageInfo?.hasNextPage && cPageInfo.endCursor && commentPages < MAX_GRAPHQL_PAGES) {
+    while (cPageInfo?.hasNextPage) {
+      if (!cPageInfo.endCursor || commentPages >= MAX_GRAPHQL_PAGES) {
+        commentsPaginationComplete = false
+        break
+      }
       commentPages += 1
       const cRes = await runGh<{
         data?: {
@@ -721,6 +734,7 @@ export async function syncPrThreads({
     prState,
     threads,
     suggestions,
-    rawNodes: allNodes
+    rawNodes: allNodes,
+    complete: threadsPaginationComplete && commentsPaginationComplete
   }
 }

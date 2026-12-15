@@ -319,6 +319,7 @@ export class LocalTransport implements CompileTransport {
     trustProjectLatexmkrc = false,
     precompilePreamble = true,
     forceRebuild = false,
+    knownPdfSha256,
     overlays = new Map<string, string>(),
     virtualOverlays,
     outSetting = '',
@@ -350,6 +351,7 @@ export class LocalTransport implements CompileTransport {
       shellEscape,
       trustProjectLatexmkrc,
       forceRebuild,
+      knownPdfSha256,
       preambleCache: precompilePreamble ? this.preambleCache : null,
       signal
     })

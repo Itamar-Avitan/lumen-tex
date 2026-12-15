@@ -197,6 +197,7 @@ export interface PublishInputItem {
   kind: 'thread' | 'suggestion'
   thread?: ReviewThread
   suggestion?: ReviewSuggestion
+  opId?: string
 }
 
 export interface PublishItemResult {
@@ -204,6 +205,8 @@ export interface PublishItemResult {
   fidelity: 'line' | 'file' | 'conversation' | 'queued-needs-push' | 'failed'
   url?: string
   message?: string
+  status?: number
+  retryAfterSec?: number
   linkedHome?: {
     kind: 'github'
     host: string
@@ -356,9 +359,15 @@ export async function publishItemsToPr({
       }
     }
 
+    const opId =
+      item.opId && /^[a-zA-Z0-9_-]{8,64}$/.test(item.opId)
+        ? item.opId
+        : randomUUID().replace(/-/g, '').slice(0, 20)
+
     if (needsPush) {
       if (enqueueOnFailure) {
         await enqueueOutboxItem(orca, safeHost, o, r, n, {
+          opId,
           kind: 'publish',
           state: 'needs-push',
           itemId: id,
@@ -370,7 +379,6 @@ export async function publishItemsToPr({
       continue
     }
 
-    const opId = randomUUID().replace(/-/g, '').slice(0, 20)
     const marker = `<!-- lumen-tex:item=${id} op=${opId} -->`
     const fidelity = selectPublishFidelity(repoPath, targetLine, targetLine, commentableByFile, filesInPr)
 
@@ -428,45 +436,18 @@ export async function publishItemsToPr({
     }
   }
 
-  // Send line/file review comments
+  // Send line/file review comments (bounded to 30 per PR review)
+  const MAX_DIRECT_REVIEW_BATCH = 30
   if (preparedReviewComments.length > 0) {
     if (mode === 'review') {
-      const commentsPayload = preparedReviewComments.map((c) =>
-        c.fidelity === 'line'
-          ? { path: c.repoPath, line: c.endLine, side: 'RIGHT', body: c.body }
-          : { path: c.repoPath, subject_type: 'file', body: c.body }
-      )
-      const res = await runGh<{ html_url?: string; id?: number }>(`repos/${o}/${r}/pulls/${n}/reviews`, {
-        host: safeHost,
-        method: 'POST',
-        runner,
-        ghPath,
-        backend,
-        stdinJson: {
-          commit_id: headOid,
-          event: 'COMMENT',
-          body: `Review from Lumen TeX (${preparedReviewComments.length} comment${preparedReviewComments.length === 1 ? '' : 's'})`,
-          comments: commentsPayload
-        }
-      })
-
-      if (res.ok) {
-        for (const c of preparedReviewComments) {
-          results.push({
-            itemId: c.itemId,
-            fidelity: c.fidelity,
-            url: res.data?.html_url,
-            linkedHome: { kind: 'github', host: safeHost, owner: o, repo: r, pr: n }
-          })
-        }
-      } else if (res.status === 422 && allowDowngrade) {
-        // Automatic downgrade to file-level once
-        const downgradedPayload = preparedReviewComments.map((c) => ({
-          path: c.repoPath,
-          subject_type: 'file',
-          body: c.fidelity === 'line' ? `> L${c.endLine}: ${c.quotedExcerpt}\n\n${c.body}` : c.body
-        }))
-        const retryRes = await runGh<{ html_url?: string }>(`repos/${o}/${r}/pulls/${n}/reviews`, {
+      for (let offset = 0; offset < preparedReviewComments.length; offset += MAX_DIRECT_REVIEW_BATCH) {
+        const chunk = preparedReviewComments.slice(offset, offset + MAX_DIRECT_REVIEW_BATCH)
+        const commentsPayload = chunk.map((c) =>
+          c.fidelity === 'line'
+            ? { path: c.repoPath, line: c.endLine, side: 'RIGHT', body: c.body }
+            : { path: c.repoPath, subject_type: 'file', body: c.body }
+        )
+        const res = await runGh<{ html_url?: string; id?: number }>(`repos/${o}/${r}/pulls/${n}/reviews`, {
           host: safeHost,
           method: 'POST',
           runner,
@@ -475,49 +456,88 @@ export async function publishItemsToPr({
           stdinJson: {
             commit_id: headOid,
             event: 'COMMENT',
-            body: `Review from Lumen TeX (${preparedReviewComments.length} comments)`,
-            comments: downgradedPayload
+            body: `Review from Lumen TeX (${chunk.length} comment${chunk.length === 1 ? '' : 's'})`,
+            comments: commentsPayload
           }
         })
-        if (retryRes.ok) {
-          for (const c of preparedReviewComments) {
+
+        if (res.ok) {
+          for (const c of chunk) {
             results.push({
               itemId: c.itemId,
-              fidelity: 'file',
-              url: retryRes.data?.html_url,
+              fidelity: c.fidelity,
+              url: res.data?.html_url,
               linkedHome: { kind: 'github', host: safeHost, owner: o, repo: r, pr: n }
             })
           }
-        } else {
-          for (const c of preparedReviewComments) {
-            results.push({ itemId: c.itemId, fidelity: 'failed', message: retryRes.error || 'Publish failed' })
-          }
-        }
-      } else {
-        if (enqueueOnFailure) {
-          await enqueueOutboxItems(
-            orca,
-            safeHost,
-            o,
-            r,
-            n,
-            preparedReviewComments.map((c) => ({
-              opId: c.opId,
-              kind: 'publish' as const,
-              state: res.networkError || res.retryAfterSec ? ('pending' as const) : ('failed' as const),
-              itemId: c.itemId,
-              summary: `Publish ${c.itemId}`,
-              lastError: redact(res.error || `HTTP ${res.status}`),
-              payload: { comment: c, headOid }
-            }))
-          )
-        }
-        for (const c of preparedReviewComments) {
-          results.push({
-            itemId: c.itemId,
-            fidelity: 'failed',
-            message: redact(res.error || `HTTP ${res.status}`)
+        } else if (res.status === 422 && allowDowngrade) {
+          // Automatic downgrade to file-level once
+          const downgradedPayload = chunk.map((c) => ({
+            path: c.repoPath,
+            subject_type: 'file',
+            body: c.fidelity === 'line' ? `> L${c.endLine}: ${c.quotedExcerpt}\n\n${c.body}` : c.body
+          }))
+          const retryRes = await runGh<{ html_url?: string }>(`repos/${o}/${r}/pulls/${n}/reviews`, {
+            host: safeHost,
+            method: 'POST',
+            runner,
+            ghPath,
+            backend,
+            stdinJson: {
+              commit_id: headOid,
+              event: 'COMMENT',
+              body: `Review from Lumen TeX (${chunk.length} comments)`,
+              comments: downgradedPayload
+            }
           })
+          if (retryRes.ok) {
+            for (const c of chunk) {
+              results.push({
+                itemId: c.itemId,
+                fidelity: 'file',
+                url: retryRes.data?.html_url,
+                linkedHome: { kind: 'github', host: safeHost, owner: o, repo: r, pr: n }
+              })
+            }
+          } else {
+            for (const c of chunk) {
+              results.push({
+                itemId: c.itemId,
+                fidelity: 'failed',
+                message: retryRes.error || 'Publish failed',
+                status: retryRes.status,
+                retryAfterSec: retryRes.retryAfterSec
+              })
+            }
+          }
+        } else {
+          if (enqueueOnFailure) {
+            await enqueueOutboxItems(
+              orca,
+              safeHost,
+              o,
+              r,
+              n,
+              chunk.map((c) => ({
+                opId: c.opId,
+                kind: 'publish' as const,
+                state: res.networkError || res.retryAfterSec ? ('pending' as const) : ('failed' as const),
+                itemId: c.itemId,
+                summary: `Publish ${c.itemId}`,
+                lastError: redact(res.error || `HTTP ${res.status}`),
+                payload: { comment: c, headOid }
+              }))
+            )
+          }
+          for (const c of chunk) {
+            results.push({
+              itemId: c.itemId,
+              fidelity: 'failed',
+              message: redact(res.error || `HTTP ${res.status}`),
+              status: res.status,
+              retryAfterSec: res.retryAfterSec
+            })
+          }
         }
       }
     } else {
@@ -552,7 +572,13 @@ export async function publishItemsToPr({
             }
           })
         } else {
-          results.push({ itemId: c.itemId, fidelity: 'failed', message: redact(res.error || `HTTP ${res.status}`) })
+          results.push({
+            itemId: c.itemId,
+            fidelity: 'failed',
+            message: redact(res.error || `HTTP ${res.status}`),
+            status: res.status,
+            retryAfterSec: res.retryAfterSec
+          })
         }
       }
     }
@@ -576,7 +602,13 @@ export async function publishItemsToPr({
         linkedHome: { kind: 'github', host: safeHost, owner: o, repo: r, pr: n }
       })
     } else {
-      results.push({ itemId: c.itemId, fidelity: 'failed', message: redact(res.error || `HTTP ${res.status}`) })
+      results.push({
+        itemId: c.itemId,
+        fidelity: 'failed',
+        message: redact(res.error || `HTTP ${res.status}`),
+        status: res.status,
+        retryAfterSec: res.retryAfterSec
+      })
     }
   }
 
@@ -699,14 +731,19 @@ export async function flushOutbox({
         }
         return { entries: toPublicOutboxEntries(list), flushed: 0 }
       }
-      if (!synced.ok || !synced.rawNodes) {
-        return failClosedIdempotency(synced.message || 'Idempotency check failed; will retry')
+      if (!synced.ok || !synced.rawNodes || synced.complete === false) {
+        return failClosedIdempotency(
+          synced.complete === false
+            ? 'PR review thread pagination limit reached; skipping automatic retry to prevent duplicates'
+            : synced.message || 'Idempotency check failed; will retry'
+        )
       }
       collectOpIdsFromNodes(synced.rawNodes, seenOpIds)
     }
 
     if (anyEligibleNeedsIssueComments) {
       const MAX_ISSUE_COMMENT_PAGES = 20
+      let issueCommentsComplete = false
       for (let page = 1; page <= MAX_ISSUE_COMMENT_PAGES; page += 1) {
         const icRes = await runGh<Array<{ id?: number; body?: string }>>(
           `repos/${o}/${r}/issues/${n}/comments?per_page=100&page=${page}`,
@@ -727,7 +764,15 @@ export async function flushOutbox({
           const m = extractLumenMarker(comment.body ?? '')
           if (m.opId) seenOpIds.add(m.opId)
         }
-        if (icRes.data.length < 100) break
+        if (icRes.data.length < 100) {
+          issueCommentsComplete = true
+          break
+        }
+      }
+      if (!issueCommentsComplete) {
+        return failClosedIdempotency(
+          'PR issue-comment pagination limit reached; skipping automatic retry to prevent duplicates'
+        )
       }
     }
 
@@ -925,7 +970,7 @@ export async function flushOutbox({
             prNumber: n,
             headOid: commitId,
             projectRelToTop,
-            items: [rawItem],
+            items: [{ ...rawItem, opId: entry.opId }],
             mode: (entry.payload.mode as 'review' | 'individual') === 'individual' ? 'individual' : 'review',
             allowDowngrade: true,
             runner,
@@ -943,8 +988,12 @@ export async function flushOutbox({
             remaining.push(entry)
             continue
           }
-          entry.state = 'failed'
-          entry.lastError = redact(r0?.message || 'Publish failed after push')
+          await applyFailure(
+            entry,
+            r0?.status ?? 500,
+            r0?.message || 'Publish failed after push',
+            r0?.retryAfterSec
+          )
           remaining.push(entry)
           continue
         }

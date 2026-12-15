@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
 import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import * as os from 'node:os'
 import * as path from 'node:path'
+import { promisify } from 'node:util'
 import type { Issue, Requirement } from '../../src/protocol'
 import type { BuildStep } from '../transport/index'
 import { latexmkRcArgs } from './latexmkrc'
@@ -41,6 +44,9 @@ async function exists(file: string): Promise<boolean> {
   }
 }
 
+const execFileAsync = promisify(execFile)
+const MAX_BIB_HASH_BYTES = 32 * 1024 * 1024
+
 export interface CompileOptions {
   root: string
   engine: 'pdflatex' | 'xelatex' | 'lualatex'
@@ -53,6 +59,7 @@ export interface CompileOptions {
   shellEscape: boolean
   trustProjectLatexmkrc?: boolean
   forceRebuild?: boolean
+  knownPdfSha256?: string | null
   preambleCache?: PreambleCache | null
   signal?: AbortSignal
 }
@@ -120,27 +127,77 @@ export function buildLatexmkArgs({
   return args
 }
 
+async function resolveViaKpsewhich(
+  kpsewhich: string | null | undefined,
+  format: 'bib' | 'bst' | 'tex',
+  cleanRel: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv
+): Promise<string | null> {
+  if (!kpsewhich) return null
+  try {
+    const { stdout } = await execFileAsync(kpsewhich, [`-format=${format}`, '--', cleanRel], {
+      cwd,
+      env,
+      timeout: 5000,
+      maxBuffer: 256 * 1024
+    })
+    const resolved = stdout.trim().split(/\r?\n/)[0]?.trim()
+    if (!resolved) return null
+    if (path.basename(resolved) !== path.basename(cleanRel)) return null
+    const st = await stat(resolved).catch(() => null)
+    if (!st || !st.isFile() || st.size > MAX_BIB_HASH_BYTES) return null
+    return resolved
+  } catch {
+    return null
+  }
+}
+
 async function hashSearchFile(
   name: string,
-  searchRoots: string[]
+  searchRoots: string[],
+  opts: {
+    required: boolean
+    kpsewhich?: string | null
+    kpseFormat?: 'bib' | 'bst' | 'tex' | null
+    cwd?: string
+    env?: NodeJS.ProcessEnv
+  }
 ): Promise<{ cleanRel: string; digest: string } | null> {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(name)) return null
   const segs = relativeSegments(name)
   if (!segs || segs.length === 0) return null
   const cleanRel = segs.join('/')
-  let foundDigest = 'missing'
   for (const root of searchRoots) {
     const rootResolved = path.resolve(root)
     const abs = path.resolve(rootResolved, cleanRel)
     if (!isInside(rootResolved, abs)) continue
     const st = await stat(abs).catch(() => null)
     if (!st || !st.isFile()) continue
+    if (st.size > MAX_BIB_HASH_BYTES) return null
     const buf = await readFile(abs).catch(() => null)
     if (!buf) return null
-    foundDigest = createHash('sha256').update(buf).digest('hex')
-    break
+    return { cleanRel, digest: createHash('sha256').update(buf).digest('hex') }
   }
-  return { cleanRel, digest: foundDigest }
+  if (opts.kpsewhich && opts.kpseFormat && opts.cwd && opts.env) {
+    const resolved = await resolveViaKpsewhich(opts.kpsewhich, opts.kpseFormat, cleanRel, opts.cwd, opts.env)
+    if (resolved) {
+      const buf = await readFile(resolved).catch(() => null)
+      if (!buf) return null
+      return { cleanRel, digest: `kpse:${createHash('sha256').update(buf).digest('hex')}` }
+    }
+  }
+  if (opts.required) return null
+  return { cleanRel, digest: 'absent' }
+}
+
+async function hashOptionalAbsFile(filePath: string, requireReadableIfSet = false): Promise<string | null> {
+  const st = await stat(filePath).catch((err: NodeJS.ErrnoException) => (err?.code === 'ENOENT' ? 'enoent' : null))
+  if (st === 'enoent') return requireReadableIfSet ? null : 'absent'
+  if (!st || !st.isFile() || st.size > MAX_BIB_HASH_BYTES) return null
+  const buf = await readFile(filePath).catch(() => null)
+  if (!buf) return null
+  return createHash('sha256').update(buf).digest('hex')
 }
 
 async function auxTreeHasBibdata(outDir: string, base: string): Promise<boolean> {
@@ -175,6 +232,8 @@ async function auxTreeHasBibdata(outDir: string, base: string): Promise<boolean>
 async function computeBibFingerprint({
   bibTool,
   bibToolCmd,
+  kpsewhichCmd,
+  env,
   dir,
   outDir,
   overlayDir,
@@ -182,6 +241,8 @@ async function computeBibFingerprint({
 }: {
   bibTool: 'bibtex' | 'biber'
   bibToolCmd: string | null
+  kpsewhichCmd?: string | null
+  env: NodeJS.ProcessEnv
   dir: string
   outDir: string
   overlayDir?: string
@@ -198,8 +259,15 @@ async function computeBibFingerprint({
     .update('\0')
     .update(`${toolStat.size}:${toolStat.mtimeMs}`)
     .update('\0')
+    .update(env.BIBINPUTS ?? '')
+    .update('\0')
+    .update(env.BSTINPUTS ?? '')
+    .update('\0')
+    .update(env.TEXINPUTS ?? '')
+    .update('\0')
   const bibNames = new Set<string>()
-  const styleNames = new Set<string>()
+  const requiredStyleNames = new Set<string>()
+  const optionalStyleNames = new Set<string>()
 
   if (bibTool === 'biber') {
     const bcfBuf = await readFile(path.join(outDir, `${base}.bcf`)).catch(() => null)
@@ -213,38 +281,63 @@ async function computeBibFingerprint({
       const name = m[1].trim()
       if (name) bibNames.add(name)
     }
+    if (bibNames.size === 0) return null
     for (const m of bcfText.matchAll(/<bcf:bibstyle\b[^>]*>([^<]+)<\/bcf:bibstyle>/gi)) {
       const style = m[1].trim()
       if (style) {
-        styleNames.add(style.endsWith('.bbx') ? style : `${style}.bbx`)
-        styleNames.add(style.endsWith('.dbx') ? style : `${style}.dbx`)
+        requiredStyleNames.add(style.endsWith('.bbx') ? style : `${style}.bbx`)
+        optionalStyleNames.add(style.endsWith('.dbx') ? style : `${style}.dbx`)
       }
     }
     for (const m of bcfText.matchAll(/<bcf:citestyle\b[^>]*>([^<]+)<\/bcf:citestyle>/gi)) {
       const style = m[1].trim()
       if (style) {
-        styleNames.add(style.endsWith('.cbx') ? style : `${style}.cbx`)
-        styleNames.add(style.endsWith('.dbx') ? style : `${style}.dbx`)
+        requiredStyleNames.add(style.endsWith('.cbx') ? style : `${style}.cbx`)
+        optionalStyleNames.add(style.endsWith('.dbx') ? style : `${style}.dbx`)
       }
     }
-    for (const m of bcfText.matchAll(/<bcf:key>\s*(bibstyle|citestyle)\s*<\/bcf:key>\s*<bcf:value>\s*([^<]+?)\s*<\/bcf:value>/gi)) {
+    for (const m of bcfText.matchAll(/<bcf:key>\s*(bibstyle|citestyle|datamodel)\s*<\/bcf:key>\s*<bcf:value>\s*([^<]+?)\s*<\/bcf:value>/gi)) {
       const kind = m[1].toLowerCase()
       const style = m[2].trim()
       if (style) {
-        styleNames.add(
-          kind === 'bibstyle'
-            ? style.endsWith('.bbx')
-              ? style
-              : `${style}.bbx`
-            : style.endsWith('.cbx')
-              ? style
-              : `${style}.cbx`
-        )
-        styleNames.add(style.endsWith('.dbx') ? style : `${style}.dbx`)
+        if (kind === 'datamodel') {
+          requiredStyleNames.add(style.endsWith('.dbx') ? style : `${style}.dbx`)
+        } else {
+          requiredStyleNames.add(
+            kind === 'bibstyle'
+              ? style.endsWith('.bbx')
+                ? style
+                : `${style}.bbx`
+              : style.endsWith('.cbx')
+                ? style
+                : `${style}.cbx`
+          )
+          optionalStyleNames.add(style.endsWith('.dbx') ? style : `${style}.dbx`)
+        }
       }
     }
-    styleNames.add('biber.conf')
-    styleNames.add('biblatex.cfg')
+    optionalStyleNames.add('biber.conf')
+    optionalStyleNames.add('biblatex.cfg')
+
+    // Effective user/environment Biber config inputs
+    const envCfg = (env.BIBER_CONFIG_FILE ?? '').trim()
+    hash.update(`biber_cfg_env:${envCfg}\0`)
+    if (envCfg) {
+      const cfgDigest = await hashOptionalAbsFile(envCfg, true)
+      if (!cfgDigest) return null
+      hash.update(`biber_cfg_env_bytes:${cfgDigest}\0`)
+    }
+    const homeDir = env.HOME || os.homedir()
+    const xdgDir = (env.XDG_CONFIG_HOME || '').trim() || (homeDir ? path.join(homeDir, '.config') : '')
+    const userBiberCfgs = [
+      ...(homeDir ? [path.join(homeDir, '.biber.conf'), path.join(homeDir, 'biber.conf')] : []),
+      ...(xdgDir ? [path.join(xdgDir, 'biber', 'biber.conf')] : [])
+    ]
+    for (const cfgPath of userBiberCfgs) {
+      const cfgDigest = await hashOptionalAbsFile(cfgPath, false)
+      if (!cfgDigest) return null
+      hash.update(`biber_user_cfg:${cfgPath}:${cfgDigest}\0`)
+    }
   } else {
     const outDirResolved = path.resolve(outDir)
     const outDirReal = await realpath(outDirResolved).catch(() => outDirResolved)
@@ -282,25 +375,51 @@ async function computeBibFingerprint({
       }
       for (const m of text.matchAll(/\\bibstyle\{([^}]+)\}/g)) {
         const name = m[1].trim()
-        if (name) styleNames.add(name.endsWith('.bst') ? name : `${name}.bst`)
+        if (name) requiredStyleNames.add(name.endsWith('.bst') ? name : `${name}.bst`)
       }
       for (const m of text.matchAll(/\\@input\{([^}]+)\}/g)) {
         const childRel = m[1].trim()
         if (childRel) queue.push({ rel: childRel, depth: depth + 1 })
       }
     }
+    if (bibNames.size === 0) return null
   }
 
   const searchRoots = [overlayDir, dir].filter((x): x is string => Boolean(x))
   for (const name of [...bibNames].sort()) {
-    const entry = await hashSearchFile(name, searchRoots)
+    const entry = await hashSearchFile(name, searchRoots, {
+      required: true,
+      kpsewhich: kpsewhichCmd,
+      kpseFormat: 'bib',
+      cwd: dir,
+      env
+    })
     if (!entry) return null
     hash.update(`bib:${entry.cleanRel}:${entry.digest}\0`)
   }
-  for (const name of [...styleNames].sort()) {
-    const entry = await hashSearchFile(name, searchRoots)
+  const requiredKpseFmt = bibTool === 'biber' ? 'tex' : 'bst'
+  for (const name of [...requiredStyleNames].sort()) {
+    const entry = await hashSearchFile(name, searchRoots, {
+      required: true,
+      kpsewhich: kpsewhichCmd,
+      kpseFormat: requiredKpseFmt,
+      cwd: dir,
+      env
+    })
     if (!entry) return null
     hash.update(`style:${entry.cleanRel}:${entry.digest}\0`)
+  }
+  for (const name of [...optionalStyleNames].sort()) {
+    if (requiredStyleNames.has(name)) continue
+    const entry = await hashSearchFile(name, searchRoots, {
+      required: false,
+      kpsewhich: kpsewhichCmd,
+      kpseFormat: name === 'biber.conf' ? null : 'tex',
+      cwd: dir,
+      env
+    })
+    if (!entry) return null
+    hash.update(`optstyle:${entry.cleanRel}:${entry.digest}\0`)
   }
 
   return hash.digest('hex')
@@ -408,13 +527,14 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
   const steps: BuildStep[] = []
   let toolError: string | null = null
 
+  const baseHash = createHash('sha256').update(base).digest('hex').slice(0, 12)
   const engineCommand = options.tools[options.engine]
   const missingEngine = engineCommand ? null : options.engine
   if (missingEngine) {
     toolError = `${options.engine} is not installed.`
   } else if (options.useLatexmk && options.tools.latexmk) {
     const rc = latexmkRcArgs({ dir, trustProjectRc: Boolean(options.trustProjectLatexmkrc) })
-    const metaPath = path.join(outDir, '.lumen-compile-meta.json')
+    const metaPath = path.join(outDir, `.lumen-compile-meta-${baseHash}.json`)
     const metaKey = createHash('sha256')
       .update(
         JSON.stringify({
@@ -423,7 +543,8 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
           latexmk: options.tools.latexmk,
           shellEscape: options.shellEscape,
           trustProjectLatexmkrc: Boolean(options.trustProjectLatexmkrc),
-          rc
+          rc,
+          formatName: format?.name ?? null
         })
       )
       .digest('hex')
@@ -452,13 +573,15 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
       maxOutputBytes: 4 * LOG_TAIL_BYTES
     })
     steps.push({ tool: 'latexmk', code: result.code, timedOut: result.timedOut })
-    if (!result.aborted) {
+    if (!result.aborted && !result.timedOut && result.code === 0) {
       await writeFile(metaPath, JSON.stringify({ key: metaKey })).catch(() => {})
     }
     if (result.code !== 0 && !(await exists(logPath))) toolError = result.output.trim().slice(-2000)
   } else {
     let runs = 0
     let bibDone = false
+    let postBibAuxSha: string | null = null
+    const auxPath = path.join(outDir, `${base}.aux`)
     const safeFile = safeTexInputArg(file)
     for (;;) {
       if (options.signal?.aborted) break
@@ -504,10 +627,12 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
             steps.push({ tool: bibTool, code: -1, missing: true })
           } else {
             const bblExists = await exists(path.join(outDir, `${base}.bbl`))
-            const bibMetaPath = path.join(outDir, '.lumen-bib.meta.json')
+            const bibMetaPath = path.join(outDir, `.lumen-bib-meta-${baseHash}.json`)
             const bibFingerprint = await computeBibFingerprint({
               bibTool,
               bibToolCmd: options.tools[bibTool] ?? null,
+              kpsewhichCmd: options.tools.kpsewhich ?? null,
+              env,
               dir,
               outDir,
               overlayDir: options.overlayDir,
@@ -530,9 +655,21 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
               if (bibFingerprint !== null && bib.code === 0 && !bib.aborted) {
                 await writeFile(bibMetaPath, JSON.stringify({ key: bibFingerprint })).catch(() => {})
               }
-              if (runs < MAX_ENGINE_RUNS && !bib.aborted) continue
+              if (runs < MAX_ENGINE_RUNS && !bib.aborted) {
+                const auxBuf = await readFile(auxPath).catch(() => null)
+                postBibAuxSha = auxBuf ? createHash('sha256').update(auxBuf).digest('hex') : ''
+                continue
+              }
             }
           }
+        }
+      } else if (postBibAuxSha !== null) {
+        const prevSha = postBibAuxSha
+        postBibAuxSha = null
+        if (runs < MAX_ENGINE_RUNS) {
+          const auxBuf = await readFile(auxPath).catch(() => null)
+          const nextSha = auxBuf ? createHash('sha256').update(auxBuf).digest('hex') : ''
+          if (nextSha !== prevSha) continue
         }
       }
       if (runs >= MAX_ENGINE_RUNS || !needsRerun(log)) break
@@ -622,7 +759,12 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
     errors === 0 &&
     steps.some((s) => s.tool === 'latexmk' && s.code === 0 && !s.timedOut)
   const produced = newlyProduced || upToDateReuse
-  const pdfUnchanged = produced && beforeExists && afterSha256 !== null && afterSha256 === beforeSha256
+  const pdfUnchanged =
+    produced &&
+    afterSha256 !== null &&
+    (options.knownPdfSha256 !== undefined
+      ? Boolean(options.knownPdfSha256) && afterSha256 === options.knownPdfSha256
+      : beforeExists && afterSha256 === beforeSha256)
   return {
     ok: produced && errors === 0,
     produced,

@@ -567,3 +567,254 @@ test('runProcessWithGroupKill handles win32 taskkill ENOENT asynchronously witho
     Object.defineProperty(process, 'platform', origDesc)
   }
 })
+
+test('compileDocument Round 3 regressions: preamble formatName forces latexmk -g, knownPdfSha256 detects stale viewer PDF, and unresolved required bib/bst conservatively reruns', async () => {
+  // 1. Preamble \input dep change changes format.name -> metaKey changes -> latexmk gets -g
+  const preDir = path.join(tmp, 'r3-pre-proj')
+  const preOut = path.join(tmp, 'r3-pre-out')
+  const preBin = path.join(tmp, 'r3-pre-bin')
+  await fs.mkdir(preDir, { recursive: true })
+  await fs.mkdir(preOut, { recursive: true })
+  await fs.mkdir(preBin, { recursive: true })
+
+  const lmkArgsLog = path.join(tmp, 'r3-lmk-args.log')
+  const fakeKpse = path.join(preBin, 'kpsewhich')
+  await fs.writeFile(fakeKpse, '#!/bin/sh\necho /usr/share/texmf/mylatexformat.ltx\n', { mode: 0o755 })
+  const fakePdf = path.join(preBin, 'pdflatex')
+  await fs.writeFile(
+    fakePdf,
+    [
+      '#!/bin/sh',
+      'job=""; out=""',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -jobname=*) job="${a#-jobname=}" ;;',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '  esac',
+      'done',
+      'echo "fmt" > "${out}/${job}.fmt"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const fakeLmk = path.join(preBin, 'latexmk')
+  await fs.writeFile(
+    fakeLmk,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> ${JSON.stringify(lmkArgsLog)}`,
+      'has_g=0',
+      'for a in "$@"; do [ "$a" = "-g" ] && has_g=1; done',
+      `pdf=${JSON.stringify(path.join(preOut, 'main.pdf'))}`,
+      `log=${JSON.stringify(path.join(preOut, 'main.log'))}`,
+      `macros=${JSON.stringify(path.join(preDir, 'macros.tex'))}`,
+      'if [ "$has_g" = "1" ] || [ ! -f "$pdf" ]; then',
+      '  printf "%%PDF-1.4\\n%s\\n" "$(cat "$macros")" > "$pdf"',
+      '  echo "Output written on main.pdf." > "$log"',
+      'else',
+      '  echo "Latexmk: All targets are up-to-date" > "$log"',
+      'fi',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  const preMain = path.join(preDir, 'main.tex')
+  await fs.writeFile(path.join(preDir, 'macros.tex'), 'VONE\n')
+  await fs.writeFile(
+    preMain,
+    '\\documentclass{article}\n\\input{macros}\n\\begin{document}\nHi\n\\end{document}\n'
+  )
+  const cache = createPreambleCache()
+  const preTools = { pdflatex: fakePdf, latexmk: fakeLmk, kpsewhich: fakeKpse }
+
+  const p1 = await compileDocument({
+    root: preMain,
+    engine: 'pdflatex',
+    tools: preTools,
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [preDir],
+    useLatexmk: true,
+    outDir: preOut,
+    shellEscape: false,
+    preambleCache: cache
+  })
+  assert.equal(p1.ok, true)
+  assert.match(p1.pdfBytes?.toString('utf8') ?? '', /VONE/)
+
+  // Unchanged compile -> no -g, pdfUnchanged=true when knownPdfSha256 matches
+  const p2 = await compileDocument({
+    root: preMain,
+    engine: 'pdflatex',
+    tools: preTools,
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [preDir],
+    useLatexmk: true,
+    outDir: preOut,
+    shellEscape: false,
+    knownPdfSha256: p1.pdfSha256,
+    preambleCache: cache
+  })
+  assert.equal(p2.ok, true)
+  assert.equal(p2.produced, true)
+  assert.equal(p2.pdfUnchanged, true)
+
+  // Stale viewer holding PDF A (different sha) while disk has PDF B (no-op reuse) -> pdfUnchanged MUST be false!
+  const pStale = await compileDocument({
+    root: preMain,
+    engine: 'pdflatex',
+    tools: preTools,
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [preDir],
+    useLatexmk: true,
+    outDir: preOut,
+    shellEscape: false,
+    knownPdfSha256: '0'.repeat(64),
+    preambleCache: cache
+  })
+  assert.equal(pStale.ok, true)
+  assert.equal(pStale.produced, true)
+  assert.equal(pStale.pdfUnchanged, false)
+  assert.equal(pStale.pdfSha256, p1.pdfSha256)
+  assert.match(pStale.pdfBytes?.toString('utf8') ?? '', /VONE/)
+
+  // Null knownPdfSha256 (fresh viewer with existing disk PDF) -> pdfUnchanged MUST be false!
+  const pNullKnown = await compileDocument({
+    root: preMain,
+    engine: 'pdflatex',
+    tools: preTools,
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [preDir],
+    useLatexmk: true,
+    outDir: preOut,
+    shellEscape: false,
+    knownPdfSha256: null,
+    preambleCache: cache
+  })
+  assert.equal(pNullKnown.ok, true)
+  assert.equal(pNullKnown.produced, true)
+  assert.equal(pNullKnown.pdfUnchanged, false)
+
+  // Edit macros.tex -> preamble format.name changes -> metaKey changes -> latexmk receives -g -> PDF updates to VTWO!
+  await fs.writeFile(path.join(preDir, 'macros.tex'), 'VTWO\n')
+  const p3 = await compileDocument({
+    root: preMain,
+    engine: 'pdflatex',
+    tools: preTools,
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [preDir],
+    useLatexmk: true,
+    outDir: preOut,
+    shellEscape: false,
+    knownPdfSha256: p1.pdfSha256,
+    preambleCache: cache
+  })
+  assert.equal(p3.ok, true)
+  assert.equal(p3.produced, true)
+  assert.equal(p3.pdfUnchanged, false)
+  assert.match(p3.pdfBytes?.toString('utf8') ?? '', /VTWO/)
+  const lmkCalls = (await fs.readFile(lmkArgsLog, 'utf8')).trim().split('\n')
+  assert.equal(lmkCalls[lmkCalls.length - 1].includes(' -g '), true)
+
+  // 2. Unresolved required .bst/.bib outside project MUST NOT be cached as 'missing' (conservatively reruns bibtex)
+  const unresDir = path.join(tmp, 'r3-unres-proj')
+  const unresOut = path.join(tmp, 'r3-unres-out')
+  const extTexmf = path.join(tmp, 'r3-ext-texmf')
+  await fs.mkdir(unresDir, { recursive: true })
+  await fs.mkdir(unresOut, { recursive: true })
+  await fs.mkdir(extTexmf, { recursive: true })
+
+  const unresPdf = path.join(preBin, 'pdflatex-unres')
+  await fs.writeFile(
+    unresPdf,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' '\\relax' '\\bibdata{sharedrefs}' '\\citation{x1}' '\\bibstyle{extstyle}' > ${JSON.stringify(path.join(unresOut, 'main.aux'))}`,
+      `echo "Output written on main.pdf." > ${JSON.stringify(path.join(unresOut, 'main.log'))}`,
+      `printf "%%PDF-1.4\\n1\\n" > ${JSON.stringify(path.join(unresOut, 'main.pdf'))}`,
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const unresBib = path.join(preBin, 'bibtex-unres')
+  await fs.writeFile(unresBib, '#!/bin/sh\necho "bbl" > main.bbl\nexit 0\n', { mode: 0o755 })
+  const unresMain = path.join(unresDir, 'main.tex')
+  await fs.writeFile(unresMain, '\\documentclass{article}\\begin{document}\\cite{x1}\\end{document}\n')
+
+  // Without kpsewhich (cannot resolve sharedrefs.bib or extstyle.bst) -> MUST rerun bibtex every time
+  const u1 = await compileDocument({
+    root: unresMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: unresPdf, bibtex: unresBib },
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [unresDir],
+    useLatexmk: false,
+    outDir: unresOut,
+    shellEscape: false
+  })
+  const u2 = await compileDocument({
+    root: unresMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: unresPdf, bibtex: unresBib },
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [unresDir],
+    useLatexmk: false,
+    outDir: unresOut,
+    shellEscape: false
+  })
+  assert.equal(u1.steps.filter((s) => s.tool === 'bibtex').length, 1)
+  assert.equal(u2.steps.filter((s) => s.tool === 'bibtex').length, 1)
+
+  // With kpsewhich resolving shared external .bib and .bst -> caches when unchanged, invalidates when external .bib changes!
+  await fs.writeFile(path.join(extTexmf, 'sharedrefs.bib'), '@article{x1, title={ExtV1}}\n')
+  await fs.writeFile(path.join(extTexmf, 'extstyle.bst'), '% ext bst v1\n')
+  const smartKpse = path.join(preBin, 'kpsewhich-smart')
+  await fs.writeFile(
+    smartKpse,
+    [
+      '#!/bin/sh',
+      'name=""',
+      'for a in "$@"; do name="$a"; done',
+      `cand=${JSON.stringify(extTexmf)}/"$name"`,
+      'if [ -f "$cand" ]; then echo "$cand"; exit 0; fi',
+      'exit 1'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const k1 = await compileDocument({
+    root: unresMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: unresPdf, bibtex: unresBib, kpsewhich: smartKpse },
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [unresDir],
+    useLatexmk: false,
+    outDir: unresOut,
+    shellEscape: false
+  })
+  const k2 = await compileDocument({
+    root: unresMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: unresPdf, bibtex: unresBib, kpsewhich: smartKpse },
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [unresDir],
+    useLatexmk: false,
+    outDir: unresOut,
+    shellEscape: false
+  })
+  assert.equal(k1.steps.filter((s) => s.tool === 'bibtex').length, 1)
+  assert.equal(k2.steps.filter((s) => s.tool === 'bibtex').length, 0)
+
+  // Editing the shared external .bib in texmf MUST invalidate the fingerprint and rerun bibtex!
+  await fs.writeFile(path.join(extTexmf, 'sharedrefs.bib'), '@article{x1, title={ExtV2}}\n')
+  const k3 = await compileDocument({
+    root: unresMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: unresPdf, bibtex: unresBib, kpsewhich: smartKpse },
+    tex: { kind: 'system', bin: preBin },
+    searchDirs: [unresDir],
+    useLatexmk: false,
+    outDir: unresOut,
+    shellEscape: false
+  })
+  assert.equal(k3.steps.filter((s) => s.tool === 'bibtex').length, 1)
+})
