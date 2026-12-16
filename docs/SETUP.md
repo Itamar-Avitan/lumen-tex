@@ -129,6 +129,15 @@ winget install GitHub.cli
 
 ## 4. Optional Integrations
 
+### GitHub + Overleaf Dual-Remote Sync
+You can keep a single local paper repo synced with **both** GitHub (or a lab SSH Git server as `origin`) **and** Overleaf (`overleaf`):
+1. Switch between **Auto / Git** (`origin`) and **Overleaf** (`overleaf`) anytime from the collaboration pill in the toolbar. Lumen TeX automatically detects whether Overleaf uses `main` or `master`.
+2. Click **Ignore rules…** in the collaboration popover to manage:
+   - **Shared (`.gitignore`)** — classic LaTeX build artifacts, OS junk, etc. (ignored on both remotes).
+   - **Local only (`.git/info/exclude`)** — private ignores for your machine only.
+   - **Overleaf only (`.overleafignore`)** — keep `.lumen-review/`, `.github/`, and scripts tracked on GitHub while automatically excluding them from Overleaf pushes (and preserving them untouched when pulling Overleaf edits back).
+3. Click **Push** to select uncommitted files and **Commit & Push** in one step, or click **Merge** when branches diverge to pick **Smart Merge**, **Use Overleaf as Truth**, or resolve conflicts hunk-by-hunk.
+
 ### GitHub PR Review Sync (`gh`)
 1. Install `gh` (above) and sign in once:
    ```bash

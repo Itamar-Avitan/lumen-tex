@@ -89,6 +89,7 @@ import {
   type PreflightReport,
   type ProjectData,
   type ProjectFileEntry,
+  type PushPreflight,
   type ReviewMessage,
   type ReviewOp,
   type ReviewState,
@@ -102,6 +103,8 @@ import type { AskAgentController, AskAgentSelectionContext } from './ui/ask-agen
 import type { BeamerPresenterController } from './ui/beamer-presenter'
 import { createCollabBadge } from './ui/collab-badge'
 import type { CollabWizardController } from './ui/collab-wizard'
+import type { IgnoreModalController } from './ui/ignore-modal'
+import type { MergeModalController } from './ui/merge-modal'
 import { createDiagnosticsDrawer } from './ui/diagnostics-drawer'
 import { createFileSidebar } from './ui/file-sidebar'
 import type { PaletteAction, PaletteController } from './ui/palette'
@@ -1027,6 +1030,9 @@ export async function boot(): Promise<void> {
           async onPullOverleaf(mode) {
             await pullCollabRemote(mode)
           },
+          async onOpenMerge() {
+            await openMergeModal()
+          },
           onOpenCollabWizard() {
             if (collabStatus) void openCollabWizard(collabStatus)
           },
@@ -1044,6 +1050,12 @@ export async function boot(): Promise<void> {
           },
           async onExecutePush(preflightId, acknowledgeRisk) {
             await executeCollabPush(preflightId, acknowledgeRisk)
+          },
+          async onCommitAndPush(params) {
+            return commitAndMaybePush(params)
+          },
+          async onOpenIgnoreManager(opts) {
+            await openIgnoreModal(opts)
           },
           async onExportMarkupBeforePush() {
             await exportChangesMarkupAll()
@@ -1311,6 +1323,12 @@ export async function boot(): Promise<void> {
     async onPull(mode) {
       await pullCollabRemote(mode)
     },
+    async onOpenMerge() {
+      await openMergeModal()
+    },
+    async onOpenIgnoreManager(opts) {
+      await openIgnoreModal(opts)
+    },
     async onRequestPush() {
       const pf = await requestPushPreflight()
       if (!pf) return
@@ -1390,6 +1408,108 @@ export async function boot(): Promise<void> {
   async function openCollabWizard(status: CollabStatus): Promise<void> {
     const wizard = await ensureCollabWizard()
     if (!destroyed) wizard.open(status)
+  }
+
+  let mergeModalInstance: MergeModalController | null = null
+  let mergeModalPromise: Promise<MergeModalController> | null = null
+
+  async function ensureMergeModal(): Promise<MergeModalController> {
+    if (mergeModalInstance) return mergeModalInstance
+    if (!mergeModalPromise) {
+      mergeModalPromise = import('./ui/merge-modal').then(({ createMergeModal }) => {
+        const inst = createMergeModal({
+          async onLoadPreview() {
+            if (!sessionId) throw new Error('No active session')
+            return orca.plugin.request('collab.mergePreview', { sessionId }, { timeoutMs: 25_000 })
+          },
+          async onRunMerge(mode, opts) {
+            if (!sessionId) throw new Error('No active session')
+            const res = await orca.plugin.request(
+              'collab.pull',
+              { sessionId, mode, discardDirtyOverlap: Boolean(opts?.discardDirtyOverlap) },
+              { timeoutMs: 45_000 }
+            )
+            applyCollabStatus(res.status)
+            return res
+          },
+          async onResolveMerge(action, resolutions) {
+            if (!sessionId) throw new Error('No active session')
+            const res = await orca.plugin.request(
+              'collab.resolveMerge',
+              { sessionId, action, resolutions },
+              { timeoutMs: 30_000 }
+            )
+            applyCollabStatus(res.status)
+            return res
+          },
+          async onDone() {
+            await reloadAfterCollabSync()
+            pdfPane.showToast('Sync complete.')
+          }
+        })
+        if (destroyed) {
+          inst.destroy()
+          return inst
+        }
+        mergeModalInstance = inst
+        return inst
+      })
+    }
+    return mergeModalPromise
+  }
+
+  async function openMergeModal(notice?: string): Promise<void> {
+    if (!sessionId) return
+    const modal = await ensureMergeModal()
+    if (!destroyed) await modal.open(notice ? { notice } : undefined)
+  }
+
+  let ignoreModalInstance: IgnoreModalController | null = null
+  let ignoreModalPromise: Promise<IgnoreModalController> | null = null
+
+  async function ensureIgnoreModal(): Promise<IgnoreModalController> {
+    if (ignoreModalInstance) return ignoreModalInstance
+    if (!ignoreModalPromise) {
+      ignoreModalPromise = import('./ui/ignore-modal').then(({ createIgnoreModal }) => {
+        const inst = createIgnoreModal({
+          async onLoadState() {
+            if (!sessionId) throw new Error('No active session')
+            return orca.plugin.request('collab.ignoreGet', { sessionId }, { timeoutMs: 20_000 })
+          },
+          async onSaveScope(params) {
+            if (!sessionId) throw new Error('No active session')
+            const res = await orca.plugin.request('collab.ignoreSave', { sessionId, ...params }, { timeoutMs: 20_000 })
+            applyCollabStatus(res.status)
+            return res
+          },
+          async onUntrackPaths(paths) {
+            if (!sessionId) throw new Error('No active session')
+            const res = await orca.plugin.request('collab.ignoreUntrack', { sessionId, paths }, { timeoutMs: 20_000 })
+            applyCollabStatus(res.status)
+            return res
+          },
+          async onDone() {
+            await refreshProjectFiles()
+          }
+        })
+        if (destroyed) {
+          inst.destroy()
+          return inst
+        }
+        ignoreModalInstance = inst
+        return inst
+      })
+    }
+    return ignoreModalPromise
+  }
+
+  async function openIgnoreModal(opts?: {
+    initialScope?: 'gitignore' | 'local' | 'overleaf'
+    addPattern?: string
+  }): Promise<void> {
+    if (!sessionId) return
+    const modal = await ensureIgnoreModal()
+    if (!destroyed) await modal.open(opts)
   }
 
   const collabWizard: CollabWizardController = {
@@ -3361,17 +3481,47 @@ export async function boot(): Promise<void> {
     }
   }
 
+  async function reloadAfterCollabSync(): Promise<void> {
+    await refreshProjectFiles()
+    await loadReviewState()
+    if (!sessionId) return
+    // Sync open primary and secondary buffers with disk after a git pull/merge.
+    const targets = new Set<string>()
+    if (primaryRelPath) targets.add(primaryRelPath)
+    if (activeRel) targets.add(activeRel)
+    for (const rel of targets) {
+      try {
+        const readRes = await orca.plugin.request('project.readFile', { sessionId, rel }, { timeoutMs: 15_000 })
+        if (rel === primaryRelPath) {
+          if (view && activeRel === primaryRelPath && view.state.doc.toString() !== readRes.text) {
+            replaceText(view, readRes.text)
+            doc.change(readRes.text)
+            scheduleOverlaySync(40)
+          }
+        } else {
+          fileSession.reconcileExternalFileUpdate(rel, readRes.text, readRes.sha256, { mode: 'replace' })
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+    void compileNow()
+  }
+
   async function pullCollabRemote(mode: 'ff-only' | 'merge'): Promise<void> {
     if (!sessionId) return
     try {
       const res = await orca.plugin.request('collab.pull', { sessionId, mode }, { timeoutMs: 30_000 })
       applyCollabStatus(res.status)
       if (!res.ok) {
-        pdfPane.showToast(res.message ?? 'Pull reported conflicts.')
+        if (res.diverged || (res.conflicts && res.conflicts.length > 0) || (res.dirtyOverlap && res.dirtyOverlap.length > 0)) {
+          await openMergeModal(res.message)
+        } else {
+          pdfPane.showToast(res.message ?? 'Pull failed.')
+        }
       } else {
         pdfPane.showToast('Pulled remote changes.')
-        await refreshProjectFiles()
-        await loadReviewState()
+        await reloadAfterCollabSync()
       }
     } catch (err) {
       pdfPane.showToast(err instanceof Error ? err.message : 'Pull failed.')
@@ -3401,6 +3551,48 @@ export async function boot(): Promise<void> {
     } catch (err) {
       pdfPane.showToast(err instanceof Error ? err.message : 'Push failed.')
     }
+  }
+
+  async function commitAndMaybePush(params: {
+    paths: string[]
+    message: string
+    pushAfter: boolean
+    acknowledgeRisk: boolean
+  }): Promise<{ ok: boolean; needsReviewPreflight?: PushPreflight; message?: string }> {
+    if (!sessionId) return { ok: false, message: 'No active session.' }
+    const commitRes = await orca.plugin.request(
+      'collab.commitFiles',
+      { sessionId, paths: params.paths, message: params.message },
+      { timeoutMs: 25_000 }
+    )
+    applyCollabStatus(commitRes.status)
+    if (!commitRes.ok) {
+      return { ok: false, message: commitRes.message || 'Commit failed.' }
+    }
+    await refreshProjectFiles()
+    if (!params.pushAfter) {
+      pdfPane.showToast(`Committed ${params.paths.length} file(s).`)
+      return { ok: true }
+    }
+    const freshPf = await orca.plugin.request('collab.pushPreflight', { sessionId }, { timeoutMs: 25_000 })
+    if (freshPf.blocked || (freshPf.risk === 'high' && !params.acknowledgeRisk)) {
+      return {
+        ok: false,
+        needsReviewPreflight: freshPf,
+        message: freshPf.blocked || 'High-risk push requires explicit acknowledgement.'
+      }
+    }
+    const pushRes = await orca.plugin.request(
+      'collab.push',
+      { sessionId, preflightId: freshPf.preflightId, acknowledgeRisk: params.acknowledgeRisk },
+      { timeoutMs: 35_000 }
+    )
+    applyCollabStatus(pushRes.status)
+    if (!pushRes.ok) {
+      return { ok: false, message: pushRes.message || 'Push did not complete.' }
+    }
+    pdfPane.showToast('Committed and pushed cleanly.')
+    return { ok: true }
   }
 
   async function runPreflightChecks(blind: boolean): Promise<void> {
@@ -4154,6 +4346,10 @@ export async function boot(): Promise<void> {
     toolbar.destroy()
     collabBadge.destroy()
     collabWizard.destroy()
+    mergeModalInstance?.destroy()
+    mergeModalInstance = null
+    ignoreModalInstance?.destroy()
+    ignoreModalInstance = null
     focusController.destroy()
     palette.destroy()
     shortcutsModalInstance?.destroy()

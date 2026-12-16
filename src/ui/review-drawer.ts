@@ -2,6 +2,7 @@
 // (1) Diff: Git Source Diff & Async Visual Diff PDF (git-latexdiff / latexdiff)
 // (2) GitHub PR: PR picker/link/create (incl. whole-document review PR), PR sync, batched Review Publish dialog
 // (3) Overleaf: Official Git-Bridge status, token management, and Fetch/Pull/Push with Push Risk Preflight dialog.
+import { buildDefaultCommitMessage, type IgnoreScope } from '../ignore-rules'
 import { uiText } from '../i18n/index'
 import type {
   CollabStatus,
@@ -61,12 +62,20 @@ export interface ReviewDrawerOptions {
   onClearOverleafSecret?: (key: 'overleaf_git_token') => Promise<void>
   onFetchOverleaf?: () => Promise<void> | void
   onPullOverleaf?: (mode: 'ff-only' | 'merge') => Promise<void> | void
+  onOpenMerge?: () => Promise<void> | void
   onOpenCollabWizard?: () => void
   onSetGithubSync?: (enabled: boolean) => Promise<void> | void
 
   // Push Risk Preflight
   onRequestPushPreflight?: () => Promise<PushPreflight | null> | PushPreflight | null
   onExecutePush?: (preflightId: string, acknowledgeRisk: boolean) => Promise<void> | void
+  onCommitAndPush?: (params: {
+    paths: string[]
+    message: string
+    pushAfter: boolean
+    acknowledgeRisk: boolean
+  }) => Promise<{ ok: boolean; needsReviewPreflight?: PushPreflight; message?: string }>
+  onOpenIgnoreManager?: (opts?: { initialScope?: IgnoreScope; addPattern?: string }) => Promise<void> | void
   onExportMarkupBeforePush?: () => Promise<void> | void
 
   // GitHub PR
@@ -389,6 +398,14 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     olSetupBtn.addEventListener('click', () => options.onOpenCollabWizard?.())
     olHeadBtns.append(olSetupBtn)
   }
+  if (options.onOpenIgnoreManager) {
+    const olIgnoreBtn = document.createElement('button')
+    olIgnoreBtn.type = 'button'
+    olIgnoreBtn.className = 'lt-btn lt-btn-sm'
+    olIgnoreBtn.textContent = 'Ignore rules…'
+    olIgnoreBtn.addEventListener('click', () => void options.onOpenIgnoreManager?.({ initialScope: 'overleaf' }))
+    olHeadBtns.append(olIgnoreBtn)
+  }
   const olRefreshBtn = document.createElement('button')
   olRefreshBtn.type = 'button'
   olRefreshBtn.className = 'lt-btn lt-btn-sm'
@@ -415,6 +432,15 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   olPullBtn.textContent = uiText('collabPull')
   olPullBtn.addEventListener('click', () => void options.onPullOverleaf?.('ff-only'))
 
+  const olMergeBtn = document.createElement('button')
+  olMergeBtn.type = 'button'
+  olMergeBtn.className = 'lt-btn lt-btn-sm'
+  olMergeBtn.textContent = uiText('collabPullMerge')
+  olMergeBtn.addEventListener('click', () => {
+    if (options.onOpenMerge) void options.onOpenMerge()
+    else void options.onPullOverleaf?.('merge')
+  })
+
   const olPushBtn = document.createElement('button')
   olPushBtn.type = 'button'
   olPushBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
@@ -423,7 +449,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     const preflight = await options.onRequestPushPreflight?.()
     if (preflight) openPushPreflightDialog(preflight)
   })
-  olSyncRow.append(olFetchBtn, olPullBtn, olPushBtn)
+  olSyncRow.append(olFetchBtn, olPullBtn, olMergeBtn, olPushBtn)
 
   const olMsgBox = document.createElement('div')
   olMsgBox.className = 'lt-inline-status'
@@ -752,10 +778,34 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     dHead.append(dTitle, riskBadge)
     dialog.append(dHead)
 
+    const uncommitted = preflight.uncommitted ?? []
     const summary = document.createElement('div')
     summary.className = 'lt-muted'
-    summary.textContent = `${preflight.commits} commit(s) to push · ${preflight.behind} behind`
+    summary.textContent =
+      `${preflight.commits} commit(s) to push · ${preflight.behind} behind` +
+      (uncommitted.length > 0 ? ` · ${uncommitted.length} uncommitted file(s)` : '')
     dialog.append(summary)
+
+    if (preflight.overleafExcluded && preflight.overleafExcluded.length > 0) {
+      const exclRow = document.createElement('div')
+      exclRow.className = 'lt-preflight-excluded lt-row-between'
+      const exclTxt = document.createElement('span')
+      exclTxt.className = 'lt-muted'
+      exclTxt.textContent = `Excluded from Overleaf via .overleafignore (${preflight.overleafExcluded.length} file${preflight.overleafExcluded.length === 1 ? '' : 's'}, kept on GitHub)`
+      exclRow.append(exclTxt)
+      if (options.onOpenIgnoreManager) {
+        const editExclBtn = document.createElement('button')
+        editExclBtn.type = 'button'
+        editExclBtn.className = 'lt-btn lt-btn-sm'
+        editExclBtn.textContent = 'Edit…'
+        editExclBtn.addEventListener('click', () => {
+          closeDialog()
+          void options.onOpenIgnoreManager?.({ initialScope: 'overleaf' })
+        })
+        exclRow.append(editExclBtn)
+      }
+      dialog.append(exclRow)
+    }
 
     if (preflight.blocked) {
       const blockedBox = document.createElement('div')
@@ -763,6 +813,119 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       blockedBox.textContent = preflight.blocked
       dialog.append(blockedBox)
     }
+
+    // Uncommitted local files section with checkboxes + commit message
+    const selectedPaths = new Set<string>()
+    let msgInput: HTMLInputElement | null = null
+    let userEditedMsg = false
+    const isOverleafTarget = preflight.target.kind === 'overleaf'
+
+    if (uncommitted.length > 0 && options.onCommitAndPush) {
+      const uncBox = document.createElement('div')
+      uncBox.className = 'lt-preflight-uncommitted'
+
+      const uncHead = document.createElement('div')
+      uncHead.className = 'lt-row-between'
+      const uncTitle = document.createElement('strong')
+      uncTitle.textContent = `Uncommitted changes (${uncommitted.length}) — select to include`
+      uncHead.append(uncTitle)
+      if (options.onOpenIgnoreManager) {
+        const ignAllBtn = document.createElement('button')
+        ignAllBtn.type = 'button'
+        ignAllBtn.className = 'lt-btn lt-btn-sm'
+        ignAllBtn.textContent = 'Ignore rules…'
+        ignAllBtn.addEventListener('click', () => {
+          closeDialog()
+          void options.onOpenIgnoreManager?.({ initialScope: isOverleafTarget ? 'overleaf' : 'gitignore' })
+        })
+        uncHead.append(ignAllBtn)
+      }
+      uncBox.append(uncHead)
+
+      const uncNote = document.createElement('div')
+      uncNote.className = 'lt-muted'
+      uncNote.style.fontSize = '11.5px'
+      uncNote.textContent = 'Git only pushes committed snapshots. Check the files you want to commit and push now:'
+      uncBox.append(uncNote)
+
+      const uncList = document.createElement('div')
+      uncList.className = 'lt-preflight-unc-list'
+
+      for (const entry of uncommitted) {
+        const isReviewFile = entry.rel === '.lumen-review.json' || entry.rel.startsWith('.lumen-review/')
+        const defaultChecked = !(isOverleafTarget && isReviewFile)
+        if (defaultChecked) selectedPaths.add(entry.rel)
+
+        const row = document.createElement('div')
+        row.className = 'lt-preflight-unc-row'
+
+        const lbl = document.createElement('label')
+        lbl.className = 'lt-preflight-unc-label'
+        const cb = document.createElement('input')
+        cb.type = 'checkbox'
+        cb.checked = defaultChecked
+        cb.addEventListener('change', () => {
+          if (cb.checked) selectedPaths.add(entry.rel)
+          else selectedPaths.delete(entry.rel)
+          if (msgInput && !userEditedMsg) {
+            msgInput.value = buildDefaultCommitMessage([...selectedPaths])
+          }
+          syncPushBtnState()
+        })
+        const stTag = document.createElement('span')
+        stTag.className = 'lt-badge lt-badge-warning'
+        stTag.textContent =
+          entry.status === 'modified'
+            ? 'M'
+            : entry.status === 'untracked'
+              ? 'U'
+              : entry.status === 'deleted'
+                ? 'D'
+                : entry.status === 'added'
+                  ? 'A'
+                  : 'R'
+        const pSpan = document.createElement('span')
+        pSpan.className = 'lt-preflight-unc-path'
+        pSpan.textContent = entry.rel
+        lbl.append(cb, stTag, pSpan)
+        row.append(lbl)
+
+        if (options.onOpenIgnoreManager) {
+          const ignBtn = document.createElement('button')
+          ignBtn.type = 'button'
+          ignBtn.className = 'lt-btn lt-btn-sm'
+          ignBtn.textContent = 'Ignore'
+          ignBtn.title = `Add ${entry.rel} to ignore rules`
+          ignBtn.addEventListener('click', () => {
+            closeDialog()
+            void options.onOpenIgnoreManager?.({
+              initialScope: isReviewFile && isOverleafTarget ? 'overleaf' : 'gitignore',
+              addPattern: entry.rel
+            })
+          })
+          row.append(ignBtn)
+        }
+        uncList.append(row)
+      }
+      uncBox.append(uncList)
+
+      msgInput = document.createElement('input')
+      msgInput.type = 'text'
+      msgInput.className = 'lt-input'
+      msgInput.placeholder = 'Commit message…'
+      msgInput.setAttribute('aria-label', 'Commit message')
+      msgInput.value = buildDefaultCommitMessage([...selectedPaths])
+      msgInput.addEventListener('input', () => {
+        userEditedMsg = true
+        syncPushBtnState()
+      })
+      uncBox.append(msgInput)
+      dialog.append(uncBox)
+    }
+
+    const actionStatus = document.createElement('div')
+    actionStatus.className = 'lt-inline-status'
+    actionStatus.hidden = true
 
     if (preflight.reasons.length > 0) {
       const reasonList = document.createElement('ul')
@@ -829,15 +992,81 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     cancelBtn.textContent = uiText('cancel')
     cancelBtn.addEventListener('click', closeDialog)
 
+    let commitOnlyBtn: HTMLButtonElement | null = null
+    let commitAndPushBtn: HTMLButtonElement | null = null
+    let actionBusy = false
+
     const pushAnywayBtn = document.createElement('button')
     pushAnywayBtn.type = 'button'
     pushAnywayBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
     pushAnywayBtn.textContent = uiText('collabPushAnyway')
 
-    const syncPushBtnState = () => {
+    if (uncommitted.length > 0 && options.onCommitAndPush) {
+      commitOnlyBtn = document.createElement('button')
+      commitOnlyBtn.type = 'button'
+      commitOnlyBtn.className = 'lt-btn lt-btn-sm'
+      commitOnlyBtn.textContent = 'Commit only'
+
+      commitAndPushBtn = document.createElement('button')
+      commitAndPushBtn.type = 'button'
+      commitAndPushBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+      commitAndPushBtn.textContent = 'Commit & Push'
+
+      const runCommit = async (pushAfter: boolean) => {
+        if (actionBusy || selectedPaths.size === 0) return
+        const msg = (msgInput?.value ?? '').trim() || buildDefaultCommitMessage([...selectedPaths])
+        actionBusy = true
+        actionStatus.hidden = false
+        actionStatus.className = 'lt-inline-status is-running'
+        actionStatus.textContent = pushAfter ? 'Committing and pushing…' : 'Committing selected files…'
+        syncPushBtnState()
+        try {
+          const res = await options.onCommitAndPush?.({
+            paths: [...selectedPaths],
+            message: msg,
+            pushAfter,
+            acknowledgeRisk: Boolean(ackCheckbox?.checked)
+          })
+          if (res?.needsReviewPreflight) {
+            openPushPreflightDialog(res.needsReviewPreflight)
+            return
+          }
+          if (res?.ok) {
+            closeDialog()
+            return
+          }
+          actionStatus.className = 'lt-inline-status is-failed'
+          actionStatus.textContent = res?.message || 'Commit & Push did not complete.'
+        } catch (err) {
+          actionStatus.className = 'lt-inline-status is-failed'
+          actionStatus.textContent = err instanceof Error ? err.message : 'Commit & Push failed.'
+        } finally {
+          actionBusy = false
+          syncPushBtnState()
+        }
+      }
+
+      commitOnlyBtn.addEventListener('click', () => void runCommit(false))
+      commitAndPushBtn.addEventListener('click', () => void runCommit(true))
+    }
+
+    function syncPushBtnState() {
       const blocked = Boolean(preflight.blocked)
       const needsAck = preflight.risk === 'high' && !ackCheckbox?.checked
-      pushAnywayBtn.disabled = blocked || needsAck
+      const hasSelectedUncommitted = selectedPaths.size > 0
+      const hasMsg = Boolean((msgInput?.value ?? '').trim())
+
+      if (commitAndPushBtn && commitOnlyBtn) {
+        commitOnlyBtn.disabled = actionBusy || !hasSelectedUncommitted || !hasMsg
+        commitAndPushBtn.disabled = actionBusy || blocked || needsAck || !hasSelectedUncommitted || !hasMsg
+        commitOnlyBtn.hidden = !hasSelectedUncommitted
+        commitAndPushBtn.hidden = !hasSelectedUncommitted
+        pushAnywayBtn.className = hasSelectedUncommitted ? 'lt-btn lt-btn-sm' : 'lt-btn lt-btn-sm lt-primary-btn'
+        pushAnywayBtn.textContent = hasSelectedUncommitted ? 'Push committed only' : uiText('collabPushAnyway')
+        pushAnywayBtn.hidden = hasSelectedUncommitted && preflight.commits === 0
+      }
+
+      pushAnywayBtn.disabled = actionBusy || blocked || needsAck
     }
     syncPushBtnState()
     ackCheckbox?.addEventListener('change', syncPushBtnState)
@@ -849,8 +1078,11 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       await options.onExecutePush?.(preflight.preflightId, ack)
     })
 
-    actions.append(cancelBtn, pushAnywayBtn)
-    dialog.append(actions)
+    actions.append(cancelBtn)
+    if (commitOnlyBtn) actions.append(commitOnlyBtn)
+    actions.append(pushAnywayBtn)
+    if (commitAndPushBtn) actions.append(commitAndPushBtn)
+    dialog.append(actionStatus, actions)
     dialogHost.append(dialog)
   }
 

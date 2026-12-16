@@ -7,6 +7,8 @@ export interface CollabBadgeOptions {
   onSetSharing: (sharing: ReviewSharing) => Promise<void> | void
   onFetch: () => Promise<void> | void
   onPull: (mode: 'ff-only' | 'merge') => Promise<void> | void
+  onOpenMerge?: () => Promise<void> | void
+  onOpenIgnoreManager?: (opts?: { initialScope?: 'gitignore' | 'local' | 'overleaf' }) => Promise<void> | void
   onRequestPush: () => Promise<void> | void
   onCommitReview: () => Promise<void> | void
   onMigrateReview: (dryRun: boolean) => Promise<void> | void
@@ -70,7 +72,10 @@ export function formatBadgeSummary(status: CollabStatus): {
     parts.push(text)
   }
 
-  if (status.readiness === 'degraded') {
+  if (status.inMerge) {
+    parts.push('Conflicts')
+    tone = 'warning'
+  } else if (status.readiness === 'degraded') {
     parts.push(uiText('collabOffline'))
     tone = 'warning'
   } else if (status.readiness === 'error') {
@@ -141,10 +146,11 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
     reasonTitle.textContent = st.reason || uiText('collabPersonal')
     reasonBox.append(reasonTitle)
 
-    if (st.effective === 'overleaf' && st.branch && st.branch !== 'master') {
+    const targetOverleafBranch = st.sync?.remoteBranch || 'master'
+    if (st.effective === 'overleaf' && st.overleaf?.remoteName && st.branch && st.branch !== targetOverleafBranch) {
       const branchNote = document.createElement('div')
       branchNote.className = 'lt-muted lt-collab-sub'
-      branchNote.textContent = `Local branch ${st.branch} → Overleaf master`
+      branchNote.textContent = `Local branch ${st.branch} → Overleaf ${targetOverleafBranch}`
       reasonBox.append(branchNote)
     }
     if (st.message) {
@@ -198,20 +204,37 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
     modeSec.append(modeHdr, modeGrid)
     popover.append(modeSec)
 
-    // 3. Setup CTA if needed or overleaf/github
-    if (st.readiness === 'needs-setup' || st.effective !== 'personal') {
+    // 3. Setup & Ignore Rules CTA
+    if (st.readiness === 'needs-setup' || st.effective !== 'personal' || st.isGitRepo) {
       const setupRow = document.createElement('div')
-      setupRow.className = 'lt-collab-section lt-row-between'
-      const setupBtn = document.createElement('button')
-      setupBtn.type = 'button'
-      setupBtn.className = st.readiness === 'needs-setup' ? 'lt-btn lt-btn-sm lt-primary-btn' : 'lt-btn lt-btn-sm'
-      setupBtn.textContent = uiText('collabSetup')
-      setupBtn.addEventListener('click', () => {
-        closePopover()
-        options.onOpenWizard()
-      })
-      setupRow.append(setupBtn)
-      popover.append(setupRow)
+      setupRow.className = 'lt-collab-section lt-row-gap'
+      if (st.readiness === 'needs-setup' || st.effective !== 'personal') {
+        const setupBtn = document.createElement('button')
+        setupBtn.type = 'button'
+        setupBtn.className = st.readiness === 'needs-setup' ? 'lt-btn lt-btn-sm lt-primary-btn' : 'lt-btn lt-btn-sm'
+        setupBtn.textContent = uiText('collabSetup')
+        setupBtn.addEventListener('click', () => {
+          closePopover()
+          options.onOpenWizard()
+        })
+        setupRow.append(setupBtn)
+      }
+      if (st.isGitRepo && options.onOpenIgnoreManager) {
+        const ignoreBtn = document.createElement('button')
+        ignoreBtn.type = 'button'
+        ignoreBtn.className = 'lt-btn lt-btn-sm'
+        ignoreBtn.textContent = 'Ignore rules…'
+        ignoreBtn.addEventListener('click', () => {
+          closePopover()
+          void Promise.resolve(
+            options.onOpenIgnoreManager?.({
+              initialScope: st.effective === 'overleaf' ? 'overleaf' : 'gitignore'
+            })
+          ).catch(() => undefined)
+        })
+        setupRow.append(ignoreBtn)
+      }
+      if (setupRow.childElementCount > 0) popover.append(setupRow)
     }
 
     // 4. Git Sync controls (when sync capability exists)
@@ -222,8 +245,12 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       syncInfo.className = 'lt-row-between'
       const countsEl = document.createElement('span')
       countsEl.className = 'lt-collab-sync-counts'
+      const uncSuffix =
+        typeof st.uncommittedCount === 'number' && st.uncommittedCount > 0
+          ? ` · ${st.uncommittedCount} uncommitted`
+          : ''
       countsEl.textContent = st.sync
-        ? `${st.sync.remote}/${st.sync.remoteBranch} · ${st.sync.ahead}↑ ${st.sync.behind}↓`
+        ? `${st.sync.remote}/${st.sync.remoteBranch} · ${st.sync.ahead}↑ ${st.sync.behind}↓${uncSuffix}`
         : uiText('collabFetch')
       const timeEl = document.createElement('span')
       timeEl.className = 'lt-muted'
@@ -249,16 +276,30 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
         void Promise.resolve(options.onPull('ff-only')).catch(() => undefined)
       })
 
+      const diverged = Boolean(st.sync && st.sync.ahead > 0 && st.sync.behind > 0)
+      const mergeBtn = document.createElement('button')
+      mergeBtn.type = 'button'
+      mergeBtn.className = st.inMerge || diverged ? 'lt-btn lt-btn-sm lt-primary-btn' : 'lt-btn lt-btn-sm'
+      mergeBtn.textContent = st.inMerge ? 'Resolve conflicts' : uiText('collabPullMerge')
+      mergeBtn.addEventListener('click', () => {
+        closePopover()
+        if (options.onOpenMerge) {
+          void Promise.resolve(options.onOpenMerge()).catch(() => undefined)
+        } else {
+          void Promise.resolve(options.onPull('merge')).catch(() => undefined)
+        }
+      })
+
       const pushBtn = document.createElement('button')
       pushBtn.type = 'button'
-      pushBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+      pushBtn.className = st.inMerge || diverged ? 'lt-btn lt-btn-sm' : 'lt-btn lt-btn-sm lt-primary-btn'
       pushBtn.textContent = uiText('collabPush')
       pushBtn.addEventListener('click', () => {
         closePopover()
         void Promise.resolve(options.onRequestPush()).catch(() => undefined)
       })
 
-      syncBtns.append(fetchBtn, pullBtn, pushBtn)
+      syncBtns.append(fetchBtn, pullBtn, mergeBtn, pushBtn)
       syncSec.append(syncInfo, syncBtns)
       popover.append(syncSec)
     }

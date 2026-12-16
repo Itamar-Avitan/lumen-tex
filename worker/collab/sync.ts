@@ -1,11 +1,12 @@
 // Git fetch, pull (ff-only / merge), push risk preflight (with TTL + Overleaf displacement heuristics), and push.
 import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { CollabStatus, PushPreflight } from '../../src/protocol'
+import type { CollabStatus, MergeConflictFile, MergePreview, MergeStrategy, PushPreflight } from '../../src/protocol'
 import { readSecretSafe, SECRET_GIT_TOKEN } from '../review/overleaf'
 import type { CompileTransport, WorkspaceEntry } from '../transport/index'
 import { createCollabBackend } from './backend'
 import { detectCollabStatus, hostKeyOf, invalidateCollabCache } from './detect'
+import { computeOverleafExcludedTrackedFiles } from './ignore'
 import { redact } from './redact'
 
 const PREFLIGHT_TTL_MS = 2 * 60 * 1000
@@ -29,14 +30,49 @@ function prunePreflights(): void {
   }
 }
 
+const MISSING_OVERLEAF_REMOTE_MSG =
+  'No Overleaf Git remote configured. Add an Overleaf remote in Collaboration Setup, or switch mode to Auto/Git.'
+
+interface ResolvedSyncTarget {
+  remote: string | null
+  localBranch: string
+  remoteBranch: string
+  isOverleaf: boolean
+  token?: string
+  missingOverleafRemote?: boolean
+}
+
 async function resolveTargetRemoteAndToken(
   orca: OrcaWorkerApi,
   status: CollabStatus
-): Promise<{ remote: string; localBranch: string; remoteBranch: string; isOverleaf: boolean; token?: string }> {
-  const isOverleaf = status.effective === 'overleaf' || Boolean(status.overleaf?.remoteName)
-  const remote = status.sync?.remote || status.overleaf?.remoteName || status.remotes[0]?.name || 'origin'
+): Promise<ResolvedSyncTarget> {
   const localBranch = status.branch || 'master'
-  const remoteBranch = isOverleaf ? 'master' : status.sync?.remoteBranch || localBranch
+
+  if (status.effective === 'overleaf') {
+    const remote = status.overleaf?.remoteName || status.remotes.find((r) => r.kind === 'overleaf')?.name || null
+    if (!remote) {
+      return {
+        remote: null,
+        localBranch,
+        remoteBranch: 'master',
+        isOverleaf: true,
+        missingOverleafRemote: true
+      }
+    }
+    const remoteBranch = status.sync?.remote === remote ? status.sync.remoteBranch : 'master'
+    const token = (await readSecretSafe(orca, SECRET_GIT_TOKEN)) ?? undefined
+    return { remote, localBranch, remoteBranch, isOverleaf: true, token }
+  }
+
+  const remote =
+    status.sync?.remote ||
+    status.remotes.find((r) => r.isUpstream && r.kind !== 'overleaf')?.name ||
+    status.remotes.find((r) => r.kind !== 'overleaf' && r.kind !== 'local-path')?.name ||
+    status.remotes[0]?.name ||
+    'origin'
+  const remoteInfo = status.remotes.find((r) => r.name === remote)
+  const isOverleaf = remoteInfo?.kind === 'overleaf'
+  const remoteBranch = status.sync?.remote === remote ? status.sync.remoteBranch : isOverleaf ? 'master' : localBranch
   const token = isOverleaf ? (await readSecretSafe(orca, SECRET_GIT_TOKEN)) ?? undefined : undefined
   return { remote, localBranch, remoteBranch, isOverleaf, token }
 }
@@ -54,17 +90,23 @@ export async function collabFetch({
 }): Promise<CollabStatus> {
   const status = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true, emit: false })
   const backend = createCollabBackend(projectDir, transport, workspace)
-  const { remote, localBranch, remoteBranch, isOverleaf, token } = await resolveTargetRemoteAndToken(orca, status)
+  const { remote, localBranch, remoteBranch, isOverleaf, token, missingOverleafRemote } =
+    await resolveTargetRemoteAndToken(orca, status)
 
+  if (missingOverleafRemote || !remote) {
+    return { ...status, readiness: 'needs-setup', message: MISSING_OVERLEAF_REMOTE_MSG }
+  }
   if (isOverleaf && !token) {
     return { ...status, readiness: 'needs-setup', message: 'Overleaf Git token required.' }
   }
 
+  const overleafExclude = isOverleaf ? await computeOverleafExcludedTrackedFiles(backend) : []
   const res = await backend.gitSync({
     action: 'fetch',
     remote,
     branch: localBranch,
     targetBranch: remoteBranch,
+    ...(overleafExclude.length > 0 ? { overleafExclude } : {}),
     ...(token ? { credential: { kind: 'askpass-token', token } } : {})
   })
 
@@ -90,47 +132,230 @@ export async function collabFetch({
   return updated
 }
 
-export async function collabPull({
+export async function collabMergePreview({
   orca,
   projectDir,
   transport,
-  workspace,
-  mode = 'ff-only'
+  workspace
 }: {
   orca: OrcaWorkerApi
   projectDir: string
   transport: CompileTransport
   workspace?: WorkspaceEntry | null
-  mode: 'ff-only' | 'merge'
-}): Promise<{ ok: boolean; conflicts?: string[]; message?: string; status: CollabStatus }> {
+}): Promise<MergePreview> {
   const status = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true, emit: false })
   const backend = createCollabBackend(projectDir, transport, workspace)
-  const { remote, localBranch, remoteBranch, isOverleaf, token } = await resolveTargetRemoteAndToken(orca, status)
+  const { remote, localBranch, remoteBranch, isOverleaf, missingOverleafRemote } =
+    await resolveTargetRemoteAndToken(orca, status)
 
+  if (missingOverleafRemote || !remote) {
+    return {
+      remote: 'overleaf',
+      remoteBranch: 'master',
+      localBranch,
+      isOverleaf: true,
+      ahead: 0,
+      behind: 0,
+      inMerge: Boolean(status.inMerge),
+      localFiles: [],
+      remoteFiles: [],
+      overlappingFiles: [],
+      dirtyOverlapFiles: [],
+      dirtyOtherFiles: [],
+      conflictFiles: [],
+      blocked: MISSING_OVERLEAF_REMOTE_MSG
+    }
+  }
+
+  const overleafExclude = isOverleaf ? await computeOverleafExcludedTrackedFiles(backend) : []
+  const [counts, state] = await Promise.all([
+    backend
+      .gitSync({
+        action: 'counts',
+        remote,
+        branch: localBranch,
+        targetBranch: remoteBranch,
+        ...(overleafExclude.length > 0 ? { overleafExclude } : {})
+      })
+      .catch(() => ({ ok: false, code: -1, ahead: status.sync?.ahead ?? 0, behind: status.sync?.behind ?? 0 })),
+    backend.gitMergeState
+      ? backend
+          .gitMergeState({
+            remote,
+            targetBranch: remoteBranch,
+            ...(overleafExclude.length > 0 ? { overleafExclude } : {})
+          })
+          .catch(() => null)
+      : Promise.resolve(null)
+  ])
+
+  return {
+    remote,
+    remoteBranch,
+    localBranch,
+    isOverleaf,
+    ahead: counts.ahead ?? status.sync?.ahead ?? 0,
+    behind: counts.behind ?? status.sync?.behind ?? 0,
+    inMerge: state?.inMerge ?? Boolean(status.inMerge),
+    localFiles: state?.localFiles ?? [],
+    remoteFiles: state?.remoteFiles ?? [],
+    overlappingFiles: state?.overlappingFiles ?? [],
+    dirtyOverlapFiles: state?.dirtyOverlapFiles ?? [],
+    dirtyOtherFiles: state?.dirtyOtherFiles ?? [],
+    conflictFiles: state?.conflictFiles ?? []
+  }
+}
+
+export async function collabPull({
+  orca,
+  projectDir,
+  transport,
+  workspace,
+  mode = 'ff-only',
+  discardDirtyOverlap = false
+}: {
+  orca: OrcaWorkerApi
+  projectDir: string
+  transport: CompileTransport
+  workspace?: WorkspaceEntry | null
+  mode: 'ff-only' | MergeStrategy
+  discardDirtyOverlap?: boolean
+}): Promise<{
+  ok: boolean
+  diverged?: boolean
+  dirtyOverlap?: string[]
+  conflicts?: string[]
+  conflictFiles?: MergeConflictFile[]
+  message?: string
+  status: CollabStatus
+}> {
+  const status = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true, emit: false })
+  const backend = createCollabBackend(projectDir, transport, workspace)
+  const { remote, localBranch, remoteBranch, isOverleaf, token, missingOverleafRemote } =
+    await resolveTargetRemoteAndToken(orca, status)
+
+  if (missingOverleafRemote || !remote) {
+    return { ok: false, message: MISSING_OVERLEAF_REMOTE_MSG, status }
+  }
   if (isOverleaf && !token) {
     return { ok: false, message: 'Overleaf Git token required.', status }
   }
 
-  const action = mode === 'merge' ? 'merge' : 'pull_ff'
-  const res = await backend.gitSync({
+  const isMergeMode = mode !== 'ff-only'
+  const action = isMergeMode ? 'merge' : 'pull_ff'
+  const strategy: 'default' | 'theirs' | 'ours' = mode === 'theirs' ? 'theirs' : mode === 'ours' ? 'ours' : 'default'
+  const overleafExclude = isOverleaf ? await computeOverleafExcludedTrackedFiles(backend) : []
+  let effectiveRemoteBranch = remoteBranch
+
+  // For merge strategies, ensure the remote ref is fresh and compute any overlapping dirty files
+  // if the user explicitly opted to replace them.
+  let discardDirtyFiles: string[] | undefined
+  if (isMergeMode) {
+    const fetchRes = await backend.gitSync({
+      action: 'fetch',
+      remote,
+      branch: localBranch,
+      targetBranch: effectiveRemoteBranch,
+      ...(overleafExclude.length > 0 ? { overleafExclude } : {}),
+      ...(token ? { credential: { kind: 'askpass-token', token } } : {})
+    })
+    if (fetchRes.ok) {
+      invalidateCollabCache(hostKeyOf(workspace, transport), projectDir)
+      const fresh = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true, emit: false })
+      if (fresh.sync?.remote === remote && fresh.sync.remoteBranch) {
+        effectiveRemoteBranch = fresh.sync.remoteBranch
+      }
+    }
+    if (discardDirtyOverlap && backend.gitMergeState) {
+      const preState = await backend
+        .gitMergeState({
+          remote,
+          targetBranch: effectiveRemoteBranch,
+          ...(overleafExclude.length > 0 ? { overleafExclude } : {})
+        })
+        .catch(() => null)
+      if (preState && preState.dirtyOverlapFiles.length > 0) {
+        discardDirtyFiles = preState.dirtyOverlapFiles
+      }
+    }
+  }
+
+  let res = await backend.gitSync({
     action,
     remote,
     branch: localBranch,
-    targetBranch: remoteBranch,
+    targetBranch: effectiveRemoteBranch,
+    ...(overleafExclude.length > 0 ? { overleafExclude } : {}),
+    ...(isMergeMode ? { strategy, ...(discardDirtyFiles ? { discardDirtyFiles } : {}) } : {}),
     ...(token ? { credential: { kind: 'askpass-token', token } } : {})
   })
+
+  // If Overleaf uses a different default branch (e.g. `main` vs `master`) and this clone hasn't
+  // fetched it yet, fetch once to discover the remote's actual branch and retry the pull.
+  if (!res.ok && isOverleaf && /couldn't find remote ref/i.test(res.stderr || '')) {
+    const fetchRes = await backend.gitSync({
+      action: 'fetch',
+      remote,
+      branch: localBranch,
+      targetBranch: effectiveRemoteBranch,
+      ...(overleafExclude.length > 0 ? { overleafExclude } : {}),
+      ...(token ? { credential: { kind: 'askpass-token', token } } : {})
+    })
+    if (fetchRes.ok) {
+      invalidateCollabCache(hostKeyOf(workspace, transport), projectDir)
+      const redetected = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true, emit: false })
+      const discoveredBranch =
+        redetected.sync?.remote === remote
+          ? redetected.sync.remoteBranch
+          : effectiveRemoteBranch === 'master'
+            ? 'main'
+            : 'master'
+      if (discoveredBranch && discoveredBranch !== effectiveRemoteBranch) {
+        effectiveRemoteBranch = discoveredBranch
+        res = await backend.gitSync({
+          action,
+          remote,
+          branch: localBranch,
+          targetBranch: effectiveRemoteBranch,
+          ...(overleafExclude.length > 0 ? { overleafExclude } : {}),
+          ...(isMergeMode ? { strategy, ...(discardDirtyFiles ? { discardDirtyFiles } : {}) } : {}),
+          ...(token ? { credential: { kind: 'askpass-token', token } } : {})
+        })
+      }
+    }
+  }
 
   invalidateCollabCache(hostKeyOf(workspace, transport), projectDir)
   const updated = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true })
 
   let errorMsg: string | undefined
+  let diverged = false
+  let dirtyOverlap: string[] | undefined
+  let conflictFiles: MergeConflictFile[] | undefined
+
   if (!res.ok) {
     const rawStderr = res.stderr || ''
     if (
       mode === 'ff-only' &&
       /not possible to fast-forward|cannot fast-forward|diverging branches/i.test(rawStderr)
     ) {
+      diverged = true
       errorMsg = 'Remote branch has diverged and cannot be fast-forwarded. Choose "Merge" to combine remote and local changes.'
+    } else if (/would be overwritten by merge/i.test(rawStderr)) {
+      const state = backend.gitMergeState
+        ? await backend.gitMergeState({ remote, targetBranch: effectiveRemoteBranch }).catch(() => null)
+        : null
+      dirtyOverlap = state?.dirtyOverlapFiles ?? []
+      errorMsg =
+        dirtyOverlap.length > 0
+          ? `Uncommitted local edits in ${dirtyOverlap.join(', ')} overlap with ${remote}/${effectiveRemoteBranch}.`
+          : 'Uncommitted local changes overlap with incoming remote changes.'
+    } else if (res.conflicts && res.conflicts.length > 0) {
+      const state = backend.gitMergeState
+        ? await backend.gitMergeState({ remote, targetBranch: effectiveRemoteBranch }).catch(() => null)
+        : null
+      conflictFiles = state?.conflictFiles
+      errorMsg = `Merge paused with conflicts in ${res.conflicts.length} file(s). Resolve conflicts to finish.`
     } else {
       errorMsg = redact(rawStderr || 'Git pull failed', [token])
     }
@@ -138,8 +363,42 @@ export async function collabPull({
 
   return {
     ok: res.ok,
+    ...(diverged ? { diverged: true } : {}),
+    ...(dirtyOverlap && dirtyOverlap.length > 0 ? { dirtyOverlap } : {}),
     ...(res.conflicts && res.conflicts.length > 0 ? { conflicts: res.conflicts } : {}),
+    ...(conflictFiles && conflictFiles.length > 0 ? { conflictFiles } : {}),
     ...(errorMsg ? { message: errorMsg } : {}),
+    status: updated
+  }
+}
+
+export async function collabResolveMerge({
+  orca,
+  projectDir,
+  transport,
+  workspace,
+  action,
+  resolutions
+}: {
+  orca: OrcaWorkerApi
+  projectDir: string
+  transport: CompileTransport
+  workspace?: WorkspaceEntry | null
+  action: 'complete' | 'abort'
+  resolutions?: Array<{ rel: string; text?: string; pick?: 'ours' | 'theirs' }>
+}): Promise<{ ok: boolean; conflicts?: string[]; message?: string; status: CollabStatus }> {
+  const backend = createCollabBackend(projectDir, transport, workspace)
+  if (!backend.gitResolveMerge) {
+    const status = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true })
+    return { ok: false, message: 'Merge resolution is not supported on this backend.', status }
+  }
+  const res = await backend.gitResolveMerge({ action, resolutions })
+  invalidateCollabCache(hostKeyOf(workspace, transport), projectDir)
+  const updated = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true })
+  return {
+    ok: res.ok,
+    ...(res.conflicts && res.conflicts.length > 0 ? { conflicts: res.conflicts } : {}),
+    ...(!res.ok ? { message: res.stderr || (action === 'abort' ? 'Failed to abort merge.' : 'Failed to complete merge.') } : {}),
     status: updated
   }
 }
@@ -158,11 +417,39 @@ export async function collabPushPreflight({
   prunePreflights()
   const status = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true, emit: false })
   const backend = createCollabBackend(projectDir, transport, workspace)
-  const { remote, localBranch, remoteBranch, isOverleaf } = await resolveTargetRemoteAndToken(orca, status)
+  const { remote, localBranch, remoteBranch, isOverleaf, missingOverleafRemote } =
+    await resolveTargetRemoteAndToken(orca, status)
 
-  const counts = await backend
-    .gitSync({ action: 'counts', remote, branch: localBranch, targetBranch: remoteBranch })
-    .catch(() => ({ ok: false, code: -1, ahead: status.sync?.ahead ?? 0, behind: status.sync?.behind ?? 0 }))
+  if (missingOverleafRemote || !remote) {
+    return {
+      preflightId: randomUUID(),
+      expiresAt: Date.now() + PREFLIGHT_TTL_MS,
+      target: { remote: 'overleaf', branch: 'master', kind: 'overleaf' },
+      commits: 0,
+      behind: 0,
+      files: [],
+      risk: 'none',
+      reasons: [],
+      affectedExternalThreads: [],
+      blocked: MISSING_OVERLEAF_REMOTE_MSG
+    }
+  }
+
+  const overleafExclude = isOverleaf ? await computeOverleafExcludedTrackedFiles(backend) : []
+  const overleafExcludedSet = new Set(overleafExclude)
+
+  const [counts, uncommitted] = await Promise.all([
+    backend
+      .gitSync({
+        action: 'counts',
+        remote,
+        branch: localBranch,
+        targetBranch: remoteBranch,
+        ...(overleafExclude.length > 0 ? { overleafExclude } : {})
+      })
+      .catch(() => ({ ok: false, code: -1, ahead: status.sync?.ahead ?? 0, behind: status.sync?.behind ?? 0 })),
+    backend.gitWorkingChanges ? backend.gitWorkingChanges().catch(() => []) : Promise.resolve([])
+  ])
 
   const commits = counts.ahead ?? 0
   const behind = counts.behind ?? 0
@@ -194,6 +481,7 @@ export async function collabPushPreflight({
   }
 
   for (const item of diffStat.numstat) {
+    if (overleafExcludedSet.has(item.rel)) continue
     const fileDiff = hunksByFile.get(item.rel)
     const eolRatio = eolMap.get(item.rel) ?? 0
     const eolChurn = eolRatio >= 0.3 && (item.added + item.deleted) > 0
@@ -226,8 +514,12 @@ export async function collabPushPreflight({
     }
   }
 
-  if (isOverleaf && status.review.tracked) {
-    reasons.push('review files (.lumen-review/) are git-tracked and will appear in your Overleaf project')
+  const reviewExcludedFromOverleaf =
+    overleafExcludedSet.size > 0 &&
+    (overleafExclude.some((p) => p === '.lumen-review' || p.startsWith('.lumen-review/')) || !status.review.tracked)
+
+  if (isOverleaf && status.review.tracked && !reviewExcludedFromOverleaf) {
+    reasons.push('review files (.lumen-review/) are git-tracked and will appear in your Overleaf project (you can exclude them in Ignore rules → Overleaf only)')
   }
 
   const preflightId = randomUUID()
@@ -244,6 +536,8 @@ export async function collabPushPreflight({
     risk,
     reasons,
     affectedExternalThreads,
+    uncommitted,
+    ...(overleafExclude.length > 0 ? { overleafExcluded: overleafExclude } : {}),
     ...(behind > 0 ? { blocked: `Remote is ${behind} commit(s) ahead. Pull first.` } : {})
   }
 
@@ -310,11 +604,13 @@ export async function collabPush({
   }
 
   const backend = createCollabBackend(projectDir, transport, workspace)
+  const overleafExclude = stored.isOverleaf ? await computeOverleafExcludedTrackedFiles(backend) : []
   const res = await backend.gitSync({
     action: 'push',
     remote: stored.remote,
     branch: stored.localBranch,
     targetBranch: stored.branch,
+    ...(overleafExclude.length > 0 ? { overleafExclude } : {}),
     ...(token ? { credential: { kind: 'askpass-token', token } } : {})
   })
 
@@ -325,6 +621,37 @@ export async function collabPush({
   return {
     ok: res.ok,
     ...(!res.ok ? { message: redact(res.stderr || 'Git push failed', [token]) } : {}),
+    status: updated
+  }
+}
+
+export async function collabCommitFiles({
+  orca,
+  projectDir,
+  transport,
+  workspace,
+  paths,
+  message
+}: {
+  orca: OrcaWorkerApi
+  projectDir: string
+  transport: CompileTransport
+  workspace?: WorkspaceEntry | null
+  paths: string[]
+  message: string
+}): Promise<{ ok: boolean; commit?: string; message?: string; status: CollabStatus }> {
+  const backend = createCollabBackend(projectDir, transport, workspace)
+  if (!backend.gitCommitFiles) {
+    const status = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true })
+    return { ok: false, message: 'Committing files is not supported on this backend.', status }
+  }
+  const res = await backend.gitCommitFiles({ paths, message })
+  invalidateCollabCache(hostKeyOf(workspace, transport), projectDir)
+  const updated = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true })
+  return {
+    ok: res.ok,
+    ...(res.commit ? { commit: res.commit } : {}),
+    ...(!res.ok ? { message: res.stderr || 'Git commit failed.' } : {}),
     status: updated
   }
 }

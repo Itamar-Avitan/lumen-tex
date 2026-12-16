@@ -321,7 +321,15 @@ export interface SyncCounts {
 }
 
 export interface CollabSetupStep {
-  id: 'keyring' | 'overleaf-token' | 'gh-install' | 'gh-auth' | 'gh-link-pr' | 'review-sharing' | 'move-embedded-credential'
+  id:
+    | 'keyring'
+    | 'overleaf-remote'
+    | 'overleaf-token'
+    | 'gh-install'
+    | 'gh-auth'
+    | 'gh-link-pr'
+    | 'review-sharing'
+    | 'move-embedded-credential'
   title: string
   done: boolean
   detail?: string
@@ -387,9 +395,69 @@ export interface CollabStatus {
     uncommitted: number
   }
   outbox: { pending: number; needsPush: number; failed: number }
+  /** True when git has an active MERGE_HEAD or CHERRY_PICK_HEAD (unresolved merge in progress). */
+  inMerge?: boolean
+  /** Count of uncommitted working-tree files (modified/added/deleted/untracked). */
+  uncommittedCount?: number
   setup: CollabSetupStep[]
   checkedAt: number
   message?: string
+}
+
+export interface UncommittedFileEntry {
+  rel: string
+  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked'
+  staged: boolean
+  unstaged: boolean
+}
+
+export type IgnoreScope = 'gitignore' | 'local' | 'overleaf'
+
+export interface IgnoreScopeState {
+  scope: IgnoreScope
+  exists: boolean
+  enabledPresetIds: string[]
+  customPatterns: string[]
+  /** Files matched by rules in this scope that are still tracked by Git (relevant for gitignore/local). */
+  stillTrackedFiles: string[]
+  /** Tracked files currently excluded from Overleaf pushes (relevant for overleaf scope). */
+  excludedTrackedFiles: string[]
+}
+
+export interface IgnoreManagerState {
+  isGitRepo: boolean
+  hasOverleaf: boolean
+  scopes: Record<IgnoreScope, IgnoreScopeState>
+  /** Project files & folders available in the picker. */
+  entries: Array<{ path: string; isDir: boolean; tracked: boolean; uncommitted: boolean }>
+}
+
+export type MergeStrategy = 'merge' | 'theirs' | 'ours'
+
+export interface MergeConflictFile {
+  rel: string
+  content: string
+  ours: string | null
+  theirs: string | null
+  base: string | null
+  binary?: boolean
+}
+
+export interface MergePreview {
+  remote: string
+  remoteBranch: string
+  localBranch: string
+  isOverleaf: boolean
+  ahead: number
+  behind: number
+  inMerge: boolean
+  localFiles: string[]
+  remoteFiles: string[]
+  overlappingFiles: string[]
+  dirtyOverlapFiles: string[]
+  dirtyOtherFiles: string[]
+  conflictFiles: MergeConflictFile[]
+  blocked?: string
 }
 
 export interface PushPreflight {
@@ -402,6 +470,10 @@ export interface PushPreflight {
   risk: 'none' | 'low' | 'high'
   reasons: string[]
   affectedExternalThreads: Array<{ id: string; file: string; line: number }>
+  /** Uncommitted working-tree files that will NOT be pushed unless committed first. */
+  uncommitted?: UncommittedFileEntry[]
+  /** Tracked files that will be excluded from Overleaf via .overleafignore on this push. */
+  overleafExcluded?: string[]
   /** Set when the push must not proceed (e.g. behind > 0). */
   blocked?: string
 }
@@ -858,7 +930,26 @@ declare module 'orca' {
       output: CollabStatus
     }
     'collab.pull': {
-      input: Loc & { mode: 'ff-only' | 'merge' }
+      input: Loc & { mode: 'ff-only' | MergeStrategy; discardDirtyOverlap?: boolean }
+      output: {
+        ok: boolean
+        diverged?: boolean
+        dirtyOverlap?: string[]
+        conflicts?: string[]
+        conflictFiles?: MergeConflictFile[]
+        message?: string
+        status: CollabStatus
+      }
+    }
+    'collab.mergePreview': {
+      input: Loc
+      output: MergePreview
+    }
+    'collab.resolveMerge': {
+      input: Loc & {
+        action: 'complete' | 'abort'
+        resolutions?: Array<{ rel: string; text?: string; pick?: 'ours' | 'theirs' }>
+      }
       output: { ok: boolean; conflicts?: string[]; message?: string; status: CollabStatus }
     }
     'collab.pushPreflight': {
@@ -868,6 +959,26 @@ declare module 'orca' {
     'collab.push': {
       input: Loc & { preflightId: string; acknowledgeRisk?: boolean }
       output: { ok: boolean; message?: string; status: CollabStatus }
+    }
+    'collab.commitFiles': {
+      input: Loc & { paths: string[]; message: string }
+      output: { ok: boolean; commit?: string; message?: string; status: CollabStatus }
+    }
+    'collab.ignoreGet': {
+      input: Loc
+      output: IgnoreManagerState
+    }
+    'collab.ignoreSave': {
+      input: Loc & {
+        scope: IgnoreScope
+        enabledPresetIds: string[]
+        customPatterns: string[]
+      }
+      output: { ok: boolean; message?: string; state: IgnoreManagerState; status: CollabStatus }
+    }
+    'collab.ignoreUntrack': {
+      input: Loc & { paths: string[] }
+      output: { ok: boolean; message?: string; state: IgnoreManagerState; status: CollabStatus }
     }
 
     // GitHub PR review sync

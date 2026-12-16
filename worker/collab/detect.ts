@@ -18,6 +18,7 @@ import { getSecretsProtection, readSecretSafe, SECRET_GIT_TOKEN } from '../revie
 import type { CompileTransport, WorkspaceEntry } from '../transport/index'
 import { createCollabBackend, type CollabProbe } from './backend'
 import { classifyRemote } from './classify'
+import { computeOverleafExcludedTrackedFiles } from './ignore'
 import { getGhRateLimit, resolveGhRunner } from './gh/cli'
 import { readOutbox } from './gh/outbox'
 import { detectPrForBranch, fetchPrByNumber, readStoredPrLink, writeStoredPrLink } from './gh/pr'
@@ -89,10 +90,20 @@ export function evaluateCollabClassification(
 
   const upstreamRemote = remotes.find((r) => r.isUpstream) ?? null
   const networkRemotes = remotes.filter((r) => r.kind !== 'local-path')
-  const overleafRemote = remotes.find((r) => r.kind === 'overleaf') ?? null
+  const sharedRemotes = remotes.filter((r) => isSharedKind(r.kind))
+  const overleafRemote =
+    (upstreamRemote?.kind === 'overleaf' ? upstreamRemote : null) ??
+    remotes.find((r) => r.kind === 'overleaf') ??
+    null
   const overleafSyncId = parseOverleafSyncProjectId(probe.overleafSyncFile)
   const overleafProjectId = overleafRemote?.overleafProjectId ?? overleafSyncId
   const githubRemote = remotes.find((r) => r.kind === 'github' || r.kind === 'ghe') ?? null
+  const preferredSharedRemote =
+    (upstreamRemote && isSharedKind(upstreamRemote.kind) ? upstreamRemote : null) ??
+    sharedRemotes.find((r) => r.name === 'origin') ??
+    githubRemote ??
+    sharedRemotes[0] ??
+    null
 
   let detected: CollabTier = 'personal'
   let provider: SharedProvider | null = null
@@ -117,31 +128,56 @@ export function evaluateCollabClassification(
     reason = overleafRemote
       ? `${overleafRemote.name} → ${overleafRemote.displayUrl}`
       : 'Overleaf project metadata (.overleaf-sync)'
-  } else if (networkRemotes.length > 0) {
+  } else if (preferredSharedRemote) {
     detected = 'shared'
-    primaryRemote = remotes.find((r) => r.name === 'origin' && r.kind !== 'local-path') ?? networkRemotes[0]
+    primaryRemote = preferredSharedRemote
     provider = remoteKindToProvider(primaryRemote.kind)
     reason = `${primaryRemote.name} → ${primaryRemote.displayUrl}`
   }
 
   const effective: CollabTier = override !== 'auto' ? override : detected
-  if (effective === 'shared' && !provider) {
-    provider = githubRemote ? remoteKindToProvider(githubRemote.kind) : primaryRemote ? remoteKindToProvider(primaryRemote.kind) : 'generic'
-  }
-  if (effective !== 'shared') {
+  if (override !== 'auto') {
+    if (effective === 'overleaf') {
+      primaryRemote = overleafRemote
+      provider = null
+      reason = overleafRemote
+        ? `${overleafRemote.name} → ${overleafRemote.displayUrl}${overleafRemote.isUpstream ? ` (upstream of ${probe.branch ?? 'HEAD'})` : ''}`
+        : overleafSyncId
+          ? 'Overleaf project metadata (.overleaf-sync)'
+          : 'No Overleaf Git remote configured'
+    } else if (effective === 'shared') {
+      primaryRemote = preferredSharedRemote
+      provider = primaryRemote
+        ? remoteKindToProvider(primaryRemote.kind)
+        : githubRemote
+          ? remoteKindToProvider(githubRemote.kind)
+          : 'generic'
+      reason = primaryRemote
+        ? `${primaryRemote.name} → ${primaryRemote.displayUrl}${primaryRemote.isUpstream ? ` (upstream of ${probe.branch ?? 'HEAD'})` : ''}`
+        : 'No Git remote configured'
+    } else {
+      primaryRemote = null
+      provider = null
+      reason = probe.isGitRepo ? 'Local Git repository' : 'Local project folder'
+    }
+  } else if (effective !== 'shared') {
     provider = null
   }
 
   const caps = new Set<CollabStatus['capabilities'][number]>()
   if (probe.isGitRepo) caps.add('commit-review')
   if (effective === 'overleaf' || overleafRemote || overleafProjectId) {
-    caps.add('sync')
-    caps.add('push-preflight')
     caps.add('overleaf-bridge')
   }
-  if (effective === 'shared') {
+  if (effective === 'overleaf' && primaryRemote) {
     caps.add('sync')
     caps.add('push-preflight')
+  }
+  if (effective === 'shared') {
+    if (primaryRemote) {
+      caps.add('sync')
+      caps.add('push-preflight')
+    }
     if ((provider === 'github' || provider === 'ghe') && opts.githubSync !== false) {
       caps.add('pr-sync')
     }
@@ -329,16 +365,46 @@ export async function detectCollabStatus({
   }
 
   if (cls.primaryRemote && probe.isGitRepo) {
+    const isUpstreamRemote = probe.upstream?.remote === cls.primaryRemote.name
+    const detectedRemoteBranch = probe.remoteBranches?.[cls.primaryRemote.name] ?? null
     const remoteBranch =
       cls.primaryRemote.kind === 'overleaf'
-        ? 'master'
-        : probe.upstream?.mergeRef?.replace(/^refs\/heads\//, '') || probe.branch || 'main'
+        ? detectedRemoteBranch || 'master'
+        : (isUpstreamRemote ? probe.upstream?.mergeRef?.replace(/^refs\/heads\//, '') : null) ||
+          detectedRemoteBranch ||
+          probe.branch ||
+          'main'
+    let ahead = 0
+    let behind = 0
+    const overleafExclude =
+      cls.primaryRemote.kind === 'overleaf' ? await computeOverleafExcludedTrackedFiles(backend) : []
+    if (isUpstreamRemote && probe.trackingCounts && cls.primaryRemote.kind !== 'overleaf') {
+      ahead = probe.trackingCounts.ahead
+      behind = probe.trackingCounts.behind
+    } else if (probe.head) {
+      const counts = await backend
+        .gitSync({
+          action: 'counts',
+          remote: cls.primaryRemote.name,
+          branch: probe.branch || 'master',
+          targetBranch: remoteBranch,
+          ...(overleafExclude.length > 0 ? { overleafExclude } : {})
+        })
+        .catch(() => null)
+      if (counts?.ok) {
+        ahead = counts.ahead ?? 0
+        behind = counts.behind ?? 0
+      } else if (isUpstreamRemote && probe.trackingCounts) {
+        ahead = probe.trackingCounts.ahead
+        behind = probe.trackingCounts.behind
+      }
+    }
     sync = {
       remote: cls.primaryRemote.name,
       localBranch: probe.branch,
       remoteBranch,
-      ahead: probe.trackingCounts?.ahead ?? 0,
-      behind: probe.trackingCounts?.behind ?? 0,
+      ahead,
+      behind,
       fetchedAt: probe.fetchHeadMtimeMs,
       stale: probe.fetchHeadMtimeMs === null
     }
@@ -359,6 +425,14 @@ export async function detectCollabStatus({
     }
 
     if (cls.effective === 'overleaf') {
+      if (!cls.overleafRemote) {
+        readiness = 'needs-setup'
+        setup.push({
+          id: 'overleaf-remote',
+          title: 'Add Overleaf Git remote (git.overleaf.com/<projectId>)',
+          done: false
+        })
+      }
       if (protection === 'unavailable') {
         readiness = 'needs-setup'
         setup.push({ id: 'keyring', title: "Orca's encrypted secret store required for Overleaf token", done: false })
@@ -514,6 +588,8 @@ export async function detectCollabStatus({
       uncommitted: probe.review.uncommitted
     },
     outbox: outboxSummary,
+    ...(probe.inMerge ? { inMerge: true } : {}),
+    ...(typeof probe.uncommittedCount === 'number' ? { uncommittedCount: probe.uncommittedCount } : {}),
     setup,
     checkedAt: Date.now()
   }

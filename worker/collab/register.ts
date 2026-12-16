@@ -28,7 +28,16 @@ import {
 import { createReviewPr, listPrs, validatePrNumber, writeStoredPrLink } from './gh/pr'
 import { readCachedPrThreads, syncPrThreads } from './gh/threads'
 import { redact } from './redact'
-import { collabFetch, collabPull, collabPush, collabPushPreflight } from './sync'
+import { collabIgnoreGet, collabIgnoreSave, collabIgnoreUntrack } from './ignore'
+import {
+  collabCommitFiles,
+  collabFetch,
+  collabMergePreview,
+  collabPull,
+  collabPush,
+  collabPushPreflight,
+  collabResolveMerge
+} from './sync'
 
 export interface CollabRegisterDeps {
   resolveTarget(input: Loc): Promise<ResolvedTarget | null>
@@ -244,13 +253,38 @@ export function registerCollabHandlers(orca: OrcaWorkerApi, deps: CollabRegister
 
   orca.panels.handle('collab.pull', async (input) => {
     const target = await requireTarget(input)
-    const mode = input?.mode === 'merge' ? 'merge' : 'ff-only'
+    const mode =
+      input?.mode === 'merge' || input?.mode === 'theirs' || input?.mode === 'ours' ? input.mode : 'ff-only'
     return collabPull({
       orca,
       projectDir: target.projectDir,
       transport: target.transport,
       workspace: target.workspace,
-      mode
+      mode,
+      discardDirtyOverlap: Boolean(input?.discardDirtyOverlap)
+    })
+  })
+
+  orca.panels.handle('collab.mergePreview', async (input) => {
+    const target = await requireTarget(input)
+    return collabMergePreview({
+      orca,
+      projectDir: target.projectDir,
+      transport: target.transport,
+      workspace: target.workspace
+    })
+  })
+
+  orca.panels.handle('collab.resolveMerge', async (input) => {
+    const target = await requireTarget(input)
+    const action = input?.action === 'abort' ? 'abort' : 'complete'
+    return collabResolveMerge({
+      orca,
+      projectDir: target.projectDir,
+      transport: target.transport,
+      workspace: target.workspace,
+      action,
+      resolutions: Array.isArray(input?.resolutions) ? input.resolutions : undefined
     })
   })
 
@@ -276,6 +310,66 @@ export function registerCollabHandlers(orca: OrcaWorkerApi, deps: CollabRegister
       workspace: target.workspace,
       preflightId: input.preflightId,
       acknowledgeRisk: Boolean(input.acknowledgeRisk)
+    })
+  })
+
+  orca.panels.handle('collab.commitFiles', async (input) => {
+    const target = await requireTarget(input)
+    if (!Array.isArray(input?.paths) || typeof input?.message !== 'string') {
+      fail('invalid_params', 'paths[] and message are required')
+    }
+    return collabCommitFiles({
+      orca,
+      projectDir: target.projectDir,
+      transport: target.transport,
+      workspace: target.workspace,
+      paths: input.paths.filter((p): p is string => typeof p === 'string'),
+      message: input.message
+    })
+  })
+
+  orca.panels.handle('collab.ignoreGet', async (input) => {
+    const target = await requireTarget(input)
+    return collabIgnoreGet({
+      orca,
+      projectDir: target.projectDir,
+      transport: target.transport,
+      workspace: target.workspace
+    })
+  })
+
+  orca.panels.handle('collab.ignoreSave', async (input) => {
+    const target = await requireTarget(input)
+    const scope =
+      input?.scope === 'gitignore' || input?.scope === 'local' || input?.scope === 'overleaf'
+        ? input.scope
+        : fail('invalid_params', 'Invalid ignore scope')
+    return collabIgnoreSave({
+      orca,
+      projectDir: target.projectDir,
+      transport: target.transport,
+      workspace: target.workspace,
+      scope,
+      enabledPresetIds: Array.isArray(input?.enabledPresetIds)
+        ? input.enabledPresetIds.filter((s): s is string => typeof s === 'string')
+        : [],
+      customPatterns: Array.isArray(input?.customPatterns)
+        ? input.customPatterns.filter((s): s is string => typeof s === 'string')
+        : []
+    })
+  })
+
+  orca.panels.handle('collab.ignoreUntrack', async (input) => {
+    const target = await requireTarget(input)
+    if (!Array.isArray(input?.paths)) {
+      fail('invalid_params', 'paths[] is required')
+    }
+    return collabIgnoreUntrack({
+      orca,
+      projectDir: target.projectDir,
+      transport: target.transport,
+      workspace: target.workspace,
+      paths: input.paths.filter((p): p is string => typeof p === 'string')
     })
   })
 

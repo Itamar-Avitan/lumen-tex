@@ -91,9 +91,10 @@ Lumen TeX automatically classifies your workspace (override anytime in the Colla
 1. **Personal** *(no remote)*
    - Review threads and suggested edits stay in `.lumen-review/` and are kept untracked locally via `.git/info/exclude`.
 2. **Overleaf** *(official Git Bridge)*
-   - Connect your Overleaf project's Git remote (`https://git.overleaf.com/<projectId>`) in the Collaboration Wizard.
+   - Connect your Overleaf project's Git remote (`https://git.overleaf.com/<projectId>`) in the Collaboration Wizard. Works standalone or alongside a GitHub/SSH `origin` remote, automatically detecting whether Overleaf uses `main` or `master`.
    - Store your Overleaf Git Authentication Token in **Orca's encrypted plugin secret store** (`orca.secrets`); Lumen passes it ephemerally to `git` via `GIT_ASKPASS` (never written into `.git/config` or URLs).
-   - Pull, push (with preflight checks against accidental sidecar pushes), or exchange `changes`-package markup offline.
+   - **Commit & Push, Sync & Merge, and Interactive Conflict Resolver**: commit selected modified files directly inside the Push Preflight dialog; merge diverged branches with **Smart Merge**, **Use Overleaf/Remote as Truth**, or **Keep Local as Truth**, and resolve any same-line conflicts hunk-by-hunk (or hand-edit the final text) in-editor.
+   - **3-Scope Ignore Rules Manager**: manage **Shared (`.gitignore`)**, **Local only (`.git/info/exclude`)**, and **Overleaf only (`.overleafignore`)** rules using classic LaTeX/OS/review presets or a project file picker — keeping `.lumen-review/`, `.github/`, and scripts tracked on GitHub while automatically stripping them from Overleaf pushes (and preserving them untouched when pulling Overleaf edits back).
    - *Note*: Lumen TeX contains no Overleaf source code. Overleaf integration uses only Overleaf's documented Git integration.
 3. **Shared Git / GitHub PR**
    - Link or create a GitHub PR via the `gh` CLI, publish review comments/suggestions through a serialized outbox queue, and keep `.lumen-review/` synced with collaborators in Git.
@@ -155,7 +156,7 @@ Lumen TeX is a `trusted-worker` plugin (`main: worker/main.ts` in `orca-plugin.j
 | `terminal:send` | Send a structured prompt to your chosen terminal **only when you explicitly click Ask an Agent** (never automatic). |
 | **Trusted worker processes** | Runs in a separate Node.js process (`worker/main.ts`) with your user account's permissions. Spawns external tools (`latexmk`, `pdflatex`, `xelatex`, `lualatex`, `bibtex`, `biber`, `kpsewhich`, `dvisvgm`, `git`, `latexdiff`, `git-latexdiff`, `gh`, `ssh`, and `python3` on remote SSH hosts) with `shell: false`. |
 | **Network endpoints** | **Zero telemetry.** Outbound requests happen only for active features: `doi.org`, `api.crossref.org`, `export.arxiv.org`, `api2.openreview.net` (when you resolve a citation); `127.0.0.1:23119` (optional local Zotero / Better BibTeX probe); `github.com` / GHE via `gh` (when `githubSync` is on; can be disabled); `git.overleaf.com` (only when you configure Overleaf Git Bridge). |
-| **Workspace files created** | When used: `.lumen-review/` (review threads/suggestions), `.lumen/agent-suggestions/` (agent proposals), `.git/info/exclude` (private review excludes), and cached `lumen-results.tex` virtual overlays. |
+| **Workspace files created** | When used: `.lumen-review/` (review threads/suggestions), `.lumen/agent-suggestions/` (agent proposals), `.gitignore` / `.git/info/exclude` / `.overleafignore` (when saved in Ignore Rules), and cached `lumen-results.tex` virtual overlays. |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for architecture details and [`SECURITY.md`](SECURITY.md) for vulnerability reporting.
 

@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import type { GitDiffFile } from '../../src/protocol'
+import type { GitDiffFile, IgnoreScope, MergeConflictFile, UncommittedFileEntry } from '../../src/protocol'
 import { parseUnifiedDiff, validateGitRev } from '../review/git-diff'
 import { isInside, relativeSegments } from '../tex/paths'
 import { detectTools } from '../tex/tools'
@@ -35,6 +35,9 @@ export interface CollabProbe {
   ghPath: string | null
   gitUserName?: string | null
   sshAliases?: Record<string, string>
+  remoteBranches?: Record<string, string>
+  inMerge?: boolean
+  uncommittedCount?: number
 }
 
 export type GitSyncAction = 'fetch' | 'ls_remote' | 'pull_ff' | 'merge' | 'push' | 'counts'
@@ -44,7 +47,43 @@ export interface GitSyncParams {
   remote: string
   branch: string
   targetBranch?: string
+  strategy?: 'default' | 'theirs' | 'ours'
+  discardDirtyFiles?: string[]
+  /** Repo-relative tracked paths to omit when syncing with Overleaf via `.overleafignore`. */
+  overleafExclude?: string[]
   credential?: { kind: 'askpass-token'; token: string }
+}
+
+export interface GitIgnoreReadResult {
+  isGitRepo: boolean
+  gitignore: { exists: boolean; text: string }
+  local: { exists: boolean; text: string }
+  overleaf: { exists: boolean; text: string }
+  trackedFiles: string[]
+  untrackedFiles: string[]
+  uncommittedFiles: string[]
+  extraDirs?: string[]
+}
+
+export interface GitMergeStateResult {
+  inMerge: boolean
+  localFiles: string[]
+  remoteFiles: string[]
+  overlappingFiles: string[]
+  dirtyOverlapFiles: string[]
+  dirtyOtherFiles: string[]
+  conflictFiles: MergeConflictFile[]
+}
+
+export interface GitResolveMergeParams {
+  action: 'complete' | 'abort'
+  resolutions?: Array<{ rel: string; text?: string; pick?: 'ours' | 'theirs' }>
+}
+
+export interface GitResolveMergeResult {
+  ok: boolean
+  conflicts?: string[]
+  stderr?: string
 }
 
 export interface GitSyncResult {
@@ -108,6 +147,13 @@ export interface CollabBackend {
   readonly projectDir: string
   probe(): Promise<CollabProbe>
   gitSync(params: GitSyncParams): Promise<GitSyncResult>
+  gitMergeState?(params: { remote: string; targetBranch: string; overleafExclude?: string[] }): Promise<GitMergeStateResult>
+  gitResolveMerge?(params: GitResolveMergeParams): Promise<GitResolveMergeResult>
+  gitWorkingChanges?(): Promise<UncommittedFileEntry[]>
+  gitCommitFiles?(params: { paths: string[]; message: string }): Promise<{ ok: boolean; commit?: string; stderr?: string }>
+  gitIgnoreRead?(): Promise<GitIgnoreReadResult>
+  gitIgnoreWrite?(params: { scope: IgnoreScope; text: string }): Promise<{ ok: boolean; stderr?: string }>
+  gitUntrackPaths?(params: { paths: string[] }): Promise<{ ok: boolean; stderr?: string }>
   gitDiffStat(params: { base: string; target: string; unified0?: boolean; file?: string }): Promise<GitDiffStatResult>
   gitShowFile(params: { rev: string; rel: string; maxBytes?: number }): Promise<{ found: boolean; text: string; sha256: string }>
   gitFetchCommit(params: { remote: string; oid: string }): Promise<{ ok: boolean; stderr?: string }>
@@ -225,13 +271,211 @@ async function validateBranchName(gitBin: string, cwd: string, branch: string): 
   return branch
 }
 
+function parseRemoteDefaultBranches(
+  stdout: string,
+  remoteNames: string[],
+  localBranch: string | null
+): Record<string, string> {
+  const sortedRemotes = [...remoteNames].sort((a, b) => b.length - a.length)
+  const headTarget = new Map<string, string>()
+  const branchesByRemote = new Map<string, string[]>()
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (!rawLine) continue
+    const [refName, symRef = ''] = rawLine.split('\t')
+    if (!refName.startsWith('refs/remotes/')) continue
+    const rest = refName.slice('refs/remotes/'.length)
+    const remote = sortedRemotes.find((r) => rest.startsWith(`${r}/`))
+    if (!remote) continue
+    const leaf = rest.slice(remote.length + 1)
+    if (!leaf) continue
+    if (leaf === 'HEAD') {
+      const symPrefix = `refs/remotes/${remote}/`
+      if (symRef.startsWith(symPrefix)) {
+        const target = symRef.slice(symPrefix.length)
+        if (target && target !== 'HEAD') headTarget.set(remote, target)
+      }
+      continue
+    }
+    const list = branchesByRemote.get(remote) ?? []
+    list.push(leaf)
+    branchesByRemote.set(remote, list)
+  }
+
+  const out: Record<string, string> = {}
+  for (const remote of remoteNames) {
+    const headBranch = headTarget.get(remote)
+    if (headBranch) {
+      out[remote] = headBranch
+      continue
+    }
+    const list = branchesByRemote.get(remote) ?? []
+    if (list.length === 0) continue
+    if (list.length === 1) {
+      out[remote] = list[0]
+    } else if (localBranch && list.includes(localBranch)) {
+      out[remote] = localBranch
+    } else if (list.includes('main') && !list.includes('master')) {
+      out[remote] = 'main'
+    } else if (list.includes('master') && !list.includes('main')) {
+      out[remote] = 'master'
+    } else if (list.includes('main')) {
+      out[remote] = 'main'
+    } else {
+      out[remote] = list[0]
+    }
+  }
+  return out
+}
+
+function assertSafeRepoRel(rel: string): string {
+  const norm = rel.replace(/\\/g, '/').replace(/^\/+/, '')
+  if (!norm || norm.startsWith('-') || norm.split('/').some((s) => !s || s === '.' || s === '..' || s === '.git')) {
+    throw Object.assign(new Error(`invalid_params: unsafe repo path ${rel}`), { code: 'invalid_params' })
+  }
+  return norm
+}
+
+function parsePorcelainStatusZ(buf: Buffer): UncommittedFileEntry[] {
+  const text = buf.toString('utf8')
+  const tokens = text.split('\0')
+  const entries: UncommittedFileEntry[] = []
+  let i = 0
+  while (i < tokens.length) {
+    const rec = tokens[i]
+    i += 1
+    if (!rec || rec.length < 4) continue
+    const x = rec[0]
+    const y = rec[1]
+    const rel = rec.slice(3)
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+      // Rename/copy in `-z` format emits the original path as the next NUL-delimited token
+      i += 1
+    }
+    if (!rel) continue
+    const isUntracked = x === '?' && y === '?'
+    const isDeleted = x === 'D' || y === 'D'
+    const isAdded = x === 'A'
+    const isRenamed = x === 'R' || y === 'R'
+    const status: UncommittedFileEntry['status'] = isUntracked
+      ? 'untracked'
+      : isDeleted
+        ? 'deleted'
+        : isRenamed
+          ? 'renamed'
+          : isAdded
+            ? 'added'
+            : 'modified'
+    entries.push({
+      rel,
+      status,
+      staged: !isUntracked && x !== ' ' && x !== '?',
+      unstaged: isUntracked || (y !== ' ' && y !== '?')
+    })
+  }
+  return entries
+}
+
+async function resolveLocalRepoRoot(gitBin: string, realRoot: string): Promise<string> {
+  const topRes = await runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--show-toplevel'], { cwd: realRoot, timeoutMs: 5000 })
+  if (topRes.code !== 0) return realRoot
+  return fs.realpath(topRes.stdout.toString('utf8').trim()).catch(() => realRoot)
+}
+
+async function resolveGitOidLocal(gitBin: string, repoRoot: string, ref: string): Promise<string | null> {
+  const res = await runArgv(gitBin, ['-C', repoRoot, 'rev-parse', '-q', '--verify', ref], {
+    cwd: repoRoot,
+    timeoutMs: 5000
+  })
+  if (res.code !== 0) return null
+  return res.stdout.toString('utf8').trim() || null
+}
+
+async function buildFilteredTreeLocal(
+  gitBin: string,
+  repoRoot: string,
+  excludedPaths: readonly string[]
+): Promise<string> {
+  const tmpIdx = path.join(os.tmpdir(), `lumen-ol-idx-${process.pid}-${randomBytes(6).toString('hex')}`)
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIdx }
+  try {
+    const rt = await runArgv(gitBin, ['-C', repoRoot, 'read-tree', 'HEAD'], { cwd: repoRoot, env, timeoutMs: 15_000 })
+    if (rt.code !== 0) throw new Error(rt.stderr.trim() || 'git read-tree failed')
+    const safePaths = excludedPaths.map((p) => assertSafeRepoRel(p))
+    for (let i = 0; i < safePaths.length; i += 200) {
+      const chunk = safePaths.slice(i, i + 200)
+      const rm = await runArgv(gitBin, ['-C', repoRoot, 'rm', '--cached', '--ignore-unmatch', '-q', '--', ...chunk], {
+        cwd: repoRoot,
+        env,
+        timeoutMs: 15_000
+      })
+      if (rm.code !== 0) throw new Error(rm.stderr.trim() || 'git rm --cached failed')
+    }
+    const wt = await runArgv(gitBin, ['-C', repoRoot, 'write-tree'], { cwd: repoRoot, env, timeoutMs: 15_000 })
+    if (wt.code !== 0) throw new Error(wt.stderr.trim() || 'git write-tree failed')
+    const tree = wt.stdout.toString('utf8').trim()
+    if (!tree) throw new Error('git write-tree returned empty OID')
+    return tree
+  } finally {
+    await fs.rm(tmpIdx, { force: true }).catch(() => undefined)
+  }
+}
+
+async function countAheadBehindWithMirrorLocal(
+  gitBin: string,
+  repoRoot: string,
+  remote: string,
+  targetBranch: string,
+  excludedPaths?: readonly string[]
+): Promise<{ ahead: number; behind: number }> {
+  const baseRef = `refs/lumen/overleaf-base/${remote}`
+  const localRef = `refs/lumen/overleaf-local/${remote}`
+  const baseOid = await resolveGitOidLocal(gitBin, repoRoot, baseRef)
+  if (!baseOid) {
+    return countAheadBehindLocal(gitBin, repoRoot, remote, targetBranch)
+  }
+  const remoteOid =
+    (await resolveGitOidLocal(gitBin, repoRoot, `refs/remotes/${remote}/${targetBranch}`)) ??
+    (await resolveGitOidLocal(gitBin, repoRoot, `refs/remotes/${remote}/HEAD`))
+  let behind = 0
+  if (remoteOid && remoteOid !== baseOid) {
+    const bRes = await runArgv(gitBin, ['-C', repoRoot, 'rev-list', '--count', `${baseOid}..${remoteOid}`], {
+      cwd: repoRoot,
+      timeoutMs: 8000
+    })
+    if (bRes.code === 0) behind = Number.parseInt(bRes.stdout.toString('utf8').trim(), 10) || 0
+  }
+
+  let ahead = 0
+  try {
+    const baseTree = await resolveGitOidLocal(gitBin, repoRoot, `${baseOid}^{tree}`)
+    const curFilteredTree = await buildFilteredTreeLocal(gitBin, repoRoot, excludedPaths ?? [])
+    if (baseTree && curFilteredTree !== baseTree) {
+      const localOid = await resolveGitOidLocal(gitBin, repoRoot, localRef)
+      if (localOid) {
+        const aRes = await runArgv(gitBin, ['-C', repoRoot, 'rev-list', '--count', `${localOid}..HEAD`], {
+          cwd: repoRoot,
+          timeoutMs: 8000
+        })
+        ahead = Math.max(1, Number.parseInt(aRes.stdout.toString('utf8').trim(), 10) || 1)
+      } else {
+        ahead = 1
+      }
+    }
+  } catch {
+    ahead = 0
+  }
+  return { ahead, behind }
+}
+
 async function countAheadBehindLocal(
   gitBin: string,
   realRoot: string,
   remote: string,
   branch: string
 ): Promise<{ ahead: number; behind: number }> {
-  for (const ref of [`${remote}/${branch}`, `${remote}/master`]) {
+  const candidates = [...new Set([`${remote}/${branch}`, `${remote}/HEAD`, `${remote}/main`, `${remote}/master`])]
+  for (const ref of candidates) {
     const res = await runArgv(gitBin, ['-C', realRoot, 'rev-list', '--left-right', '--count', `HEAD...${ref}`], {
       cwd: realRoot,
       timeoutMs: 8000
@@ -590,7 +834,18 @@ export class LocalCollabBackend implements CollabBackend {
       }
     }
 
-    const [fetchHeadMtimeMs, gitConfigMtimeMs, trackingCounts, lsRes, ignRes, aliasEntries] = await Promise.all([
+    const [
+      fetchHeadMtimeMs,
+      gitConfigMtimeMs,
+      mergeHeadExists,
+      cherryPickHeadExists,
+      allStatusRes,
+      trackingCounts,
+      remoteRefsRes,
+      lsRes,
+      ignRes,
+      aliasEntries
+    ] = await Promise.all([
       fs
         .stat(path.join(gitDir, 'FETCH_HEAD'))
         .then((s) => s.mtimeMs)
@@ -599,32 +854,59 @@ export class LocalCollabBackend implements CollabBackend {
         .stat(path.join(gitDir, 'config'))
         .then((s) => s.mtimeMs)
         .catch(() => null),
-      head && upstream
-        ? runArgv(gitBin, ['-C', realRoot, 'rev-list', '--left-right', '--count', 'HEAD...@{u}'], {
-            cwd: realRoot,
-            timeoutMs: 5000
-          }).then((res) => {
-            if (res.code !== 0) return null
-            const parts = res.stdout.toString('utf8').trim().split(/\s+/)
-            if (parts.length < 2) return null
-            return {
-              ahead: Number.parseInt(parts[0], 10) || 0,
-              behind: Number.parseInt(parts[1], 10) || 0
-            }
-          })
-        : Promise.resolve(null),
-      runArgv(gitBin, ['-C', realRoot, 'ls-files', '--', '.lumen-review', '.lumen-review.json'], {
+      fs
+        .stat(path.join(gitDir, 'MERGE_HEAD'))
+        .then(() => true)
+        .catch(() => false),
+      fs
+        .stat(path.join(gitDir, 'CHERRY_PICK_HEAD'))
+        .then(() => true)
+        .catch(() => false),
+      runArgv(gitBin, ['-C', realRoot, 'status', '--porcelain=v1', '-z'], {
         cwd: realRoot,
         timeoutMs: 5000
       }),
-      runArgv(gitBin, ['-C', realRoot, 'check-ignore', '-q', '.lumen-review/manifest.json'], {
-        cwd: realRoot,
-        timeoutMs: 5000
-      }),
-      Promise.all(
-        [...aliasCandidates].map(async (alias) => [alias, await resolveSshAlias(alias)] as const)
-      )
-    ])
+        head && upstream
+          ? runArgv(gitBin, ['-C', realRoot, 'rev-list', '--left-right', '--count', 'HEAD...@{u}'], {
+              cwd: realRoot,
+              timeoutMs: 5000
+            }).then((res) => {
+              if (res.code !== 0) return null
+              const parts = res.stdout.toString('utf8').trim().split(/\s+/)
+              if (parts.length < 2) return null
+              return {
+                ahead: Number.parseInt(parts[0], 10) || 0,
+                behind: Number.parseInt(parts[1], 10) || 0
+              }
+            })
+          : Promise.resolve(null),
+        remotes.length > 0
+          ? runArgv(gitBin, ['-C', realRoot, 'for-each-ref', '--format=%(refname)%09%(symref)', 'refs/remotes'], {
+              cwd: realRoot,
+              timeoutMs: 5000
+            })
+          : Promise.resolve({ code: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }),
+        runArgv(gitBin, ['-C', realRoot, 'ls-files', '--', '.lumen-review', '.lumen-review.json'], {
+          cwd: realRoot,
+          timeoutMs: 5000
+        }),
+        runArgv(gitBin, ['-C', realRoot, 'check-ignore', '-q', '.lumen-review/manifest.json'], {
+          cwd: realRoot,
+          timeoutMs: 5000
+        }),
+        Promise.all(
+          [...aliasCandidates].map(async (alias) => [alias, await resolveSshAlias(alias)] as const)
+        )
+      ])
+
+    const remoteBranches =
+      remoteRefsRes.code === 0
+        ? parseRemoteDefaultBranches(
+            remoteRefsRes.stdout.toString('utf8'),
+            remotes.map((r) => r.name),
+            branch
+          )
+        : {}
 
     const sshAliases: Record<string, string> = {}
     for (const [alias, host] of aliasEntries) {
@@ -641,6 +923,9 @@ export class LocalCollabBackend implements CollabBackend {
             .filter((ln) => ln.trim().length > 0).length
         : 0
 
+    const inMerge = mergeHeadExists || cherryPickHeadExists
+    const uncommittedCount = allStatusRes.code === 0 ? parsePorcelainStatusZ(allStatusRes.stdout).length : 0
+
     return {
       isGitRepo: true,
       topLevel,
@@ -656,7 +941,10 @@ export class LocalCollabBackend implements CollabBackend {
       review: { legacy: revLegacy, v2: revV2, tracked, ignored, uncommitted },
       ghPath: null,
       gitUserName: userNameRes.code === 0 ? userNameRes.stdout.toString('utf8').trim() || null : null,
-      sshAliases
+      sshAliases,
+      remoteBranches,
+      ...(inMerge ? { inMerge: true } : {}),
+      uncommittedCount
     }
   }
 
@@ -667,8 +955,14 @@ export class LocalCollabBackend implements CollabBackend {
     const branch = await validateBranchName(gitBin, realRoot, params.branch || 'master')
     const targetBranch = await validateBranchName(gitBin, realRoot, params.targetBranch || branch)
 
+    const repoRoot = await resolveLocalRepoRoot(gitBin, realRoot)
+    const excluded = params.overleafExclude ?? []
+    const baseRef = `refs/lumen/overleaf-base/${remote}`
+    const localRef = `refs/lumen/overleaf-local/${remote}`
+    const pendingRef = `refs/lumen/overleaf-pending/${remote}`
+
     if (params.action === 'counts') {
-      const counts = await countAheadBehindLocal(gitBin, realRoot, remote, targetBranch)
+      const counts = await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
       return { ok: true, code: 0, ...counts }
     }
 
@@ -700,20 +994,151 @@ export class LocalCollabBackend implements CollabBackend {
     }
     if (params.action === 'fetch') {
       const res = await runGit(['fetch', '--prune', '--', remote], 30_000)
-      const counts = res.code === 0 ? await countAheadBehindLocal(gitBin, realRoot, remote, targetBranch) : { ahead: 0, behind: 0 }
+      const counts =
+        res.code === 0
+          ? await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
+          : { ahead: 0, behind: 0 }
       return { ok: res.code === 0, code: res.code, ...counts, stderr: redact(res.stderr, [tok]) }
     }
+
+    const mirrorBaseOid = await resolveGitOidLocal(gitBin, repoRoot, baseRef)
+
     if (params.action === 'pull_ff') {
+      if (mirrorBaseOid) {
+        const fetchRes = await runGit(['fetch', '--prune', '--', remote], 30_000)
+        if (fetchRes.code !== 0) {
+          return { ok: false, code: fetchRes.code, stderr: redact(fetchRes.stderr, [tok]) }
+        }
+        const remoteTip = await resolveGitOidLocal(gitBin, repoRoot, `refs/remotes/${remote}/${targetBranch}`)
+        if (!remoteTip || remoteTip === mirrorBaseOid) {
+          const counts = await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
+          return { ok: true, code: 0, ...counts }
+        }
+        const preCounts = await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
+        if (preCounts.ahead > 0 && preCounts.behind > 0) {
+          return { ok: false, code: 1, ...preCounts, stderr: 'Not possible to fast-forward, aborting.' }
+        }
+        const [baseTree, tipTree] = await Promise.all([
+          resolveGitOidLocal(gitBin, repoRoot, `${mirrorBaseOid}^{tree}`),
+          resolveGitOidLocal(gitBin, repoRoot, `${remoteTip}^{tree}`)
+        ])
+        if (baseTree && tipTree && baseTree === tipTree) {
+          await runArgv(gitBin, ['-C', repoRoot, 'update-ref', baseRef, remoteTip], { cwd: repoRoot, timeoutMs: 5000 })
+          const counts = await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
+          return { ok: true, code: 0, ...counts }
+        }
+        if (!tipTree) {
+          return { ok: false, code: 1, stderr: `Could not read tree for ${remote}/${targetBranch}` }
+        }
+        const synthRes = await runArgv(
+          gitBin,
+          ['-C', repoRoot, 'commit-tree', tipTree, '-p', mirrorBaseOid, '-m', 'Update from Overleaf'],
+          { cwd: repoRoot, timeoutMs: 10_000 }
+        )
+        if (synthRes.code !== 0) return { ok: false, code: synthRes.code, stderr: synthRes.stderr.trim() }
+        const synthOid = synthRes.stdout.toString('utf8').trim()
+        await runArgv(gitBin, ['-C', repoRoot, 'update-ref', pendingRef, remoteTip], { cwd: repoRoot, timeoutMs: 5000 })
+        const cp = await runGit(['cherry-pick', synthOid], 45_000)
+        if (cp.code === 0) {
+          const newHead = await resolveGitOidLocal(gitBin, repoRoot, 'HEAD')
+          await runArgv(gitBin, ['-C', repoRoot, 'update-ref', baseRef, remoteTip], { cwd: repoRoot, timeoutMs: 5000 })
+          if (newHead) {
+            await runArgv(gitBin, ['-C', repoRoot, 'update-ref', localRef, newHead], { cwd: repoRoot, timeoutMs: 5000 })
+          }
+          await runArgv(gitBin, ['-C', repoRoot, 'update-ref', '-d', pendingRef], { cwd: repoRoot, timeoutMs: 5000 })
+        }
+        let conflicts: string[] = []
+        if (cp.code !== 0) {
+          const cf = await runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], {
+            cwd: repoRoot,
+            timeoutMs: 10_000
+          })
+          conflicts = cf.stdout.toString('utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+          if (conflicts.length === 0) {
+            await runArgv(gitBin, ['-C', repoRoot, 'update-ref', '-d', pendingRef], { cwd: repoRoot, timeoutMs: 5000 })
+          }
+        }
+        const counts = await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
+        return { ok: cp.code === 0, code: cp.code, ...counts, conflicts, stderr: redact(cp.stderr, [tok]) }
+      }
+
       const res = await runGit(['pull', '--ff-only', '--', remote, targetBranch], 45_000)
-      const counts = await countAheadBehindLocal(gitBin, realRoot, remote, targetBranch)
+      const counts = await countAheadBehindLocal(gitBin, repoRoot, remote, targetBranch)
       return { ok: res.code === 0, code: res.code, ...counts, stderr: redact(res.stderr, [tok]) }
     }
+
     if (params.action === 'merge') {
-      const res = await runGit(['merge', '--no-edit', `${remote}/${targetBranch}`], 45_000)
+      if (params.discardDirtyFiles && params.discardDirtyFiles.length > 0) {
+        const cleanPaths = params.discardDirtyFiles.map((rel) => assertSafeRepoRel(rel))
+        const co = await runGit(['checkout', '--', ...cleanPaths], 20_000)
+        if (co.code !== 0) {
+          return { ok: false, code: co.code, stderr: redact(co.stderr || 'Failed to discard overlapping local changes', [tok]) }
+        }
+      }
+
+      if (mirrorBaseOid) {
+        const remoteTip = await resolveGitOidLocal(gitBin, repoRoot, `refs/remotes/${remote}/${targetBranch}`)
+        if (!remoteTip || remoteTip === mirrorBaseOid) {
+          const counts = await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
+          return { ok: true, code: 0, ...counts }
+        }
+        const [baseTree, tipTree] = await Promise.all([
+          resolveGitOidLocal(gitBin, repoRoot, `${mirrorBaseOid}^{tree}`),
+          resolveGitOidLocal(gitBin, repoRoot, `${remoteTip}^{tree}`)
+        ])
+        if (baseTree && tipTree && baseTree === tipTree) {
+          await runArgv(gitBin, ['-C', repoRoot, 'update-ref', baseRef, remoteTip], { cwd: repoRoot, timeoutMs: 5000 })
+          const counts = await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
+          return { ok: true, code: 0, ...counts }
+        }
+        if (!tipTree) {
+          return { ok: false, code: 1, stderr: `Could not read tree for ${remote}/${targetBranch}` }
+        }
+        const synthRes = await runArgv(
+          gitBin,
+          ['-C', repoRoot, 'commit-tree', tipTree, '-p', mirrorBaseOid, '-m', 'Merge updates from Overleaf'],
+          { cwd: repoRoot, timeoutMs: 10_000 }
+        )
+        if (synthRes.code !== 0) return { ok: false, code: synthRes.code, stderr: synthRes.stderr.trim() }
+        const synthOid = synthRes.stdout.toString('utf8').trim()
+        await runArgv(gitBin, ['-C', repoRoot, 'update-ref', pendingRef, remoteTip], { cwd: repoRoot, timeoutMs: 5000 })
+        const cpArgs = ['cherry-pick']
+        if (params.strategy === 'theirs') cpArgs.push('-X', 'theirs')
+        else if (params.strategy === 'ours') cpArgs.push('-X', 'ours')
+        cpArgs.push(synthOid)
+        const cp = await runGit(cpArgs, 45_000)
+        if (cp.code === 0) {
+          const newHead = await resolveGitOidLocal(gitBin, repoRoot, 'HEAD')
+          await runArgv(gitBin, ['-C', repoRoot, 'update-ref', baseRef, remoteTip], { cwd: repoRoot, timeoutMs: 5000 })
+          if (newHead) {
+            await runArgv(gitBin, ['-C', repoRoot, 'update-ref', localRef, newHead], { cwd: repoRoot, timeoutMs: 5000 })
+          }
+          await runArgv(gitBin, ['-C', repoRoot, 'update-ref', '-d', pendingRef], { cwd: repoRoot, timeoutMs: 5000 })
+        }
+        let conflicts: string[] = []
+        if (cp.code !== 0) {
+          const cf = await runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], {
+            cwd: repoRoot,
+            timeoutMs: 10_000
+          })
+          conflicts = cf.stdout.toString('utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+          if (conflicts.length === 0) {
+            await runArgv(gitBin, ['-C', repoRoot, 'update-ref', '-d', pendingRef], { cwd: repoRoot, timeoutMs: 5000 })
+          }
+        }
+        const counts = await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
+        return { ok: cp.code === 0, code: cp.code, ...counts, conflicts, stderr: redact(cp.stderr, [tok]) }
+      }
+
+      const mergeArgs = ['merge', '--no-edit']
+      if (params.strategy === 'theirs') mergeArgs.push('-X', 'theirs')
+      else if (params.strategy === 'ours') mergeArgs.push('-X', 'ours')
+      mergeArgs.push('--', `${remote}/${targetBranch}`)
+      const res = await runGit(mergeArgs, 45_000)
       let conflicts: string[] = []
       if (res.code !== 0) {
-        const cf = await runArgv(gitBin, ['-C', realRoot, 'diff', '--name-only', '--diff-filter=U'], {
-          cwd: realRoot,
+        const cf = await runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], {
+          cwd: repoRoot,
           timeoutMs: 10_000
         })
         conflicts = cf.stdout
@@ -722,15 +1147,420 @@ export class LocalCollabBackend implements CollabBackend {
           .map((s) => s.trim())
           .filter(Boolean)
       }
-      const counts = await countAheadBehindLocal(gitBin, realRoot, remote, targetBranch)
+      const counts = await countAheadBehindLocal(gitBin, repoRoot, remote, targetBranch)
       return { ok: res.code === 0, code: res.code, ...counts, conflicts, stderr: redact(res.stderr, [tok]) }
     }
+
     if (params.action === 'push') {
+      const useFiltered = excluded.length > 0 || Boolean(mirrorBaseOid)
+      if (useFiltered) {
+        try {
+          const headOid = await resolveGitOidLocal(gitBin, repoRoot, 'HEAD')
+          if (!headOid) return { ok: false, code: 1, stderr: 'No commits to push yet.' }
+          const filteredTree = await buildFilteredTreeLocal(gitBin, repoRoot, excluded)
+          const remoteTip = await resolveGitOidLocal(gitBin, repoRoot, `refs/remotes/${remote}/${targetBranch}`)
+          if (remoteTip) {
+            const remoteTree = await resolveGitOidLocal(gitBin, repoRoot, `${remoteTip}^{tree}`)
+            if (remoteTree && remoteTree === filteredTree) {
+              await runArgv(gitBin, ['-C', repoRoot, 'update-ref', baseRef, remoteTip], { cwd: repoRoot, timeoutMs: 5000 })
+              await runArgv(gitBin, ['-C', repoRoot, 'update-ref', localRef, headOid], { cwd: repoRoot, timeoutMs: 5000 })
+              return { ok: true, code: 0, ahead: 0, behind: 0 }
+            }
+          }
+          const msgRes = await runArgv(gitBin, ['-C', repoRoot, 'log', '-1', '--format=%B', 'HEAD'], {
+            cwd: repoRoot,
+            timeoutMs: 5000
+          })
+          const commitMsg = msgRes.code === 0 && msgRes.stdout.toString('utf8').trim() ? msgRes.stdout.toString('utf8').trim() : 'Update from Lumen TeX'
+          const ctArgs = ['-C', repoRoot, 'commit-tree', filteredTree]
+          if (remoteTip) ctArgs.push('-p', remoteTip)
+          ctArgs.push('-m', commitMsg)
+          const ctRes = await runArgv(gitBin, ctArgs, { cwd: repoRoot, timeoutMs: 10_000 })
+          if (ctRes.code !== 0) {
+            return { ok: false, code: ctRes.code, stderr: ctRes.stderr.trim() || 'git commit-tree failed' }
+          }
+          const filteredCommit = ctRes.stdout.toString('utf8').trim()
+          const pushRes = await runGit(['push', '--', remote, `${filteredCommit}:refs/heads/${targetBranch}`], 45_000)
+          if (pushRes.code === 0) {
+            await runArgv(gitBin, ['-C', repoRoot, 'update-ref', `refs/remotes/${remote}/${targetBranch}`, filteredCommit], {
+              cwd: repoRoot,
+              timeoutMs: 5000
+            })
+            await runArgv(gitBin, ['-C', repoRoot, 'update-ref', baseRef, filteredCommit], { cwd: repoRoot, timeoutMs: 5000 })
+            await runArgv(gitBin, ['-C', repoRoot, 'update-ref', localRef, headOid], { cwd: repoRoot, timeoutMs: 5000 })
+          }
+          const counts = await countAheadBehindWithMirrorLocal(gitBin, repoRoot, remote, targetBranch, excluded)
+          return { ok: pushRes.code === 0, code: pushRes.code, ...counts, stderr: redact(pushRes.stderr, [tok]) }
+        } catch (err) {
+          return { ok: false, code: 1, stderr: redact(err instanceof Error ? err.message : 'Filtered Overleaf push failed', [tok]) }
+        }
+      }
+
       const res = await runGit(['push', '--', remote, `${branch}:${targetBranch}`], 45_000)
-      const counts = await countAheadBehindLocal(gitBin, realRoot, remote, targetBranch)
+      const counts = await countAheadBehindLocal(gitBin, repoRoot, remote, targetBranch)
       return { ok: res.code === 0, code: res.code, ...counts, stderr: redact(res.stderr, [tok]) }
     }
     return { ok: false, code: -1, stderr: 'Unsupported action' }
+  }
+
+  async gitMergeState(params: { remote: string; targetBranch: string; overleafExclude?: string[] }): Promise<GitMergeStateResult> {
+    const gitBin = await getLocalGitBin()
+    const realRoot = await fs.realpath(this.projectDir)
+    const remote = validateRemoteName(params.remote)
+    const targetBranch = await validateBranchName(gitBin, realRoot, params.targetBranch || 'main')
+    const remoteRef = `${remote}/${targetBranch}`
+    const repoRoot = await resolveLocalRepoRoot(gitBin, realRoot)
+
+    const splitLines = (buf: Buffer) =>
+      buf
+        .toString('utf8')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+
+    const baseOid = await resolveGitOidLocal(gitBin, repoRoot, `refs/lumen/overleaf-base/${remote}`)
+    const localBaseOid = await resolveGitOidLocal(gitBin, repoRoot, `refs/lumen/overleaf-local/${remote}`)
+    const excludedSet = new Set(params.overleafExclude ?? [])
+
+    const [mhRes, cpRes, localRes, remoteRes, dirtyUnstagedRes, dirtyStagedRes, unmergedRes] = await Promise.all([
+      runArgv(gitBin, ['-C', repoRoot, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'], { cwd: repoRoot, timeoutMs: 5000 }),
+      runArgv(gitBin, ['-C', repoRoot, 'rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD'], { cwd: repoRoot, timeoutMs: 5000 }),
+      runArgv(
+        gitBin,
+        ['-C', repoRoot, 'diff', '--name-only', baseOid && localBaseOid ? `${localBaseOid}..HEAD` : `${remoteRef}...HEAD`],
+        { cwd: repoRoot, timeoutMs: 8000 }
+      ),
+      runArgv(
+        gitBin,
+        ['-C', repoRoot, 'diff', '--name-only', baseOid ? `${baseOid}..${remoteRef}` : `HEAD...${remoteRef}`],
+        { cwd: repoRoot, timeoutMs: 8000 }
+      ),
+      runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only'], { cwd: repoRoot, timeoutMs: 5000 }),
+      runArgv(gitBin, ['-C', repoRoot, 'diff', '--cached', '--name-only'], { cwd: repoRoot, timeoutMs: 5000 }),
+      runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], { cwd: repoRoot, timeoutMs: 5000 })
+    ])
+
+    const inMerge = mhRes.code === 0 || cpRes.code === 0
+    const rawLocalFiles = localRes.code === 0 ? splitLines(localRes.stdout) : []
+    const localFiles = excludedSet.size > 0 ? rawLocalFiles.filter((f) => !excludedSet.has(f)) : rawLocalFiles
+    const remoteFiles = remoteRes.code === 0 ? splitLines(remoteRes.stdout) : []
+    const dirtySet = new Set([
+      ...(dirtyUnstagedRes.code === 0 ? splitLines(dirtyUnstagedRes.stdout) : []),
+      ...(dirtyStagedRes.code === 0 ? splitLines(dirtyStagedRes.stdout) : [])
+    ])
+    const remoteSet = new Set(remoteFiles)
+    const overlappingFiles = localFiles.filter((f) => remoteSet.has(f))
+    const dirtyOverlapFiles = [...dirtySet].filter((f) => remoteSet.has(f))
+    const dirtyOtherFiles = [...dirtySet].filter((f) => !remoteSet.has(f))
+
+    const conflictRels = unmergedRes.code === 0 ? splitLines(unmergedRes.stdout) : []
+    const conflictFiles: MergeConflictFile[] = []
+    const MAX_CONFLICT_BYTES = 1024 * 1024
+
+    for (const rel of conflictRels) {
+      if (rel.split('/').some((s) => !s || s === '.' || s === '..' || s === '.git')) continue
+      const fullPath = path.join(repoRoot, ...rel.split('/'))
+      const readStage = async (stage: 1 | 2 | 3): Promise<{ text: string | null; binary: boolean }> => {
+        const res = await runArgv(gitBin, ['-C', repoRoot, 'show', `:${stage}:${rel}`], {
+          cwd: repoRoot,
+          timeoutMs: 8000,
+          maxOutputBytes: MAX_CONFLICT_BYTES
+        })
+        if (res.code !== 0) return { text: null, binary: false }
+        if (res.stdout.includes(0)) return { text: null, binary: true }
+        return { text: res.stdout.toString('utf8'), binary: false }
+      }
+      const [rawWork, baseSt, oursSt, theirsSt] = await Promise.all([
+        fs.readFile(fullPath).catch(() => null),
+        readStage(1),
+        readStage(2),
+        readStage(3)
+      ])
+      const isBinary = Boolean(
+        baseSt.binary || oursSt.binary || theirsSt.binary || (rawWork && rawWork.includes(0))
+      )
+      conflictFiles.push({
+        rel,
+        content: !isBinary && rawWork ? rawWork.toString('utf8') : '',
+        base: baseSt.text,
+        ours: oursSt.text,
+        theirs: theirsSt.text,
+        ...(isBinary ? { binary: true } : {})
+      })
+    }
+
+    return {
+      inMerge,
+      localFiles,
+      remoteFiles,
+      overlappingFiles,
+      dirtyOverlapFiles,
+      dirtyOtherFiles,
+      conflictFiles
+    }
+  }
+
+  async gitResolveMerge(params: GitResolveMergeParams): Promise<GitResolveMergeResult> {
+    const gitBin = await getLocalGitBin()
+    const realRoot = await fs.realpath(this.projectDir)
+    const topRes = await runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--show-toplevel'], { cwd: realRoot, timeoutMs: 5000 })
+    const repoRoot = topRes.code === 0 ? await fs.realpath(topRes.stdout.toString('utf8').trim()).catch(() => realRoot) : realRoot
+
+    const clearPendingOverleafRefs = async (promote: boolean) => {
+      const pendRes = await runArgv(
+        gitBin,
+        ['-C', repoRoot, 'for-each-ref', '--format=%(refname)%09%(objectname)', 'refs/lumen/overleaf-pending'],
+        { cwd: repoRoot, timeoutMs: 5000 }
+      )
+      if (pendRes.code !== 0) return
+      const newHead = promote ? await resolveGitOidLocal(gitBin, repoRoot, 'HEAD') : null
+      for (const line of pendRes.stdout.toString('utf8').split(/\r?\n/)) {
+        if (!line) continue
+        const [refName, oid] = line.split('\t')
+        const remoteName = refName?.replace(/^refs\/lumen\/overleaf-pending\//, '')
+        if (!remoteName || !oid) continue
+        if (promote) {
+          await runArgv(gitBin, ['-C', repoRoot, 'update-ref', `refs/lumen/overleaf-base/${remoteName}`, oid], {
+            cwd: repoRoot,
+            timeoutMs: 5000
+          })
+          if (newHead) {
+            await runArgv(gitBin, ['-C', repoRoot, 'update-ref', `refs/lumen/overleaf-local/${remoteName}`, newHead], {
+              cwd: repoRoot,
+              timeoutMs: 5000
+            })
+          }
+        }
+        await runArgv(gitBin, ['-C', repoRoot, 'update-ref', '-d', refName], { cwd: repoRoot, timeoutMs: 5000 })
+      }
+    }
+
+    if (params.action === 'abort') {
+      const cpHead = await resolveGitOidLocal(gitBin, repoRoot, 'CHERRY_PICK_HEAD')
+      const res = await runArgv(gitBin, ['-C', repoRoot, cpHead ? 'cherry-pick' : 'merge', '--abort'], {
+        cwd: repoRoot,
+        timeoutMs: 20_000
+      })
+      await clearPendingOverleafRefs(false)
+      return { ok: res.code === 0, ...(res.stderr ? { stderr: res.stderr.trim() } : {}) }
+    }
+
+    const addedPaths: string[] = []
+    for (const item of params.resolutions ?? []) {
+      const norm = item.rel.replace(/\\/g, '/').replace(/^\/+/, '')
+      if (!norm || norm.startsWith('-') || norm.split('/').some((s) => !s || s === '.' || s === '..' || s === '.git')) {
+        throw Object.assign(new Error(`invalid_params: unsafe conflict path ${item.rel}`), { code: 'invalid_params' })
+      }
+      if (item.pick === 'ours' || item.pick === 'theirs') {
+        const co = await runArgv(gitBin, ['-C', repoRoot, 'checkout', `--${item.pick}`, '--', norm], {
+          cwd: repoRoot,
+          timeoutMs: 15_000
+        })
+        if (co.code !== 0) {
+          return { ok: false, stderr: co.stderr.trim() || `Failed to checkout --${item.pick} for ${norm}` }
+        }
+      } else if (typeof item.text === 'string') {
+        const target = path.join(repoRoot, ...norm.split('/'))
+        const parentReal = await fs.realpath(path.dirname(target)).catch(() => null)
+        if (!parentReal || !isInside(repoRoot, parentReal)) {
+          throw Object.assign(new Error(`not_permitted: path escaped repo root: ${norm}`), { code: 'not_permitted' })
+        }
+        const st = await fs.lstat(target).catch(() => null)
+        if (st?.isSymbolicLink()) {
+          throw Object.assign(new Error(`not_permitted: symlink target not allowed: ${norm}`), { code: 'not_permitted' })
+        }
+        await atomicWriteLocal(path.join(parentReal, path.basename(target)), item.text, repoRoot)
+      }
+      addedPaths.push(norm)
+    }
+
+    if (addedPaths.length > 0) {
+      const addRes = await runArgv(gitBin, ['-C', repoRoot, 'add', '--', ...addedPaths], {
+        cwd: repoRoot,
+        timeoutMs: 15_000
+      })
+      if (addRes.code !== 0) {
+        return { ok: false, stderr: addRes.stderr.trim() || 'git add failed' }
+      }
+    }
+
+    const remRes = await runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], {
+      cwd: repoRoot,
+      timeoutMs: 10_000
+    })
+    const remaining =
+      remRes.code === 0
+        ? remRes.stdout
+            .toString('utf8')
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : []
+    if (remaining.length > 0) {
+      return { ok: false, conflicts: remaining, stderr: `${remaining.length} file(s) still have unresolved conflicts.` }
+    }
+
+    const commitRes = await runArgv(gitBin, ['-C', repoRoot, 'commit', '--no-edit'], {
+      cwd: repoRoot,
+      timeoutMs: 25_000
+    })
+    if (commitRes.code === 0) {
+      await clearPendingOverleafRefs(true)
+    }
+    return {
+      ok: commitRes.code === 0,
+      ...(commitRes.stderr ? { stderr: commitRes.stderr.trim() } : {})
+    }
+  }
+
+  async gitWorkingChanges(): Promise<UncommittedFileEntry[]> {
+    const gitBin = await getLocalGitBin()
+    const realRoot = await fs.realpath(this.projectDir)
+    const repoRoot = await resolveLocalRepoRoot(gitBin, realRoot)
+    const res = await runArgv(gitBin, ['-C', repoRoot, 'status', '--porcelain=v1', '-z', '-uall'], {
+      cwd: repoRoot,
+      timeoutMs: 8000
+    })
+    if (res.code !== 0) return []
+    return parsePorcelainStatusZ(res.stdout)
+  }
+
+  async gitCommitFiles(params: { paths: string[]; message: string }): Promise<{ ok: boolean; commit?: string; stderr?: string }> {
+    const gitBin = await getLocalGitBin()
+    const realRoot = await fs.realpath(this.projectDir)
+    const repoRoot = await resolveLocalRepoRoot(gitBin, realRoot)
+    const message = String(params.message ?? '').replace(/\0/g, '').trim().slice(0, 500)
+    if (!message) return { ok: false, stderr: 'Commit message is required.' }
+    const cleanPaths = [...new Set((params.paths ?? []).map((p) => assertSafeRepoRel(p)))]
+    if (cleanPaths.length === 0) return { ok: false, stderr: 'Select at least one file to commit.' }
+
+    const addRes = await runArgv(gitBin, ['-C', repoRoot, 'add', '-A', '--', ...cleanPaths], {
+      cwd: repoRoot,
+      timeoutMs: 15_000
+    })
+    if (addRes.code !== 0) {
+      return { ok: false, stderr: addRes.stderr.trim() || 'git add failed' }
+    }
+    const commitRes = await runArgv(gitBin, ['-C', repoRoot, 'commit', '-m', message, '--', ...cleanPaths], {
+      cwd: repoRoot,
+      timeoutMs: 20_000
+    })
+    if (commitRes.code !== 0) {
+      return { ok: false, stderr: commitRes.stderr.trim() || commitRes.stdout.toString('utf8').trim() || 'git commit failed' }
+    }
+    const headOid = await resolveGitOidLocal(gitBin, repoRoot, 'HEAD')
+    return { ok: true, ...(headOid ? { commit: headOid } : {}) }
+  }
+
+  async gitIgnoreRead(): Promise<GitIgnoreReadResult> {
+    const gitBin = await getLocalGitBin()
+    const realRoot = await fs.realpath(this.projectDir)
+    const [topRes, gitDirRes] = await Promise.all([
+      runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--show-toplevel'], { cwd: realRoot, timeoutMs: 5000 }),
+      runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--git-dir'], { cwd: realRoot, timeoutMs: 5000 })
+    ])
+    if (topRes.code !== 0 || gitDirRes.code !== 0) {
+      return {
+        isGitRepo: false,
+        gitignore: { exists: false, text: '' },
+        local: { exists: false, text: '' },
+        overleaf: { exists: false, text: '' },
+        trackedFiles: [],
+        untrackedFiles: [],
+        uncommittedFiles: []
+      }
+    }
+    const repoRoot = await fs.realpath(topRes.stdout.toString('utf8').trim()).catch(() => realRoot)
+    const rawGitDir = gitDirRes.stdout.toString('utf8').trim()
+    const gitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(realRoot, rawGitDir)
+
+    const readFileOpt = async (p: string): Promise<{ exists: boolean; text: string }> => {
+      try {
+        const text = await fs.readFile(p, 'utf8')
+        return { exists: true, text }
+      } catch {
+        return { exists: false, text: '' }
+      }
+    }
+
+    const [gitignore, local, overleaf, trackedRes, untrackedRes, statusRes, rootEntries] = await Promise.all([
+      readFileOpt(path.join(repoRoot, '.gitignore')),
+      readFileOpt(path.join(gitDir, 'info', 'exclude')),
+      readFileOpt(path.join(repoRoot, '.overleafignore')),
+      runArgv(gitBin, ['-C', repoRoot, 'ls-files', '-z'], { cwd: repoRoot, timeoutMs: 8000 }),
+      runArgv(gitBin, ['-C', repoRoot, 'ls-files', '--others', '--exclude-standard', '-z'], { cwd: repoRoot, timeoutMs: 8000 }),
+      runArgv(gitBin, ['-C', repoRoot, 'status', '--porcelain=v1', '-z', '-uall'], { cwd: repoRoot, timeoutMs: 8000 }),
+      fs.readdir(repoRoot, { withFileTypes: true }).catch(() => [])
+    ])
+
+    const splitZ = (buf: Buffer) => buf.toString('utf8').split('\0').filter(Boolean)
+    const trackedFiles = trackedRes.code === 0 ? splitZ(trackedRes.stdout) : []
+    const untrackedFiles = untrackedRes.code === 0 ? splitZ(untrackedRes.stdout) : []
+    const uncommittedFiles = statusRes.code === 0 ? parsePorcelainStatusZ(statusRes.stdout).map((e) => e.rel) : []
+    const extraDirs = rootEntries
+      .filter((d) => d.isDirectory() && d.name !== '.git')
+      .map((d) => `${d.name}/`)
+
+    return {
+      isGitRepo: true,
+      gitignore,
+      local,
+      overleaf,
+      trackedFiles,
+      untrackedFiles,
+      uncommittedFiles,
+      extraDirs
+    }
+  }
+
+  async gitIgnoreWrite(params: { scope: IgnoreScope; text: string }): Promise<{ ok: boolean; stderr?: string }> {
+    const gitBin = await getLocalGitBin()
+    const realRoot = await fs.realpath(this.projectDir)
+    const [topRes, gitDirRes] = await Promise.all([
+      runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--show-toplevel'], { cwd: realRoot, timeoutMs: 5000 }),
+      runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--git-dir'], { cwd: realRoot, timeoutMs: 5000 })
+    ])
+    if (topRes.code !== 0 || gitDirRes.code !== 0) {
+      return { ok: false, stderr: 'Not a Git repository.' }
+    }
+    const repoRoot = await fs.realpath(topRes.stdout.toString('utf8').trim()).catch(() => realRoot)
+    const rawGitDir = gitDirRes.stdout.toString('utf8').trim()
+    const gitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(realRoot, rawGitDir)
+
+    let targetPath: string
+    if (params.scope === 'local') {
+      const infoDir = path.join(gitDir, 'info')
+      await fs.mkdir(infoDir, { recursive: true })
+      targetPath = path.join(infoDir, 'exclude')
+      await fs.writeFile(targetPath, params.text, 'utf8')
+      return { ok: true }
+    }
+
+    const fileName = params.scope === 'overleaf' ? '.overleafignore' : '.gitignore'
+    targetPath = path.join(repoRoot, fileName)
+    const st = await fs.lstat(targetPath).catch(() => null)
+    if (st?.isSymbolicLink()) {
+      return { ok: false, stderr: `Refusing to write through symlink ${fileName}` }
+    }
+    if (!params.text.trim() && params.scope === 'overleaf') {
+      await fs.rm(targetPath, { force: true }).catch(() => undefined)
+      return { ok: true }
+    }
+    await atomicWriteLocal(targetPath, params.text, repoRoot)
+    return { ok: true }
+  }
+
+  async gitUntrackPaths(params: { paths: string[] }): Promise<{ ok: boolean; stderr?: string }> {
+    const gitBin = await getLocalGitBin()
+    const realRoot = await fs.realpath(this.projectDir)
+    const repoRoot = await resolveLocalRepoRoot(gitBin, realRoot)
+    const cleanPaths = [...new Set((params.paths ?? []).map((p) => assertSafeRepoRel(p.replace(/\/+$/, ''))))]
+    if (cleanPaths.length === 0) return { ok: false, stderr: 'No paths specified.' }
+    const res = await runArgv(gitBin, ['-C', repoRoot, 'rm', '--cached', '--ignore-unmatch', '-r', '--', ...cleanPaths], {
+      cwd: repoRoot,
+      timeoutMs: 15_000
+    })
+    return { ok: res.code === 0, ...(res.stderr ? { stderr: res.stderr.trim() } : {}) }
   }
 
   async gitDiffStat({
@@ -1170,6 +2000,35 @@ export class SshCollabBackend implements CollabBackend {
       return withRegisteredSecret(params.credential.token, fn)
     }
     return fn()
+  }
+
+  async gitMergeState(params: { remote: string; targetBranch: string; overleafExclude?: string[] }): Promise<GitMergeStateResult> {
+    return this.exec<GitMergeStateResult>('git_merge_state', params, 20_000)
+  }
+
+  async gitResolveMerge(params: GitResolveMergeParams): Promise<GitResolveMergeResult> {
+    return this.exec<GitResolveMergeResult>('git_resolve_merge', params as unknown as Record<string, unknown>, 30_000)
+  }
+
+  async gitWorkingChanges(): Promise<UncommittedFileEntry[]> {
+    const res = await this.exec<{ ok?: boolean; entries?: UncommittedFileEntry[] }>('git_working_changes', {}, 15_000)
+    return res.entries ?? []
+  }
+
+  async gitCommitFiles(params: { paths: string[]; message: string }): Promise<{ ok: boolean; commit?: string; stderr?: string }> {
+    return this.exec<{ ok: boolean; commit?: string; stderr?: string }>('git_commit_files', params, 25_000)
+  }
+
+  async gitIgnoreRead(): Promise<GitIgnoreReadResult> {
+    return this.exec<GitIgnoreReadResult>('git_ignore_read', {}, 15_000)
+  }
+
+  async gitIgnoreWrite(params: { scope: IgnoreScope; text: string }): Promise<{ ok: boolean; stderr?: string }> {
+    return this.exec<{ ok: boolean; stderr?: string }>('git_ignore_write', params, 15_000)
+  }
+
+  async gitUntrackPaths(params: { paths: string[] }): Promise<{ ok: boolean; stderr?: string }> {
+    return this.exec<{ ok: boolean; stderr?: string }>('git_untrack_paths', params, 20_000)
   }
 
   async gitDiffStat(params: { base: string; target: string; unified0?: boolean; file?: string }): Promise<GitDiffStatResult> {

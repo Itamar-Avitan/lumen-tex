@@ -4537,6 +4537,58 @@ def op_collab_probe(req):
             if len(cparts) >= 2:
                 tracking_counts = {"ahead": int(cparts[0]), "behind": int(cparts[1])}
 
+    remote_branches = {}
+    if remotes:
+        rref_p = subprocess.run(
+            [git_bin, "-C", real_ws, "for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes"],
+            cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+        )
+        if rref_p.returncode == 0:
+            rnames = [r["name"] for r in remotes]
+            sorted_rnames = sorted(rnames, key=len, reverse=True)
+            head_target = {}
+            by_remote = {}
+            for raw_ln in rref_p.stdout.decode("utf-8", errors="replace").splitlines():
+                if not raw_ln:
+                    continue
+                parts = raw_ln.split("\t", 1)
+                ref_name = parts[0]
+                sym_ref = parts[1] if len(parts) > 1 else ""
+                if not ref_name.startswith("refs/remotes/"):
+                    continue
+                rest = ref_name[len("refs/remotes/"):]
+                rname = next((r for r in sorted_rnames if rest.startswith(f"{r}/")), None)
+                if not rname:
+                    continue
+                leaf = rest[len(rname) + 1:]
+                if not leaf:
+                    continue
+                if leaf == "HEAD":
+                    sym_prefix = f"refs/remotes/{rname}/"
+                    if sym_ref.startswith(sym_prefix):
+                        tgt = sym_ref[len(sym_prefix):]
+                        if tgt and tgt != "HEAD":
+                            head_target[rname] = tgt
+                    continue
+                by_remote.setdefault(rname, []).append(leaf)
+            for rname in rnames:
+                if rname in head_target:
+                    remote_branches[rname] = head_target[rname]
+                else:
+                    blist = by_remote.get(rname, [])
+                    if len(blist) == 1:
+                        remote_branches[rname] = blist[0]
+                    elif branch and branch in blist:
+                        remote_branches[rname] = branch
+                    elif "main" in blist and "master" not in blist:
+                        remote_branches[rname] = "main"
+                    elif "master" in blist and "main" not in blist:
+                        remote_branches[rname] = "master"
+                    elif "main" in blist:
+                        remote_branches[rname] = "main"
+                    elif blist:
+                        remote_branches[rname] = blist[0]
+
     un_p = subprocess.run(
         [git_bin, "-C", real_ws, "config", "--get", "user.name"],
         cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
@@ -4561,6 +4613,18 @@ def op_collab_probe(req):
     )
     uncommitted = len([ln for ln in st_p.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]) if st_p.returncode == 0 else 0
 
+    all_st_p = subprocess.run(
+        [git_bin, "-C", real_ws, "status", "--porcelain=v1", "-z"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    uncommitted_count = len(_parse_porcelain_status_z(all_st_p.stdout)) if all_st_p.returncode == 0 else 0
+    in_merge = bool(
+        git_dir and (
+            os.path.exists(os.path.join(git_dir, "MERGE_HEAD"))
+            or os.path.exists(os.path.join(git_dir, "CHERRY_PICK_HEAD"))
+        )
+    )
+
     return {
         "ok": True,
         "isGitRepo": True,
@@ -4584,11 +4648,162 @@ def op_collab_probe(req):
         "ghPath": gh_path,
         "gitUserName": git_user_name,
         "sshAliases": ssh_aliases,
+        "remoteBranches": remote_branches,
+        **({"inMerge": True} if in_merge else {}),
+        "uncommittedCount": uncommitted_count,
     }
 
 
+def _parse_porcelain_status_z(raw_bytes):
+    tokens = raw_bytes.decode("utf-8", errors="replace").split("\x00")
+    entries = []
+    i = 0
+    while i < len(tokens):
+        rec = tokens[i]
+        i += 1
+        if not rec or len(rec) < 4:
+            continue
+        x, y = rec[0], rec[1]
+        rel = rec[3:]
+        if x in ("R", "C") or y in ("R", "C"):
+            i += 1
+        if not rel:
+            continue
+        is_untracked = x == "?" and y == "?"
+        if is_untracked:
+            st = "untracked"
+        elif x == "D" or y == "D":
+            st = "deleted"
+        elif x == "R" or y == "R":
+            st = "renamed"
+        elif x == "A":
+            st = "added"
+        else:
+            st = "modified"
+        entries.append({
+            "rel": rel,
+            "status": st,
+            "staged": (not is_untracked) and x not in (" ", "?"),
+            "unstaged": is_untracked or y not in (" ", "?"),
+        })
+    return entries
+
+
+def _resolve_repo_root_py(git_bin, real_ws):
+    tp = subprocess.run(
+        [git_bin, "-C", real_ws, "rev-parse", "--show-toplevel"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    if tp.returncode != 0:
+        return real_ws
+    return os.path.realpath(tp.stdout.decode("utf-8", errors="replace").strip())
+
+
+def _resolve_oid_py(git_bin, repo_root, ref):
+    p = subprocess.run(
+        [git_bin, "-C", repo_root, "rev-parse", "-q", "--verify", ref],
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    if p.returncode != 0:
+        return None
+    val = p.stdout.decode("utf-8", errors="replace").strip()
+    return val or None
+
+
+def _build_filtered_tree_py(git_bin, repo_root, excluded_paths):
+    import tempfile
+    fd, tmp_idx = tempfile.mkstemp(prefix="lumen-ol-idx-")
+    os.close(fd)
+    try:
+        os.unlink(tmp_idx)
+    except OSError:
+        pass
+    env = dict(os.environ)
+    env["GIT_INDEX_FILE"] = tmp_idx
+    try:
+        rt = subprocess.run(
+            [git_bin, "-C", repo_root, "read-tree", "HEAD"],
+            cwd=repo_root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+        )
+        if rt.returncode != 0:
+            raise RuntimeError(rt.stderr.decode("utf-8", errors="replace").strip() or "git read-tree failed")
+        safe_paths = [_safe_repo_rel(p) for p in excluded_paths]
+        for i in range(0, len(safe_paths), 200):
+            chunk = safe_paths[i:i + 200]
+            rm = subprocess.run(
+                [git_bin, "-C", repo_root, "rm", "--cached", "--ignore-unmatch", "-q", "--"] + chunk,
+                cwd=repo_root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+            )
+            if rm.returncode != 0:
+                raise RuntimeError(rm.stderr.decode("utf-8", errors="replace").strip() or "git rm --cached failed")
+        wt = subprocess.run(
+            [git_bin, "-C", repo_root, "write-tree"],
+            cwd=repo_root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+        )
+        if wt.returncode != 0:
+            raise RuntimeError(wt.stderr.decode("utf-8", errors="replace").strip() or "git write-tree failed")
+        tree = wt.stdout.decode("utf-8", errors="replace").strip()
+        if not tree:
+            raise RuntimeError("git write-tree returned empty OID")
+        return tree
+    finally:
+        try:
+            os.unlink(tmp_idx)
+        except OSError:
+            pass
+
+
+def _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded_paths):
+    base_ref = f"refs/lumen/overleaf-base/{remote}"
+    local_ref = f"refs/lumen/overleaf-local/{remote}"
+    base_oid = _resolve_oid_py(git_bin, repo_root, base_ref)
+    if not base_oid:
+        return _count_ahead_behind(git_bin, repo_root, remote, target_branch)
+    remote_oid = (
+        _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
+        or _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/HEAD")
+    )
+    behind = 0
+    if remote_oid and remote_oid != base_oid:
+        bp = subprocess.run(
+            [git_bin, "-C", repo_root, "rev-list", "--count", f"{base_oid}..{remote_oid}"],
+            cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
+        )
+        if bp.returncode == 0:
+            try:
+                behind = int(bp.stdout.decode("utf-8", errors="replace").strip() or "0")
+            except ValueError:
+                behind = 0
+    ahead = 0
+    try:
+        base_tree = _resolve_oid_py(git_bin, repo_root, f"{base_oid}^{{tree}}")
+        cur_tree = _build_filtered_tree_py(git_bin, repo_root, excluded_paths or [])
+        if base_tree and cur_tree != base_tree:
+            local_oid = _resolve_oid_py(git_bin, repo_root, local_ref)
+            if local_oid:
+                ap = subprocess.run(
+                    [git_bin, "-C", repo_root, "rev-list", "--count", f"{local_oid}..HEAD"],
+                    cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
+                )
+                try:
+                    ahead = max(1, int(ap.stdout.decode("utf-8", errors="replace").strip() or "1"))
+                except ValueError:
+                    ahead = 1
+            else:
+                ahead = 1
+    except Exception:
+        ahead = 0
+    return ahead, behind
+
+
 def _count_ahead_behind(git_bin, real_ws, remote, branch):
-    for ref in (f"{remote}/{branch}", f"{remote}/master"):
+    seen = set()
+    candidates = []
+    for ref in (f"{remote}/{branch}", f"{remote}/HEAD", f"{remote}/main", f"{remote}/master"):
+        if ref not in seen:
+            seen.add(ref)
+            candidates.append(ref)
+    for ref in candidates:
         res = subprocess.run(
             [git_bin, "-C", real_ws, "rev-list", "--left-right", "--count", f"HEAD...{ref}"],
             cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
@@ -4621,8 +4836,16 @@ def op_git_sync(req):
         if isinstance(raw_tok, str) and raw_tok:
             token = raw_tok
 
+    repo_root = _resolve_repo_root_py(git_bin, real_ws)
+    excluded = req.get("overleafExclude") or []
+    if not isinstance(excluded, list):
+        excluded = []
+    base_ref = f"refs/lumen/overleaf-base/{remote}"
+    local_ref = f"refs/lumen/overleaf-local/{remote}"
+    pending_ref = f"refs/lumen/overleaf-pending/{remote}"
+
     if action == "counts":
-        ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch)
+        ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
         return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
 
     if action == "ls_remote":
@@ -4631,33 +4854,524 @@ def op_git_sync(req):
 
     if action == "fetch":
         res = run_git_sync_cmd(git_bin, real_ws, ["fetch", "--prune", "--", remote], token=token, timeout_s=30)
-        ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch) if res["code"] == 0 else (0, 0)
+        ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded) if res["code"] == 0 else (0, 0)
         return {"ok": res["code"] == 0, "code": res["code"], "ahead": ahead, "behind": behind, "stderr": res["stderr"]}
 
+    mirror_base_oid = _resolve_oid_py(git_bin, repo_root, base_ref)
+
     if action == "pull_ff":
+        if mirror_base_oid:
+            fres = run_git_sync_cmd(git_bin, real_ws, ["fetch", "--prune", "--", remote], token=token, timeout_s=30)
+            if fres["code"] != 0:
+                return {"ok": False, "code": fres["code"], "stderr": fres["stderr"]}
+            remote_tip = _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
+            if not remote_tip or remote_tip == mirror_base_oid:
+                ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+                return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
+            pre_ahead, pre_behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+            if pre_ahead > 0 and pre_behind > 0:
+                return {"ok": False, "code": 1, "ahead": pre_ahead, "behind": pre_behind, "stderr": "Not possible to fast-forward, aborting."}
+            base_tree = _resolve_oid_py(git_bin, repo_root, f"{mirror_base_oid}^{{tree}}")
+            tip_tree = _resolve_oid_py(git_bin, repo_root, f"{remote_tip}^{{tree}}")
+            if base_tree and tip_tree and base_tree == tip_tree:
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+                return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
+            if not tip_tree:
+                return {"ok": False, "code": 1, "stderr": f"Could not read tree for {remote}/{target_branch}"}
+            sp = subprocess.run(
+                [git_bin, "-C", repo_root, "commit-tree", tip_tree, "-p", mirror_base_oid, "-m", "Update from Overleaf"],
+                cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10
+            )
+            if sp.returncode != 0:
+                return {"ok": False, "code": sp.returncode, "stderr": sp.stderr.decode("utf-8", errors="replace").strip()}
+            synth_oid = sp.stdout.decode("utf-8", errors="replace").strip()
+            subprocess.run([git_bin, "-C", repo_root, "update-ref", pending_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+            cp = run_git_sync_cmd(git_bin, repo_root, ["cherry-pick", synth_oid], token=token, timeout_s=45)
+            conflicts = []
+            if cp["code"] == 0:
+                new_head = _resolve_oid_py(git_bin, repo_root, "HEAD")
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                if new_head:
+                    subprocess.run([git_bin, "-C", repo_root, "update-ref", local_ref, new_head], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", "-d", pending_ref], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+            else:
+                cf = subprocess.run(
+                    [git_bin, "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
+                    cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
+                )
+                conflicts = [ln.strip() for ln in cf.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                if not conflicts:
+                    subprocess.run([git_bin, "-C", repo_root, "update-ref", "-d", pending_ref], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+            ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+            return {"ok": cp["code"] == 0, "code": cp["code"], "ahead": ahead, "behind": behind, "conflicts": conflicts, "stderr": cp["stderr"]}
         res = run_git_sync_cmd(git_bin, real_ws, ["pull", "--ff-only", "--", remote, target_branch], token=token, timeout_s=45)
         ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch)
         return {"ok": res["code"] == 0, "code": res["code"], "ahead": ahead, "behind": behind, "stderr": res["stderr"]}
 
     if action == "merge":
-        res = run_git_sync_cmd(git_bin, real_ws, ["merge", "--no-edit", f"{remote}/{target_branch}"], token=token, timeout_s=45)
+        discard_files = req.get("discardDirtyFiles") or []
+        if isinstance(discard_files, list) and discard_files:
+            clean_paths = [_safe_repo_rel(rel) for rel in discard_files]
+            co = run_git_sync_cmd(git_bin, repo_root, ["checkout", "--"] + clean_paths, token=None, timeout_s=20)
+            if co["code"] != 0:
+                return {"ok": False, "code": co["code"], "stderr": co["stderr"] or "Failed to discard overlapping local changes"}
+        if mirror_base_oid:
+            remote_tip = _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
+            if not remote_tip or remote_tip == mirror_base_oid:
+                ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+                return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
+            base_tree = _resolve_oid_py(git_bin, repo_root, f"{mirror_base_oid}^{{tree}}")
+            tip_tree = _resolve_oid_py(git_bin, repo_root, f"{remote_tip}^{{tree}}")
+            if base_tree and tip_tree and base_tree == tip_tree:
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+                return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
+            if not tip_tree:
+                return {"ok": False, "code": 1, "stderr": f"Could not read tree for {remote}/{target_branch}"}
+            sp = subprocess.run(
+                [git_bin, "-C", repo_root, "commit-tree", tip_tree, "-p", mirror_base_oid, "-m", "Merge updates from Overleaf"],
+                cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10
+            )
+            if sp.returncode != 0:
+                return {"ok": False, "code": sp.returncode, "stderr": sp.stderr.decode("utf-8", errors="replace").strip()}
+            synth_oid = sp.stdout.decode("utf-8", errors="replace").strip()
+            subprocess.run([git_bin, "-C", repo_root, "update-ref", pending_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+            cp_args = ["cherry-pick"]
+            strategy = req.get("strategy")
+            if strategy == "theirs":
+                cp_args.extend(["-X", "theirs"])
+            elif strategy == "ours":
+                cp_args.extend(["-X", "ours"])
+            cp_args.append(synth_oid)
+            cp = run_git_sync_cmd(git_bin, repo_root, cp_args, token=token, timeout_s=45)
+            conflicts = []
+            if cp["code"] == 0:
+                new_head = _resolve_oid_py(git_bin, repo_root, "HEAD")
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                if new_head:
+                    subprocess.run([git_bin, "-C", repo_root, "update-ref", local_ref, new_head], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", "-d", pending_ref], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+            else:
+                cf = subprocess.run(
+                    [git_bin, "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
+                    cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
+                )
+                conflicts = [ln.strip() for ln in cf.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                if not conflicts:
+                    subprocess.run([git_bin, "-C", repo_root, "update-ref", "-d", pending_ref], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+            ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+            return {"ok": cp["code"] == 0, "code": cp["code"], "ahead": ahead, "behind": behind, "conflicts": conflicts, "stderr": cp["stderr"]}
+        merge_args = ["merge", "--no-edit"]
+        strategy = req.get("strategy")
+        if strategy == "theirs":
+            merge_args.extend(["-X", "theirs"])
+        elif strategy == "ours":
+            merge_args.extend(["-X", "ours"])
+        merge_args.extend(["--", f"{remote}/{target_branch}"])
+        res = run_git_sync_cmd(git_bin, repo_root, merge_args, token=token, timeout_s=45)
         conflicts = []
         if res["code"] != 0:
             cf = subprocess.run(
-                [git_bin, "-C", real_ws, "diff", "--name-only", "--diff-filter=U"],
-                cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
+                [git_bin, "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
+                cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
             )
             conflicts = [ln.strip() for ln in cf.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
-        ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch)
+        ahead, behind = _count_ahead_behind(git_bin, repo_root, remote, target_branch)
         return {"ok": res["code"] == 0, "code": res["code"], "ahead": ahead, "behind": behind, "conflicts": conflicts, "stderr": res["stderr"]}
 
     if action == "push":
+        if excluded or mirror_base_oid:
+            head_oid = _resolve_oid_py(git_bin, repo_root, "HEAD")
+            if not head_oid:
+                return {"ok": False, "code": 1, "stderr": "No commits to push yet."}
+            filtered_tree = _build_filtered_tree_py(git_bin, repo_root, excluded)
+            remote_tip = _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
+            if remote_tip:
+                remote_tree = _resolve_oid_py(git_bin, repo_root, f"{remote_tip}^{{tree}}")
+                if remote_tree and remote_tree == filtered_tree:
+                    subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                    subprocess.run([git_bin, "-C", repo_root, "update-ref", local_ref, head_oid], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                    return {"ok": True, "code": 0, "ahead": 0, "behind": 0}
+            mp = subprocess.run(
+                [git_bin, "-C", repo_root, "log", "-1", "--format=%B", "HEAD"],
+                cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+            )
+            cmsg = mp.stdout.decode("utf-8", errors="replace").strip() if mp.returncode == 0 else ""
+            if not cmsg:
+                cmsg = "Update from Lumen TeX"
+            ct_args = [git_bin, "-C", repo_root, "commit-tree", filtered_tree]
+            if remote_tip:
+                ct_args.extend(["-p", remote_tip])
+            ct_args.extend(["-m", cmsg])
+            ctp = subprocess.run(ct_args, cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+            if ctp.returncode != 0:
+                return {"ok": False, "code": ctp.returncode, "stderr": ctp.stderr.decode("utf-8", errors="replace").strip()}
+            filtered_commit = ctp.stdout.decode("utf-8", errors="replace").strip()
+            pres = run_git_sync_cmd(git_bin, repo_root, ["push", "--", remote, f"{filtered_commit}:refs/heads/{target_branch}"], token=token, timeout_s=45)
+            if pres["code"] == 0:
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", f"refs/remotes/{remote}/{target_branch}", filtered_commit], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, filtered_commit], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", local_ref, head_oid], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+            ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+            return {"ok": pres["code"] == 0, "code": pres["code"], "ahead": ahead, "behind": behind, "stderr": pres["stderr"]}
         refspec = f"{branch}:{target_branch}"
         res = run_git_sync_cmd(git_bin, real_ws, ["push", "--", remote, refspec], token=token, timeout_s=45)
         ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch)
         return {"ok": res["code"] == 0, "code": res["code"], "ahead": ahead, "behind": behind, "stderr": res["stderr"]}
 
     return {"ok": False, "error": "unhandled_action"}
+
+
+def _safe_repo_rel(rel):
+    if not isinstance(rel, str):
+        raise ValueError("invalid_params: path must be string")
+    norm = rel.replace("\\", "/").lstrip("/")
+    segs = norm.split("/")
+    if not norm or norm.startswith("-") or any(not s or s in (".", "..", ".git") for s in segs):
+        raise ValueError(f"invalid_params: unsafe path {rel}")
+    return norm
+
+
+def op_git_merge_state(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    remote = validate_remote_name(req.get("remote"))
+    target_branch = validate_branch_name(git_bin, real_ws, req.get("targetBranch") or "main")
+    remote_ref = f"{remote}/{target_branch}"
+
+    top_p = subprocess.run(
+        [git_bin, "-C", real_ws, "rev-parse", "--show-toplevel"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    repo_root = os.path.realpath(top_p.stdout.decode("utf-8", errors="replace").strip()) if top_p.returncode == 0 else real_ws
+
+    def _lines(args, timeout=8):
+        p = subprocess.run(
+            [git_bin, "-C", repo_root] + args,
+            cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout
+        )
+        if p.returncode != 0:
+            return []
+        return [ln.strip() for ln in p.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+
+    mh = subprocess.run(
+        [git_bin, "-C", repo_root, "rev-parse", "-q", "--verify", "MERGE_HEAD"],
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+    )
+    cph = subprocess.run(
+        [git_bin, "-C", repo_root, "rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"],
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+    )
+    in_merge = mh.returncode == 0 or cph.returncode == 0
+    base_oid = _resolve_oid_py(git_bin, repo_root, f"refs/lumen/overleaf-base/{remote}")
+    local_base_oid = _resolve_oid_py(git_bin, repo_root, f"refs/lumen/overleaf-local/{remote}")
+    excl_set = set(req.get("overleafExclude") or [])
+    raw_local_files = _lines(["diff", "--name-only", f"{local_base_oid}..HEAD" if (base_oid and local_base_oid) else f"{remote_ref}...HEAD"])
+    local_files = [f for f in raw_local_files if f not in excl_set] if excl_set else raw_local_files
+    remote_files = _lines(["diff", "--name-only", f"{base_oid}..{remote_ref}" if base_oid else f"HEAD...{remote_ref}"])
+    dirty_set = set(_lines(["diff", "--name-only"]) + _lines(["diff", "--cached", "--name-only"]))
+    remote_set = set(remote_files)
+    overlapping = [f for f in local_files if f in remote_set]
+    dirty_overlap = [f for f in sorted(dirty_set) if f in remote_set]
+    dirty_other = [f for f in sorted(dirty_set) if f not in remote_set]
+    conflict_rels = _lines(["diff", "--name-only", "--diff-filter=U"])
+
+    conflict_files = []
+    max_bytes = 1024 * 1024
+    for rel in conflict_rels:
+        try:
+            norm = _safe_repo_rel(rel)
+        except ValueError:
+            continue
+        full_p = os.path.join(repo_root, *norm.split("/"))
+        raw_work = None
+        try:
+            with open(full_p, "rb") as fh:
+                raw_work = fh.read(max_bytes + 1)
+        except OSError:
+            raw_work = None
+
+        def _stage(stage_num):
+            sp = subprocess.run(
+                [git_bin, "-C", repo_root, "show", f":{stage_num}:{norm}"],
+                cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
+            )
+            if sp.returncode != 0:
+                return None, False
+            data = sp.stdout[:max_bytes]
+            if b"\x00" in data:
+                return None, True
+            return data.decode("utf-8", errors="replace"), False
+
+        base_t, base_bin = _stage(1)
+        ours_t, ours_bin = _stage(2)
+        theirs_t, theirs_bin = _stage(3)
+        is_bin = bool(base_bin or ours_bin or theirs_bin or (raw_work is not None and b"\x00" in raw_work))
+        entry = {
+            "rel": norm,
+            "content": "" if is_bin or raw_work is None else raw_work[:max_bytes].decode("utf-8", errors="replace"),
+            "base": base_t,
+            "ours": ours_t,
+            "theirs": theirs_t,
+        }
+        if is_bin:
+            entry["binary"] = True
+        conflict_files.append(entry)
+
+    return {
+        "inMerge": in_merge,
+        "localFiles": local_files,
+        "remoteFiles": remote_files,
+        "overlappingFiles": overlapping,
+        "dirtyOverlapFiles": dirty_overlap,
+        "dirtyOtherFiles": dirty_other,
+        "conflictFiles": conflict_files,
+    }
+
+
+def op_git_resolve_merge(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    top_p = subprocess.run(
+        [git_bin, "-C", real_ws, "rev-parse", "--show-toplevel"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    repo_root = os.path.realpath(top_p.stdout.decode("utf-8", errors="replace").strip()) if top_p.returncode == 0 else real_ws
+
+    def _clear_pending(promote):
+        pp = subprocess.run(
+            [git_bin, "-C", repo_root, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/lumen/overleaf-pending"],
+            cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+        )
+        if pp.returncode != 0:
+            return
+        new_head = _resolve_oid_py(git_bin, repo_root, "HEAD") if promote else None
+        for ln in pp.stdout.decode("utf-8", errors="replace").splitlines():
+            if not ln or "\t" not in ln:
+                continue
+            rname, oid = ln.split("\t", 1)
+            rem = rname[len("refs/lumen/overleaf-pending/"):]
+            if not rem or not oid:
+                continue
+            if promote:
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", f"refs/lumen/overleaf-base/{rem}", oid], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                if new_head:
+                    subprocess.run([git_bin, "-C", repo_root, "update-ref", f"refs/lumen/overleaf-local/{rem}", new_head], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+            subprocess.run([git_bin, "-C", repo_root, "update-ref", "-d", rname], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+
+    action = req.get("action")
+    if action == "abort":
+        is_cp = _resolve_oid_py(git_bin, repo_root, "CHERRY_PICK_HEAD") is not None
+        res = subprocess.run(
+            [git_bin, "-C", repo_root, "cherry-pick" if is_cp else "merge", "--abort"],
+            cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20
+        )
+        _clear_pending(False)
+        return {"ok": res.returncode == 0, "stderr": res.stderr.decode("utf-8", errors="replace").strip()}
+
+    added = []
+    for item in req.get("resolutions") or []:
+        norm = _safe_repo_rel(item.get("rel"))
+        pick = item.get("pick")
+        if pick in ("ours", "theirs"):
+            co = subprocess.run(
+                [git_bin, "-C", repo_root, "checkout", f"--{pick}", "--", norm],
+                cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+            )
+            if co.returncode != 0:
+                return {"ok": False, "stderr": co.stderr.decode("utf-8", errors="replace").strip() or f"checkout --{pick} failed"}
+        elif isinstance(item.get("text"), str):
+            target = os.path.join(repo_root, *norm.split("/"))
+            parent_real = os.path.realpath(os.path.dirname(target))
+            if not (parent_real == repo_root or parent_real.startswith(repo_root + os.sep)):
+                raise PathTraversalError("escaped repo root")
+            if os.path.islink(target):
+                raise PathTraversalError("symlink target rejected")
+            final_path = os.path.join(parent_real, os.path.basename(target))
+            tmp_path = f"{final_path}.lumen-merge-{os.getpid()}.tmp"
+            with open(tmp_path, "wb") as fh:
+                fh.write(item["text"].encode("utf-8"))
+            os.replace(tmp_path, final_path)
+        added.append(norm)
+
+    if added:
+        add_p = subprocess.run(
+            [git_bin, "-C", repo_root, "add", "--"] + added,
+            cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+        )
+        if add_p.returncode != 0:
+            return {"ok": False, "stderr": add_p.stderr.decode("utf-8", errors="replace").strip() or "git add failed"}
+
+    rem_p = subprocess.run(
+        [git_bin, "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
+    )
+    remaining = [ln.strip() for ln in rem_p.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()] if rem_p.returncode == 0 else []
+    if remaining:
+        return {"ok": False, "conflicts": remaining, "stderr": f"{len(remaining)} file(s) still have unresolved conflicts."}
+
+    c_p = subprocess.run(
+        [git_bin, "-C", repo_root, "commit", "--no-edit"],
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25
+    )
+    if c_p.returncode == 0:
+        _clear_pending(True)
+    return {"ok": c_p.returncode == 0, "stderr": c_p.stderr.decode("utf-8", errors="replace").strip()}
+
+
+def op_git_working_changes(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "entries": []}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    repo_root = _resolve_repo_root_py(git_bin, real_ws)
+    p = subprocess.run(
+        [git_bin, "-C", repo_root, "status", "--porcelain=v1", "-z", "-uall"],
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
+    )
+    return {"ok": p.returncode == 0, "entries": _parse_porcelain_status_z(p.stdout) if p.returncode == 0 else []}
+
+
+def op_git_commit_files(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "stderr": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    repo_root = _resolve_repo_root_py(git_bin, real_ws)
+    msg = str(req.get("message") or "").replace("\x00", "").strip()[:500]
+    if not msg:
+        return {"ok": False, "stderr": "Commit message is required."}
+    paths = [_safe_repo_rel(p) for p in (req.get("paths") or [])]
+    paths = list(dict.fromkeys(paths))
+    if not paths:
+        return {"ok": False, "stderr": "Select at least one file to commit."}
+    ap = subprocess.run(
+        [git_bin, "-C", repo_root, "add", "-A", "--"] + paths,
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+    )
+    if ap.returncode != 0:
+        return {"ok": False, "stderr": ap.stderr.decode("utf-8", errors="replace").strip() or "git add failed"}
+    cp = subprocess.run(
+        [git_bin, "-C", repo_root, "commit", "-m", msg, "--"] + paths,
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20
+    )
+    if cp.returncode != 0:
+        return {"ok": False, "stderr": cp.stderr.decode("utf-8", errors="replace").strip() or cp.stdout.decode("utf-8", errors="replace").strip() or "git commit failed"}
+    head_oid = _resolve_oid_py(git_bin, repo_root, "HEAD")
+    return {"ok": True, **({"commit": head_oid} if head_oid else {})}
+
+
+def op_git_ignore_read(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"isGitRepo": False, "gitignore": {"exists": False, "text": ""}, "local": {"exists": False, "text": ""}, "overleaf": {"exists": False, "text": ""}, "trackedFiles": [], "untrackedFiles": [], "uncommittedFiles": []}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    tp = subprocess.run([git_bin, "-C", real_ws, "rev-parse", "--show-toplevel"], cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    gp = subprocess.run([git_bin, "-C", real_ws, "rev-parse", "--git-dir"], cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    if tp.returncode != 0 or gp.returncode != 0:
+        return {"isGitRepo": False, "gitignore": {"exists": False, "text": ""}, "local": {"exists": False, "text": ""}, "overleaf": {"exists": False, "text": ""}, "trackedFiles": [], "untrackedFiles": [], "uncommittedFiles": []}
+    repo_root = os.path.realpath(tp.stdout.decode("utf-8", errors="replace").strip())
+    raw_gd = gp.stdout.decode("utf-8", errors="replace").strip()
+    git_dir = raw_gd if os.path.isabs(raw_gd) else os.path.normpath(os.path.join(real_ws, raw_gd))
+
+    def _read_opt(p):
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                return {"exists": True, "text": fh.read()}
+        except OSError:
+            return {"exists": False, "text": ""}
+
+    def _ls_z(args):
+        p = subprocess.run([git_bin, "-C", repo_root] + args, cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
+        if p.returncode != 0:
+            return []
+        return [t for t in p.stdout.decode("utf-8", errors="replace").split("\x00") if t]
+
+    sp = subprocess.run([git_bin, "-C", repo_root, "status", "--porcelain=v1", "-z", "-uall"], cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
+    uncommitted = [e["rel"] for e in _parse_porcelain_status_z(sp.stdout)] if sp.returncode == 0 else []
+    extra_dirs = []
+    try:
+        for ent in os.scandir(repo_root):
+            if ent.is_dir(follow_symlinks=False) and ent.name != ".git":
+                extra_dirs.append(f"{ent.name}/")
+    except OSError:
+        pass
+    return {
+        "isGitRepo": True,
+        "gitignore": _read_opt(os.path.join(repo_root, ".gitignore")),
+        "local": _read_opt(os.path.join(git_dir, "info", "exclude")),
+        "overleaf": _read_opt(os.path.join(repo_root, ".overleafignore")),
+        "trackedFiles": _ls_z(["ls-files", "-z"]),
+        "untrackedFiles": _ls_z(["ls-files", "--others", "--exclude-standard", "-z"]),
+        "uncommittedFiles": uncommitted,
+        "extraDirs": extra_dirs,
+    }
+
+
+def op_git_ignore_write(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "stderr": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    tp = subprocess.run([git_bin, "-C", real_ws, "rev-parse", "--show-toplevel"], cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    gp = subprocess.run([git_bin, "-C", real_ws, "rev-parse", "--git-dir"], cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+    if tp.returncode != 0 or gp.returncode != 0:
+        return {"ok": False, "stderr": "Not a Git repository."}
+    repo_root = os.path.realpath(tp.stdout.decode("utf-8", errors="replace").strip())
+    raw_gd = gp.stdout.decode("utf-8", errors="replace").strip()
+    git_dir = raw_gd if os.path.isabs(raw_gd) else os.path.normpath(os.path.join(real_ws, raw_gd))
+    scope = req.get("scope")
+    text = str(req.get("text") or "")
+    if scope == "local":
+        info_dir = os.path.join(git_dir, "info")
+        os.makedirs(info_dir, exist_ok=True)
+        with open(os.path.join(info_dir, "exclude"), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return {"ok": True}
+    fname = ".overleafignore" if scope == "overleaf" else ".gitignore"
+    target = os.path.join(repo_root, fname)
+    if os.path.islink(target):
+        return {"ok": False, "stderr": f"Refusing to write through symlink {fname}"}
+    if scope == "overleaf" and not text.strip():
+        try:
+            os.unlink(target)
+        except OSError:
+            pass
+        return {"ok": True}
+    tmp_p = f"{target}.lumen-{os.getpid()}.tmp"
+    with open(tmp_p, "wb") as fh:
+        fh.write(text.encode("utf-8"))
+    os.replace(tmp_p, target)
+    return {"ok": True}
+
+
+def op_git_untrack_paths(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "stderr": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    repo_root = _resolve_repo_root_py(git_bin, real_ws)
+    paths = [_safe_repo_rel(str(p).rstrip("/")) for p in (req.get("paths") or [])]
+    paths = list(dict.fromkeys(paths))
+    if not paths:
+        return {"ok": False, "stderr": "No paths specified."}
+    p = subprocess.run(
+        [git_bin, "-C", repo_root, "rm", "--cached", "--ignore-unmatch", "-r", "--"] + paths,
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+    )
+    return {"ok": p.returncode == 0, "stderr": p.stderr.decode("utf-8", errors="replace").strip()}
 
 
 def op_git_diff_stat(req):
@@ -5536,6 +6250,13 @@ OPS = {
     "git_latexdiff": op_git_latexdiff,
     "collab_probe": op_collab_probe,
     "git_sync": op_git_sync,
+    "git_merge_state": op_git_merge_state,
+    "git_resolve_merge": op_git_resolve_merge,
+    "git_working_changes": op_git_working_changes,
+    "git_commit_files": op_git_commit_files,
+    "git_ignore_read": op_git_ignore_read,
+    "git_ignore_write": op_git_ignore_write,
+    "git_untrack_paths": op_git_untrack_paths,
     "git_diff_stat": op_git_diff_stat,
     "git_show_file": op_git_show_file,
     "git_fetch_commit": op_git_fetch_commit,

@@ -172,11 +172,12 @@ export async function overleafStatus({
   }
 
   if (detected.remoteName && token) {
+    const targetBranch = probe?.remoteBranches?.[detected.remoteName] || 'master'
     const res = await backend.gitSync({
       action: 'fetch',
       remote: detected.remoteName,
-      branch: probe?.branch || 'master',
-      targetBranch: 'master',
+      branch: probe?.branch || targetBranch,
+      targetBranch,
       credential: { kind: 'askpass-token', token }
     })
     if (!res.ok) {
