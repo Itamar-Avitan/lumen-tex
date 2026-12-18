@@ -76,39 +76,34 @@ Without an explicit `@ref`, Orca automatically selects the newest `vX.Y.Z` tag a
 
 ---
 
-## Stage 2: Publishing & Updating in the Orca Plugin Store
+## Stage 2: Publishing & Updating in the Orca Community Plugin Store
 
-### Generating the Catalog Entry
-
-Orca provides an offline command that validates `HEAD` and computes the exact pinned release entry for `orca-catalog.json`:
-
-```bash
-orca plugin release-entry .
-# Or machine-readable JSON:
-orca plugin release-entry . --json
-```
-
-> `orca plugin release-entry` hashes the **committed `HEAD`** (ignoring uncommitted changes). Always commit and tag your release first, then run `orca plugin release-entry .`.
+The Orca Community Plugin Store (`stablyai/orca-community-plugins`) is **automatically indexed from GitHub** — no manual catalog pull request is needed.
 
 ### Initial Store Submission
 
-1. Push the release commit and tag (`v1.0.0` or newer) to `https://github.com/Itamar-Avitan/lumen-tex`.
-2. Fork [`stablyai/orca-community-plugins`](https://github.com/stablyai/orca-community-plugins).
-3. Add the Lumen TeX plugin entry and the `releases` object printed by `orca plugin release-entry .` into `orca-catalog.json`.
-4. Open a pull request against `stablyai/orca-community-plugins` summarizing the plugin and linking the tagged GitHub release.
-5. Once merged, users can discover Lumen TeX inside Orca's Plugin Directory or install via:
+1. Push the release commit and semver tag (`v1.1.0` or newer) to the public repository `https://github.com/Itamar-Avitan/lumen-tex`.
+2. Add the GitHub repository topic **`orca-plugin`**:
+   ```bash
+   gh repo edit Itamar-Avitan/lumen-tex --add-topic orca-plugin
+   ```
+3. The automated catalog indexer discovers the `orca-plugin` topic, validates `orca-plugin.json` and the latest `vX.Y.Z` tag, and publishes `itamar-avitan.lumen-tex` to `stablyai/orca-community-plugins` (typically within an hour).
+4. Once listed, users can discover Lumen TeX in Orca's Community Marketplace or install via:
    ```bash
    orca plugin install itamar-avitan.lumen-tex
    ```
 
+> **Append-only tags:** `stablyai/orca-community-plugins` records every listed `<plugin id>@<version>` in `releases.lock.json`. Never move or delete an already-published version tag — always bump to a new semver version.
+
 ### Pushing Future Store Updates
 
-Whenever you ship a new version (`v1.0.1`, `v1.1.0`, etc.):
+Whenever you ship a new version (`v1.1.1`, `v1.2.0`, etc.):
 
 1. Run the **Pre-Release Verification Checklist** above, commit, tag (`vX.Y.Z`), and push `main` + the tag to GitHub.
-2. Run `orca plugin release-entry .` on the tagged commit.
-3. Open a small PR against `stablyai/orca-community-plugins` appending the new release entry to `itamar-avitan.lumen-tex` in `orca-catalog.json`.
-4. Once merged, all Store users receive the update via `orca plugin update itamar-avitan.lumen-tex` (or `orca plugin update --all`) — automatically keeping their prior approval unless permissions expanded.
+2. The catalog indexer picks up the new `vX.Y.Z` tag automatically.
+3. Store users receive the update via `orca plugin update itamar-avitan.lumen-tex` (or `orca plugin update --all`) — automatically keeping their prior approval unless permissions expanded.
+
+*(You can also inspect the exact pinned catalog entry offline anytime with `orca plugin release-entry .` on a committed `HEAD`.)*
 
 ---
 

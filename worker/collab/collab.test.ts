@@ -1163,7 +1163,13 @@ test('Commit & Push, Ignore Manager (.gitignore + untrack), and per-remote .over
       assert.equal(untracked.ok, true)
       assert.equal(untracked.state.scopes.gitignore.stillTrackedFiles.length, 0)
       assert.equal(await fs.readFile(path.join(client, 'junk.log'), 'utf8'), 'log\n', 'untrack keeps file on disk')
-      execFileSync('git', ['-C', client, 'commit', '-m', 'stop tracking junk.log'])
+      // Regression: collab.commitFiles must cleanly commit a `git rm --cached` ignored file alongside `.gitignore`
+      const commitUntrack = (await worker.request('collab.commitFiles', {
+        paths: ['.gitignore', 'junk.log'],
+        message: 'Stop tracking junk.log and add .gitignore'
+      })) as { ok: boolean; message?: string }
+      assert.equal(commitUntrack.ok, true, commitUntrack.message)
+      assert.equal(await fs.readFile(path.join(client, 'junk.log'), 'utf8'), 'log\n', 'file stays on disk after committing untrack')
 
       // 2. Commit & Push: edit references.bib + scratch.txt, commit ONLY references.bib
       await fs.writeFile(path.join(client, 'references.bib'), '% base\n@misc{avitan2025}\n')
@@ -1200,7 +1206,7 @@ test('Commit & Push, Ignore Manager (.gitignore + untrack), and per-remote .over
       assert.equal(saveOlIgnore.ok, true)
 
       const commitRepoFiles = (await worker.request('collab.commitFiles', {
-        paths: ['.gitignore', '.overleafignore', '.lumen-review/manifest.json', 'scripts/plot.py'],
+        paths: ['.overleafignore', '.lumen-review/manifest.json', 'scripts/plot.py'],
         message: 'Add review metadata, scripts, and ignore rules'
       })) as { ok: boolean; message?: string }
       assert.equal(commitRepoFiles.ok, true, commitRepoFiles.message)

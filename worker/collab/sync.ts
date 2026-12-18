@@ -341,9 +341,15 @@ export async function collabPull({
     ) {
       diverged = true
       errorMsg = 'Remote branch has diverged and cannot be fast-forwarded. Choose "Merge" to combine remote and local changes.'
-    } else if (/would be overwritten by merge/i.test(rawStderr)) {
+    } else if (/would be overwritten by (?:merge|cherry-pick)/i.test(rawStderr)) {
       const state = backend.gitMergeState
-        ? await backend.gitMergeState({ remote, targetBranch: effectiveRemoteBranch }).catch(() => null)
+        ? await backend
+            .gitMergeState({
+              remote,
+              targetBranch: effectiveRemoteBranch,
+              ...(overleafExclude.length > 0 ? { overleafExclude } : {})
+            })
+            .catch(() => null)
         : null
       dirtyOverlap = state?.dirtyOverlapFiles ?? []
       errorMsg =
@@ -352,7 +358,13 @@ export async function collabPull({
           : 'Uncommitted local changes overlap with incoming remote changes.'
     } else if (res.conflicts && res.conflicts.length > 0) {
       const state = backend.gitMergeState
-        ? await backend.gitMergeState({ remote, targetBranch: effectiveRemoteBranch }).catch(() => null)
+        ? await backend
+            .gitMergeState({
+              remote,
+              targetBranch: effectiveRemoteBranch,
+              ...(overleafExclude.length > 0 ? { overleafExclude } : {})
+            })
+            .catch(() => null)
         : null
       conflictFiles = state?.conflictFiles
       errorMsg = `Merge paused with conflicts in ${res.conflicts.length} file(s). Resolve conflicts to finish.`
@@ -516,7 +528,10 @@ export async function collabPushPreflight({
 
   const reviewExcludedFromOverleaf =
     overleafExcludedSet.size > 0 &&
-    (overleafExclude.some((p) => p === '.lumen-review' || p.startsWith('.lumen-review/')) || !status.review.tracked)
+    (overleafExclude.some(
+      (p) => p === '.lumen-review' || p === '.lumen-review.json' || p.startsWith('.lumen-review/')
+    ) ||
+      !status.review.tracked)
 
   if (isOverleaf && status.review.tracked && !reviewExcludedFromOverleaf) {
     reasons.push('review files (.lumen-review/) are git-tracked and will appear in your Overleaf project (you can exclude them in Ignore rules → Overleaf only)')

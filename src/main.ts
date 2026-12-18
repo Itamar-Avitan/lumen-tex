@@ -3531,6 +3531,7 @@ export async function boot(): Promise<void> {
   async function requestPushPreflight() {
     if (!sessionId) return null
     try {
+      await doc.flush().catch(() => undefined)
       return await orca.plugin.request('collab.pushPreflight', { sessionId }, { timeoutMs: 25_000 })
     } catch (err) {
       pdfPane.showToast(err instanceof Error ? err.message : 'Push preflight failed.')

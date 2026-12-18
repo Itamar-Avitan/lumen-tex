@@ -4,11 +4,11 @@
   "execution": "trusted-worker",
   "id": "lumen-tex",
   "name": "Lumen TeX",
-  "version": "1.0.0",
-  "publisher": "itamar-avitan",
+  "version": "1.1.0",
   "description": "Write LaTeX visually or as code, with live PDF, SyncTeX, review comments, and remote SSH compile.",
   "author": {
-    "name": "Itamar Avitan"
+    "name": "Itamar Avitan",
+    "url": "https://github.com/Itamar-Avitan"
   },
   "repository": "https://github.com/Itamar-Avitan/lumen-tex",
   "license": "MIT",

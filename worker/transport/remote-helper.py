@@ -5254,18 +5254,62 @@ def op_git_commit_files(req):
     paths = list(dict.fromkeys(paths))
     if not paths:
         return {"ok": False, "stderr": "Select at least one file to commit."}
-    ap = subprocess.run(
-        [git_bin, "-C", repo_root, "add", "-A", "--"] + paths,
-        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+
+    sp = subprocess.run(
+        [git_bin, "-C", repo_root, "status", "--porcelain=v1", "-z", "-uall"],
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
     )
-    if ap.returncode != 0:
-        return {"ok": False, "stderr": ap.stderr.decode("utf-8", errors="replace").strip() or "git add failed"}
-    cp = subprocess.run(
-        [git_bin, "-C", repo_root, "commit", "-m", msg, "--"] + paths,
-        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20
+    status_by_rel = {e["rel"]: e for e in _parse_porcelain_status_z(sp.stdout)} if sp.returncode == 0 else {}
+    to_remove = [p for p in paths if status_by_rel.get(p, {}).get("status") == "deleted"]
+    to_add = [p for p in paths if status_by_rel.get(p, {}).get("status") != "deleted"]
+
+    import tempfile
+    fd, tmp_idx = tempfile.mkstemp(prefix="lumen-commit-idx-")
+    os.close(fd)
+    try:
+        os.unlink(tmp_idx)
+    except OSError:
+        pass
+    tmp_env = dict(os.environ)
+    tmp_env["GIT_INDEX_FILE"] = tmp_idx
+    try:
+        if _resolve_oid_py(git_bin, repo_root, "HEAD"):
+            rt = subprocess.run(
+                [git_bin, "-C", repo_root, "read-tree", "HEAD"],
+                cwd=repo_root, env=tmp_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+            )
+            if rt.returncode != 0:
+                return {"ok": False, "stderr": rt.stderr.decode("utf-8", errors="replace").strip() or "git read-tree failed"}
+        if to_add:
+            ap = subprocess.run(
+                [git_bin, "-C", repo_root, "add", "-A", "--"] + to_add,
+                cwd=repo_root, env=tmp_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+            )
+            if ap.returncode != 0:
+                return {"ok": False, "stderr": ap.stderr.decode("utf-8", errors="replace").strip() or "git add failed"}
+        if to_remove:
+            rp = subprocess.run(
+                [git_bin, "-C", repo_root, "rm", "--cached", "--ignore-unmatch", "-q", "--"] + to_remove,
+                cwd=repo_root, env=tmp_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+            )
+            if rp.returncode != 0:
+                return {"ok": False, "stderr": rp.stderr.decode("utf-8", errors="replace").strip() or "git rm --cached failed"}
+        cp = subprocess.run(
+            [git_bin, "-C", repo_root, "commit", "-m", msg],
+            cwd=repo_root, env=tmp_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20
+        )
+        if cp.returncode != 0:
+            return {"ok": False, "stderr": cp.stderr.decode("utf-8", errors="replace").strip() or cp.stdout.decode("utf-8", errors="replace").strip() or "git commit failed"}
+    finally:
+        try:
+            os.unlink(tmp_idx)
+        except OSError:
+            pass
+
+    subprocess.run(
+        [git_bin, "-C", repo_root, "reset", "-q", "HEAD", "--"] + paths,
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10
     )
-    if cp.returncode != 0:
-        return {"ok": False, "stderr": cp.stderr.decode("utf-8", errors="replace").strip() or cp.stdout.decode("utf-8", errors="replace").strip() or "git commit failed"}
     head_oid = _resolve_oid_py(git_bin, repo_root, "HEAD")
     return {"ok": True, **({"commit": head_oid} if head_oid else {})}
 

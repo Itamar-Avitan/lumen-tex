@@ -2,15 +2,16 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-18
 
 ### Added
 - **Sync & Merge + Interactive Conflict Resolver**: Added a **Merge** button (switching to **Resolve conflicts** when a merge/cherry-pick is active) in the collaboration popover and Overleaf drawer, a pre-merge preview modal with 3 strategies (**Smart Merge**, **Use Overleaf/Remote as Truth**, **Keep Local as Truth**), safe selective replacement of overlapping uncommitted edits (preserving unrelated dirty files), and a per-file / per-hunk conflict resolver (`Use Remote`, `Keep Local`, `Keep Both`, inline `Edit`, `Abort Merge`, and `Apply & Complete Merge`).
-- **Commit & Push in Push Preflight**: Surfaces uncommitted working-tree files (`M`/`U`/`D`/`A`/`R`) in the collaboration popover and Push Preflight dialog with per-file checkboxes, quick **Ignore** actions, an auto-generated editable commit message, and one-click **Commit & Push** (plus **Commit only** / **Push committed only**).
+- **Commit & Push in Push Preflight**: Surfaces uncommitted working-tree files (`M`/`U`/`D`/`A`/`R`) in the collaboration popover and Push Preflight dialog with per-file checkboxes, quick **Ignore** actions, an auto-generated editable commit message, and one-click **Commit & Push** (plus **Commit only** / **Push committed only**), cleanly committing staged `git rm --cached` deletions via an isolated temporary index without disturbing unselected staged files.
 - **3-Scope Ignore Rules Manager & Per-Remote `.overleafignore`**: Added a searchable Ignore Rules modal with classic presets (LaTeX build artifacts, Compiled PDFs, Lumen Review data, OS & editor junk, GitHub metadata, Scripts/notebooks), a project file/folder picker, custom pattern chips, one-click **Stop tracking in Git (keep files on disk)** (`git rm --cached`), and **Overleaf-only filtering (`.overleafignore`)** that keeps `.lumen-review/` and repo tooling tracked on GitHub while pushing a clean paper-only tree to Overleaf and preserving excluded files on 3-way Overleaf pulls (local & SSH parity).
 
 ### Fixed
 - **Dual-Remote & Overleaf `main`-Branch Sync**: Fixed collaboration override targeting so **Overleaf** mode targets the Overleaf remote (not `origin`), **Auto / Git** mode never forces Overleaf rules onto `origin`, overriding to Overleaf without an Overleaf remote enters `needs-setup` cleanly, and Overleaf remotes using `main` (instead of `master`) are detected dynamically via `refs/remotes` (with automatic fetch-and-retry on first pull).
+- **Orca Community Store Manifest Hygiene**: Removed the deprecated `publisher` field from `orca-plugin.json` (derived automatically from the GitHub owner on Orca `>=1.4.246`) and flushed pending primary-buffer edits before Push Preflight.
 
 ## [1.0.0] - 2026-12-15
 

@@ -1434,20 +1434,76 @@ export class LocalCollabBackend implements CollabBackend {
     const cleanPaths = [...new Set((params.paths ?? []).map((p) => assertSafeRepoRel(p)))]
     if (cleanPaths.length === 0) return { ok: false, stderr: 'Select at least one file to commit.' }
 
-    const addRes = await runArgv(gitBin, ['-C', repoRoot, 'add', '-A', '--', ...cleanPaths], {
+    // Inspect current porcelain status so staged-only deletions (`git rm --cached` on ignored files)
+    // are committed via `rm --cached` instead of failing `git add` against `.gitignore`.
+    const statusRes = await runArgv(gitBin, ['-C', repoRoot, 'status', '--porcelain=v1', '-z', '-uall'], {
       cwd: repoRoot,
-      timeoutMs: 15_000
+      timeoutMs: 8000
     })
-    if (addRes.code !== 0) {
-      return { ok: false, stderr: addRes.stderr.trim() || 'git add failed' }
+    const statusByRel = new Map<string, UncommittedFileEntry>()
+    if (statusRes.code === 0) {
+      for (const e of parsePorcelainStatusZ(statusRes.stdout)) statusByRel.set(e.rel, e)
     }
-    const commitRes = await runArgv(gitBin, ['-C', repoRoot, 'commit', '-m', message, '--', ...cleanPaths], {
+
+    const toRemove: string[] = []
+    const toAdd: string[] = []
+    for (const rel of cleanPaths) {
+      const ent = statusByRel.get(rel)
+      if (ent?.status === 'deleted') {
+        toRemove.push(rel)
+      } else {
+        toAdd.push(rel)
+      }
+    }
+
+    // Commit ONLY the selected paths using a temporary index seeded from HEAD so unselected staged
+    // files are untouched and `git rm --cached` deletions on ignored files commit cleanly.
+    const tmpIdx = path.join(os.tmpdir(), `lumen-commit-idx-${process.pid}-${randomBytes(6).toString('hex')}`)
+    const tmpEnv: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIdx }
+    try {
+      const hasHead = Boolean(await resolveGitOidLocal(gitBin, repoRoot, 'HEAD'))
+      if (hasHead) {
+        const rt = await runArgv(gitBin, ['-C', repoRoot, 'read-tree', 'HEAD'], { cwd: repoRoot, env: tmpEnv, timeoutMs: 15_000 })
+        if (rt.code !== 0) return { ok: false, stderr: rt.stderr.trim() || 'git read-tree failed' }
+      }
+      if (toAdd.length > 0) {
+        const addRes = await runArgv(gitBin, ['-C', repoRoot, 'add', '-A', '--', ...toAdd], {
+          cwd: repoRoot,
+          env: tmpEnv,
+          timeoutMs: 15_000
+        })
+        if (addRes.code !== 0) {
+          return { ok: false, stderr: addRes.stderr.trim() || 'git add failed' }
+        }
+      }
+      if (toRemove.length > 0) {
+        const rmRes = await runArgv(gitBin, ['-C', repoRoot, 'rm', '--cached', '--ignore-unmatch', '-q', '--', ...toRemove], {
+          cwd: repoRoot,
+          env: tmpEnv,
+          timeoutMs: 15_000
+        })
+        if (rmRes.code !== 0) {
+          return { ok: false, stderr: rmRes.stderr.trim() || 'git rm --cached failed' }
+        }
+      }
+      const commitRes = await runArgv(gitBin, ['-C', repoRoot, 'commit', '-m', message], {
+        cwd: repoRoot,
+        env: tmpEnv,
+        timeoutMs: 20_000
+      })
+      if (commitRes.code !== 0) {
+        return { ok: false, stderr: commitRes.stderr.trim() || commitRes.stdout.toString('utf8').trim() || 'git commit failed' }
+      }
+    } finally {
+      await fs.rm(tmpIdx, { force: true }).catch(() => undefined)
+    }
+
+    // Sync the real index entries for the committed paths while leaving unrelated staged changes intact.
+    await runArgv(gitBin, ['-C', repoRoot, 'reset', '-q', 'HEAD', '--', ...cleanPaths], {
       cwd: repoRoot,
-      timeoutMs: 20_000
-    })
-    if (commitRes.code !== 0) {
-      return { ok: false, stderr: commitRes.stderr.trim() || commitRes.stdout.toString('utf8').trim() || 'git commit failed' }
-    }
+      timeoutMs: 10_000
+    }).catch(() => undefined)
+
     const headOid = await resolveGitOidLocal(gitBin, repoRoot, 'HEAD')
     return { ok: true, ...(headOid ? { commit: headOid } : {}) }
   }
