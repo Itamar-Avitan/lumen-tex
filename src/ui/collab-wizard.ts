@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../clipboard'
 import { uiText } from '../i18n/index'
 import type { CollabStatus, GithubPrRef, Loc, ReviewSharing } from '../protocol'
 import { createIcon } from './icons'
@@ -118,7 +119,9 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
     copyBtn.setAttribute('aria-label', `${uiText('collabCopyCommand')}: ${cmd}`)
     copyBtn.append(createIcon('copy'), document.createTextNode(uiText('collabCopyCommand')))
     copyBtn.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(cmd).catch(() => undefined)
+      void copyTextToClipboard(cmd).then((copied) => {
+        if (copied) showMessage('Copied command to clipboard.', 'ready')
+      })
     })
     row.append(code, copyBtn)
     return row

@@ -1,6 +1,7 @@
 // Scroll-synced, line-aligned Review Rail UI (Current file + Overview + inline composer + track cards + GitHub/Agent badges).
 import type { EditorState, Extension } from '@codemirror/state'
 import type { EditorView } from '@codemirror/view'
+import { copyTextToClipboard } from '../clipboard'
 import { uiLanguage, uiPlural, uiText } from '../i18n/index'
 import { formatKeys, formatShortcut } from '../shortcuts'
 import type { ReviewState, ReviewSuggestion, ReviewThread } from '../protocol'
@@ -1207,7 +1208,7 @@ export function createReviewRail(options: ReviewRailOptions): ReviewRailControll
         copyBtn.addEventListener('click', (e) => {
           e.stopPropagation()
           if (options.onCopyDeletedText) options.onCopyDeletedText(g.deletedText)
-          else void navigator.clipboard?.writeText(g.deletedText).catch(() => undefined)
+          else void copyTextToClipboard(g.deletedText)
         })
         foot.append(copyBtn)
       }

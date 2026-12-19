@@ -2,6 +2,7 @@
 import { completionStatus } from '@codemirror/autocomplete'
 import { type EditorState, type Extension, Facet, Prec, type SelectionRange, StateEffect, StateField } from '@codemirror/state'
 import { EditorView, type Tooltip, ViewPlugin, keymap, showTooltip } from '@codemirror/view'
+import { canReadClipboardText, copyTextToClipboard } from '../clipboard'
 import { uiText } from '../i18n/index'
 import { formatKeys, formatShortcut } from '../shortcuts'
 import { type ContextMenuHandle, type ContextMenuItem, openContextMenu } from '../ui/context-menu'
@@ -301,8 +302,7 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
     )
   }
 
-  const canReadClipboard = typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function'
-  const canWriteClipboard = typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
+  const canReadClipboard = canReadClipboardText()
 
   items.push(
     { kind: 'separator' },
@@ -310,16 +310,13 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
       id: 'cut',
       label: 'Cut',
       shortcut: formatKeys('Mod-X'),
-      disabled: sel.empty || readOnly || !canWriteClipboard,
+      disabled: sel.empty || readOnly,
       reason: readOnly ? uiText('readOnly') : sel.empty ? 'Nothing selected' : undefined,
       onSelect: async () => {
         const text = view.state.sliceDoc(sel.from, sel.to)
         if (!text) return
-        try {
-          await navigator.clipboard.writeText(text)
+        if (await copyTextToClipboard(text)) {
           view.dispatch({ changes: { from: sel.from, to: sel.to, insert: '' }, userEvent: 'delete.cut' })
-        } catch {
-          // Clipboard permission denied
         }
       }
     },
@@ -327,16 +324,12 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
       id: 'copy',
       label: 'Copy',
       shortcut: formatKeys('Mod-C'),
-      disabled: sel.empty || !canWriteClipboard,
+      disabled: sel.empty,
       reason: sel.empty ? 'Nothing selected' : undefined,
       onSelect: async () => {
         const text = view.state.sliceDoc(sel.from, sel.to)
         if (!text) return
-        try {
-          await navigator.clipboard.writeText(text)
-        } catch {
-          // Clipboard permission denied
-        }
+        await copyTextToClipboard(text)
       }
     }
   )

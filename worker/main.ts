@@ -2726,34 +2726,42 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (disposed || sessions.size === 0) return
     const sec = Math.max(30, Math.min(3600, Number(rawSec) || 60))
     stopGhPollTimer()
-    ghPollTimer = setInterval(async () => {
-      if (sessions.size === 0) {
+    ghPollTimer = setInterval(() => {
+      if (disposed || sessions.size === 0) {
         stopGhPollTimer()
         return
       }
-      const visibleBuilds = [...builds.values()].filter((b) => isOnScreen(b))
-      for (const build of visibleBuilds) {
-        const status = await detectCollabStatus({
-          orca,
-          projectDir: build.projectDir,
-          transport: build.transport,
-          workspace: build.workspace,
-          refresh: false
-        }).catch(() => null)
-        if (!status || status.provider !== 'github') continue
-        const backend = createCollabBackend(build.projectDir, build.transport, build.workspace)
-        const remote = status.sync?.remote || status.remotes[0]?.name || 'origin'
-        const branch = status.branch || 'main'
-        await backend.gitSync({ action: 'fetch', remote, branch }).catch(() => null)
-        await detectCollabStatus({
-          orca,
-          projectDir: build.projectDir,
-          transport: build.transport,
-          workspace: build.workspace,
-          refresh: true,
-          emit: true
-        }).catch(() => null)
-      }
+      void (async () => {
+        try {
+          const visibleBuilds = [...builds.values()].filter((b) => isOnScreen(b))
+          for (const build of visibleBuilds) {
+            if (disposed) return
+            const status = await detectCollabStatus({
+              orca,
+              projectDir: build.projectDir,
+              transport: build.transport,
+              workspace: build.workspace,
+              refresh: false
+            }).catch(() => null)
+            if (!status || (status.provider !== 'github' && status.provider !== 'ghe')) continue
+            const backend = createCollabBackend(build.projectDir, build.transport, build.workspace)
+            const remote = status.sync?.remote || status.remotes[0]?.name || 'origin'
+            const branch = status.branch || 'main'
+            await backend.gitSync({ action: 'fetch', remote, branch }).catch(() => null)
+            if (disposed) return
+            await detectCollabStatus({
+              orca,
+              projectDir: build.projectDir,
+              transport: build.transport,
+              workspace: build.workspace,
+              refresh: true,
+              emit: true
+            }).catch(() => null)
+          }
+        } catch {
+          // Ignore background poll failures (including host shutdown `unavailable`).
+        }
+      })()
     }, sec * 1000)
     ghPollTimer.unref?.()
   }
@@ -2888,11 +2896,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     disposed = true
     clearInterval(cleanupTimer)
     stopGhPollTimer()
-    settingsSub.dispose()
-    for (const sub of commandSubs) sub.dispose()
-    for (const sub of workspaceSubs) sub.dispose()
-    for (const build of [...builds.values()]) dropBuild(build)
-    void syncStatusBar(orca, { visible: false })
+    try {
+      settingsSub.dispose()
+    } catch {
+      // Ignore during shutdown
+    }
+    for (const sub of commandSubs) {
+      try {
+        sub.dispose()
+      } catch {
+        // Ignore during shutdown
+      }
+    }
+    for (const sub of workspaceSubs) {
+      try {
+        sub.dispose()
+      } catch {
+        // Ignore during shutdown
+      }
+    }
+    for (const build of [...builds.values()]) {
+      try {
+        dropBuild(build)
+      } catch {
+        // Ignore during shutdown
+      }
+    }
+    void Promise.resolve(syncStatusBar(orca, { visible: false })).catch(() => undefined)
   }
 }
 

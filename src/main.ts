@@ -5,6 +5,7 @@
 import { isolateHistory } from '@codemirror/commands'
 import { keymap, EditorView } from '@codemirror/view'
 import { Transaction, type EditorState, type Extension } from '@codemirror/state'
+import { copyTextToClipboard } from './clipboard'
 import {
   createBuildSyncController,
   type BuildSyncController
@@ -1287,8 +1288,9 @@ export async function boot(): Promise<void> {
       view.focus()
     },
     onCopyDeletedText(text) {
-      void navigator.clipboard?.writeText(text).catch(() => undefined)
-      pdfPane.showToast('Copied deleted text')
+      void copyTextToClipboard(text).then((ok) => {
+        pdfPane.showToast(ok ? 'Copied deleted text' : 'Could not copy text')
+      })
     },
     onHoverItem(id) {
       if (view) setReviewHoverId(view, id)
