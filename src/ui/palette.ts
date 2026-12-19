@@ -4,6 +4,7 @@ import { insertBlock, insertSnippet } from '../editor/commands'
 import { uiText } from '../i18n/index'
 import { LATEX_SYMBOLS, type LatexSymbol } from '../latex/symbols'
 import type { CitationEntry, LabelEntry, OutlineEntry, ProjectData } from '../protocol'
+import { mountDialogFocusTrap } from './dialog-trap'
 import { createIcon } from './icons'
 
 export interface PaletteAction {
@@ -120,6 +121,7 @@ export interface PaletteController {
   open(initialQuery?: string): void
   close(): void
   isOpen(): boolean
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -224,7 +226,7 @@ export function createPalette(options: PaletteOptions): PaletteController {
   let allItems: PaletteItem[] = []
   let filtered: PaletteItem[] = []
   let selectedIndex = 0
-  let restoreFocus: HTMLElement | null = null
+  let focusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
 
   function groupLabel(group: PaletteGroup): string {
     switch (group) {
@@ -476,14 +478,20 @@ export function createPalette(options: PaletteOptions): PaletteController {
     if (!backdrop.isConnected) {
       document.body.append(backdrop)
     }
-    restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const prevActive = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null
     allItems = buildItems()
     openState = true
     backdrop.hidden = false
     input.value = initialQuery
     applyFilter(initialQuery)
+    focusTrap?.destroy()
+    focusTrap = mountDialogFocusTrap(dialog, {
+      initialFocus: input,
+      restoreFocusTo: prevActive,
+      onClose: close
+    })
     requestAnimationFrame(() => {
-      input.focus()
+      focusTrap?.focusInitial()
       input.select()
     })
   }
@@ -492,12 +500,11 @@ export function createPalette(options: PaletteOptions): PaletteController {
     if (!openState) return
     openState = false
     backdrop.hidden = true
-    if (restoreFocus && restoreFocus.isConnected) {
-      restoreFocus.focus()
-    } else {
+    focusTrap?.destroy()
+    focusTrap = null
+    if (!document.activeElement || document.activeElement === document.body) {
       options.getView()?.focus()
     }
-    restoreFocus = null
   }
 
   input.addEventListener('input', () => applyFilter(input.value))
@@ -537,6 +544,14 @@ export function createPalette(options: PaletteOptions): PaletteController {
     open,
     close,
     isOpen: () => openState,
+    refreshLocale() {
+      dialog.setAttribute('aria-label', uiText('paletteAriaLabel'))
+      input.placeholder = uiText('palettePlaceholder')
+      if (openState) {
+        allItems = buildItems()
+        applyFilter(input.value)
+      }
+    },
     destroy() {
       close()
       backdrop.remove()

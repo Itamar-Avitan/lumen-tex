@@ -1,4 +1,5 @@
 import { uiText } from '../i18n/index'
+import { mountDialogFocusTrap } from './dialog-trap'
 import { createIcon } from './icons'
 
 export interface AskAgentSelectionContext {
@@ -38,6 +39,7 @@ export interface AskAgentController {
   open(context: AskAgentSelectionContext): Promise<void>
   close(): void
   isOpen(): boolean
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -78,7 +80,8 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
   header.className = 'lt-drawer-header'
   const titleEl = document.createElement('span')
   titleEl.className = 'lt-drawer-title'
-  titleEl.append(createIcon('agent'), document.createTextNode(uiText('askAgentTitle')))
+  const titleText = document.createTextNode(uiText('askAgentTitle'))
+  titleEl.append(createIcon('agent'), titleText)
   const spacer = document.createElement('span')
   spacer.className = 'lt-spacer'
   const closeBtn = document.createElement('button')
@@ -98,28 +101,30 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
   const presetsRow = document.createElement('div')
   presetsRow.className = 'lt-ask-agent-presets'
 
-  const presetTexts = [
-    uiText('askAgentPresetTighten'),
-    uiText('askAgentPresetCheckClaim'),
-    uiText('askAgentPresetGrammar'),
-    uiText('askAgentPresetAnonymise')
-  ]
+  const presetKeys = [
+    'askAgentPresetTighten',
+    'askAgentPresetCheckClaim',
+    'askAgentPresetGrammar',
+    'askAgentPresetAnonymise'
+  ] as const
 
   const promptInput = document.createElement('textarea')
   promptInput.rows = 3
   promptInput.className = 'lt-textarea'
   promptInput.placeholder = uiText('askAgentPlaceholder')
 
-  for (const label of presetTexts) {
+  const presetChips: Array<{ key: (typeof presetKeys)[number]; chip: HTMLButtonElement }> = []
+  for (const key of presetKeys) {
     const chip = document.createElement('button')
     chip.type = 'button'
     chip.className = 'lt-btn lt-btn-sm'
-    chip.textContent = label
+    chip.textContent = uiText(key)
     chip.addEventListener('click', () => {
-      promptInput.value = label
+      promptInput.value = uiText(key)
       promptInput.focus()
     })
     presetsRow.append(chip)
+    presetChips.push({ key, chip })
   }
 
   const targetRow = document.createElement('div')
@@ -149,8 +154,11 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
   let openState = false
   let currentContext: AskAgentSelectionContext | null = null
   let submitting = false
+  let lastRunning: RunningAgentChoice[] = []
+  let focusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
 
   function populateTargetSelect(running: RunningAgentChoice[]): void {
+    lastRunning = running
     targetSelect.textContent = ''
     for (const r of running) {
       const opt = document.createElement('option')
@@ -226,7 +234,12 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
       : `${context.file}:${context.startLine}–${context.endLine}`
 
     populateTargetSelect([])
-    requestAnimationFrame(() => promptInput.focus())
+    focusTrap?.destroy()
+    focusTrap = mountDialogFocusTrap(dialog, {
+      initialFocus: promptInput,
+      onClose: close
+    })
+    requestAnimationFrame(() => focusTrap?.focusInitial())
 
     const listFn = options.listRunningAgents ?? defaultListAgents
     const running = await listFn().catch(() => [])
@@ -239,6 +252,8 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
     if (!openState) return
     openState = false
     backdrop.hidden = true
+    focusTrap?.destroy()
+    focusTrap = null
     options.onClose?.()
   }
 
@@ -250,6 +265,21 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
     open,
     close,
     isOpen: () => openState,
+    refreshLocale() {
+      const title = uiText('askAgentTitle')
+      dialog.setAttribute('aria-label', title)
+      titleText.textContent = title
+      closeBtn.setAttribute('aria-label', uiText('cancel'))
+      promptInput.placeholder = uiText('askAgentPlaceholder')
+      for (const { key, chip } of presetChips) {
+        chip.textContent = uiText(key)
+      }
+      cancelBtn.textContent = uiText('cancel')
+      sendBtn.textContent = uiText('askAgentSend')
+      const prevVal = targetSelect.value
+      populateTargetSelect(lastRunning)
+      if (prevVal) targetSelect.value = prevVal
+    },
     destroy() {
       close()
       backdrop.remove()

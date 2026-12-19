@@ -79,6 +79,7 @@ export interface ReviewRailController {
   setHoverId(id: string | null): void
   setReviewState(state: ReviewState, driftedIds?: ReadonlySet<string>): void
   announce(message: string): void
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -340,6 +341,7 @@ export function createReviewRail(options: ReviewRailOptions): ReviewRailControll
   let lastPlacements: RailPlacement[] = []
 
   // ---- Resizer
+  let activeDragCleanup: (() => void) | null = null
   const resizer = document.createElement('div')
   resizer.className = 'lt-rail-resizer'
   resizer.setAttribute('role', 'separator')
@@ -348,6 +350,7 @@ export function createReviewRail(options: ReviewRailOptions): ReviewRailControll
   resizer.addEventListener('pointerdown', (downEvent) => {
     if (narrowMode && !overlayExpanded) return
     downEvent.preventDefault()
+    activeDragCleanup?.()
     const startX = downEvent.clientX
     const startW = widthPx
     const onMove = (moveEvent: PointerEvent) => {
@@ -357,14 +360,23 @@ export function createReviewRail(options: ReviewRailOptions): ReviewRailControll
       syncNarrowMode()
       if (viewRef) scheduleRailMeasure(viewRef)
     }
-    const onUp = () => {
+    const finishDrag = (persist: boolean) => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
-      writePersistedWidth(widthPx)
+      window.removeEventListener('pointercancel', onCancel)
+      window.removeEventListener('blur', onBlur)
+      activeDragCleanup = null
+      if (persist) writePersistedWidth(widthPx)
       syncNarrowMode()
     }
+    const onUp = () => finishDrag(true)
+    const onCancel = () => finishDrag(false)
+    const onBlur = () => finishDrag(false)
+    activeDragCleanup = () => finishDrag(false)
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
+    window.addEventListener('blur', onBlur)
   })
   root.append(resizer)
 
@@ -1724,7 +1736,19 @@ export function createReviewRail(options: ReviewRailOptions): ReviewRailControll
       refreshAll()
     },
     announce,
+    refreshLocale() {
+      root.setAttribute('aria-label', uiText('railAriaLabel'))
+      optOpen.textContent = uiText('railFilterOpen')
+      optAll.textContent = uiText('railFilterAll')
+      moreBtn.title = uiText('moreActions')
+      moreBtn.setAttribute('aria-label', uiText('moreActions'))
+      for (const [id, entry] of cardEntries) {
+        if (id !== DRAFT_ANCHOR_ID) entry.signature = ''
+      }
+      refreshAll()
+    },
     destroy() {
+      activeDragCleanup?.()
       clearInterval(timeTimer)
       widthObserver?.disconnect()
       cardResizeObserver?.disconnect()

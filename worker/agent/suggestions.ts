@@ -197,12 +197,21 @@ export async function parseAgentSuggestionsJson(
     })
   }
 
+  if (itemsRaw.length > 0 && suggestions.length === 0) {
+    return {
+      ok: false,
+      suggestions: [],
+      error: 'No valid suggestion objects could be parsed from agent suggestions file.'
+    }
+  }
+
   return { ok: true, suggestions }
 }
 
 export interface CollectAgentSuggestionsResult {
   suggestions: ReviewSuggestion[]
   consumedFiles: string[]
+  zeroParsedFiles: string[]
   errors: Array<{ file: string; error: string }>
 }
 
@@ -219,9 +228,10 @@ export async function collectAgentSuggestions({
 }): Promise<CollectAgentSuggestionsResult> {
   const suggestions: ReviewSuggestion[] = []
   const consumedFiles: string[] = []
+  const zeroParsedFiles: string[] = []
   const errors: Array<{ file: string; error: string }> = []
 
-  if (!projectDir) return { suggestions, consumedFiles, errors }
+  if (!projectDir) return { suggestions, consumedFiles, zeroParsedFiles, errors }
 
   if (transport.kind === 'ssh' && transport.execHelper) {
     const res = await transport
@@ -240,8 +250,12 @@ export async function collectAgentSuggestions({
       })
       if (!parsed.ok) {
         errors.push({ file: file.name, error: parsed.error ?? 'Malformed JSON' })
+        zeroParsedFiles.push(file.name)
       } else {
         suggestions.push(...parsed.suggestions)
+        if (parsed.suggestions.length === 0) {
+          zeroParsedFiles.push(file.name)
+        }
       }
       toConsume.push(file.name)
     }
@@ -254,7 +268,7 @@ export async function collectAgentSuggestions({
         .catch(() => null)
       consumedFiles.push(...toConsume)
     }
-    return { suggestions, consumedFiles, errors }
+    return { suggestions, consumedFiles, zeroParsedFiles, errors }
   }
 
   // Local filesystem
@@ -265,7 +279,7 @@ export async function collectAgentSuggestions({
     .map((e) => e.name)
     .sort()
 
-  if (jsonFiles.length === 0) return { suggestions, consumedFiles, errors }
+  if (jsonFiles.length === 0) return { suggestions, consumedFiles, zeroParsedFiles, errors }
 
   const processedDir = path.join(dir, '.processed')
   await fs.mkdir(processedDir, { recursive: true }).catch(() => {})
@@ -273,7 +287,17 @@ export async function collectAgentSuggestions({
   for (const name of jsonFiles) {
     const full = path.join(dir, name)
     const st = await fs.stat(full).catch(() => null)
-    if (!st || !st.isFile() || st.size > MAX_SUGGESTION_FILE_BYTES) continue
+    if (!st || !st.isFile()) continue
+    if (st.size > MAX_SUGGESTION_FILE_BYTES) {
+      errors.push({ file: name, error: `Agent suggestion file exceeds ${MAX_SUGGESTION_FILE_BYTES} bytes.` })
+      zeroParsedFiles.push(name)
+      const dest = path.join(processedDir, `${Date.now()}-${name}`)
+      await fs.rename(full, dest).catch(async () => {
+        await fs.rm(full, { force: true }).catch(() => {})
+      })
+      consumedFiles.push(name)
+      continue
+    }
     const raw = await fs.readFile(full, 'utf8').catch(() => null)
     if (raw === null) continue
 
@@ -284,8 +308,12 @@ export async function collectAgentSuggestions({
     })
     if (!parsed.ok) {
       errors.push({ file: name, error: parsed.error ?? 'Malformed JSON' })
+      zeroParsedFiles.push(name)
     } else {
       suggestions.push(...parsed.suggestions)
+      if (parsed.suggestions.length === 0) {
+        zeroParsedFiles.push(name)
+      }
     }
 
     const dest = path.join(processedDir, `${Date.now()}-${name}`)
@@ -295,5 +323,5 @@ export async function collectAgentSuggestions({
     consumedFiles.push(name)
   }
 
-  return { suggestions, consumedFiles, errors }
+  return { suggestions, consumedFiles, zeroParsedFiles, errors }
 }

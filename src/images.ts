@@ -107,6 +107,7 @@ export class ImageStore implements ImageLoader {
   private checking = false
   private graphicsPath: string[] = []
   private available = true
+  private destroyed = false
   generation = 0
   /** Called after the generation rises. */
   onChange: (() => void) | null = null
@@ -213,7 +214,7 @@ export class ImageStore implements ImageLoader {
   /** Finds the open file once; until it matches a file on disk (unsaved edits) it tries again.
    *  Calls made while a search runs share it. */
   locate(): Promise<TexLocation | null> {
-    if (this.location || !this.available) return Promise.resolve(this.location)
+    if (this.destroyed || this.location || !this.available) return Promise.resolve(this.location)
     this.locating ??= this.search().finally(() => {
       this.locating = null
     })
@@ -261,13 +262,14 @@ export class ImageStore implements ImageLoader {
    * appeared or went away is dropped and loads again. Nothing redraws unless something changed.
    */
   async revalidate(): Promise<void> {
-    if (!this.available || this.checking || this.images.size === 0) return
+    if (this.destroyed || !this.available || this.checking || this.images.size === 0) return
     this.checking = true
     let changed = false
     try {
       const location = this.location
       const sessionId = this.activeSessionId()
       for (const [ref, image] of [...this.images]) {
+        if (this.destroyed) return
         let answer
         try {
           answer = await orca.plugin.request(
@@ -282,7 +284,7 @@ export class ImageStore implements ImageLoader {
           }
           continue
         }
-        if (this.images.get(ref) !== image) continue
+        if (this.destroyed || this.images.get(ref) !== image) continue
         const now = answer.found ? stampOf(answer) : null
         const known = this.stamps.get(ref)
         if (known === undefined) {
@@ -297,7 +299,7 @@ export class ImageStore implements ImageLoader {
       }
     } finally {
       this.checking = false
-      if (changed) this.bump()
+      if (!this.destroyed && changed) this.bump()
     }
   }
 
@@ -321,7 +323,23 @@ export class ImageStore implements ImageLoader {
     if (image?.url) URL.revokeObjectURL(image.url)
   }
 
+  /** Revokes all cached `blob:` URLs and clears pending state. */
+  destroy(): void {
+    if (this.destroyed) return
+    this.destroyed = true
+    this.available = false
+    this.onChange = null
+    this.location = null
+    this.locating = null
+    this.pending.clear()
+    this.scopedPending.clear()
+    for (const ref of [...this.images.keys()]) this.forget(ref)
+    for (const key of [...this.scopedImages.keys()]) this.forgetScoped(key)
+    this.stamps.clear()
+  }
+
   load(ref: string, baseFile?: string): Promise<LoadedImage | null> {
+    if (this.destroyed) return Promise.resolve(null)
     if (baseFile) {
       const targetDir = normalizeRelDir(dirOfFileRel(baseFile))
       const activeDir = this.location?.dir ?? this.pendingDir ?? ''
@@ -340,7 +358,7 @@ export class ImageStore implements ImageLoader {
           scopedPromise = this.readWithLocation(ref, scopedLoc, false).then(
             (image) => {
               this.scopedPending.delete(scopedKey)
-              if (this.location !== requestedLocation) {
+              if (this.destroyed || this.location !== requestedLocation) {
                 if (image?.url) URL.revokeObjectURL(image.url)
                 return null
               }
@@ -366,7 +384,7 @@ export class ImageStore implements ImageLoader {
       promise = this.read(ref).then(
         (image) => {
           this.pending.delete(ref)
-          if (this.location !== requestedLocation) {
+          if (this.destroyed || this.location !== requestedLocation) {
             if (image?.url) URL.revokeObjectURL(image.url)
             return null
           }
@@ -447,6 +465,7 @@ export class ImageStore implements ImageLoader {
         onProgress?.(Math.min(1, (at + UPLOAD_CHUNK_BYTES) / bytes.length))
       }
       const { path } = await orca.plugin.request('image.commit', { uploadId }, { timeoutMs: 30000 })
+      if (this.destroyed) return path
       const url = file.type === 'application/pdf' ? null : URL.createObjectURL(file)
       const named = this.images.has(path)
       this.forget(path)

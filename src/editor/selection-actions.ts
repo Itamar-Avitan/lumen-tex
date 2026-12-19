@@ -13,6 +13,8 @@ import { resolveTracked, suggesting, trackedField } from './track-changes'
 
 export interface EditorActionsHost {
   openComposer?: (mode: 'comment' | 'suggestion') => void
+  onCite?: () => void
+  onAskAgent?: () => void
   canJumpToPdf?: () => { ok: boolean; reason?: string }
   syncForward?: (line: number) => void | Promise<void>
   jumpToTarget?: (target: JumpTarget) => void | Promise<void>
@@ -98,7 +100,42 @@ function pillTooltip(state: EditorState, sel: SelectionRange): Tooltip {
           else openComposer(view, 'suggestion')
         })
         dom.append(suggestBtn)
+
+        const citeBtn = document.createElement('button')
+        citeBtn.type = 'button'
+        citeBtn.className = 'lt-sel-pill-btn'
+        citeBtn.title = uiText('cite')
+        citeBtn.append(createIcon('book', 'lt-icon lt-sel-pill-icon'))
+        const citeLabel = document.createElement('span')
+        citeLabel.textContent = uiText('cite')
+        citeBtn.append(citeLabel)
+        citeBtn.addEventListener('mousedown', (e) => e.preventDefault())
+        citeBtn.addEventListener('click', (e) => {
+          e.preventDefault()
+          const host = view.state.facet(editorActionsFacet)
+          view.dispatch({ effects: setPillGate.of({ dismissed: true }) })
+          host?.onCite?.()
+        })
+        dom.append(citeBtn)
       }
+
+      const agentBtn = document.createElement('button')
+      agentBtn.type = 'button'
+      agentBtn.className = 'lt-sel-pill-btn'
+      agentBtn.title = `${uiText('askAgent')} (${formatShortcut('ask-agent')})`
+      agentBtn.setAttribute('aria-keyshortcuts', formatKeys('Mod-Shift-A', false))
+      agentBtn.append(createIcon('agent', 'lt-icon lt-sel-pill-icon'))
+      const agentLabel = document.createElement('span')
+      agentLabel.textContent = uiText('askAgent')
+      agentBtn.append(agentLabel)
+      agentBtn.addEventListener('mousedown', (e) => e.preventDefault())
+      agentBtn.addEventListener('click', (e) => {
+        e.preventDefault()
+        const host = view.state.facet(editorActionsFacet)
+        view.dispatch({ effects: setPillGate.of({ dismissed: true }) })
+        host?.onAskAgent?.()
+      })
+      dom.append(agentBtn)
 
       return {
         dom,
@@ -200,29 +237,32 @@ function invokeJump(view: EditorView, pos: number): boolean {
   return false
 }
 
-function openEditorContextMenu(view: EditorView, pos: number, coords: { x: number; y: number }): void {
-  closeActiveContextMenu()
+export function buildEditorContextMenuItems(
+  view: EditorView,
+  pos: number,
+  options?: { onActionTaken?: () => void }
+): ContextMenuItem[] {
   const host = view.state.facet(editorActionsFacet)
   const state = view.state
   const sel = state.selection.main
   const readOnly = state.readOnly
   const isTex = host?.isTexFile ? host.isTexFile() : true
-  const pdfCheck = host?.canJumpToPdf ? host.canJumpToPdf() : { ok: false, reason: 'No compiled PDF yet' }
+  const pdfCheck = host?.canJumpToPdf ? host.canJumpToPdf() : { ok: false, reason: uiText('noCompiledPdfYet') }
   const target = jumpTargetAt(state, pos)
   const isSugMode = host?.isSuggesting ? host.isSuggesting() : state.facet(suggesting)
   const trackedState = state.field(trackedField, false)
   const hitTrack = trackedState?.list.find((r) => (r.kind === 'insert' ? pos >= r.from && pos <= r.to : pos === r.from))
+  const markExternalAction = () => options?.onActionTaken?.()
 
-  let focusEditorOnClose = true
   const items: ContextMenuItem[] = [
     {
       id: 'jump-pdf',
       label: uiText('jumpToPdf', { keys: '' }).replace(/\s*\(\)\s*$/, ''),
       shortcut: formatShortcut('sync-forward'),
       disabled: !isTex || !pdfCheck.ok,
-      reason: !isTex ? 'Only available for .tex files' : pdfCheck.reason,
+      reason: !isTex ? uiText('onlyForTexFiles') : pdfCheck.reason,
       onSelect: () => {
-        focusEditorOnClose = false
+        markExternalAction()
         const line = view.state.doc.lineAt(pos).number
         void host?.syncForward?.(line)
       }
@@ -232,9 +272,9 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
       label: target ? describeJumpTarget(target) : uiText('jumpToDefinition', { keys: '' }).replace(/\s*\(\)\s*$/, ''),
       shortcut: formatShortcut('jump-to-definition'),
       disabled: !target,
-      reason: target ? undefined : 'No label, citation, file, or macro under cursor',
+      reason: target ? undefined : uiText('noJumpTargetUnderCursor'),
       onSelect: () => {
-        focusEditorOnClose = false
+        markExternalAction()
         invokeJump(view, pos)
       }
     },
@@ -244,7 +284,7 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
       label: uiText('addComment', { keys: '' }).replace(/\s*\(\)\s*$/, ''),
       shortcut: formatShortcut('add-comment'),
       onSelect: () => {
-        focusEditorOnClose = false
+        markExternalAction()
         if (host?.openComposer) host.openComposer('comment')
         else openComposer(view, 'comment')
       }
@@ -257,9 +297,28 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
       reason: readOnly ? uiText('readOnly') : undefined,
       onSelect: () => {
         if (state.facet(suggesting)) return
-        focusEditorOnClose = false
+        markExternalAction()
         if (host?.openComposer) host.openComposer('suggestion')
         else openComposer(view, 'suggestion')
+      }
+    },
+    {
+      id: 'cite',
+      label: uiText('cite'),
+      disabled: readOnly,
+      reason: readOnly ? uiText('readOnly') : undefined,
+      onSelect: () => {
+        markExternalAction()
+        host?.onCite?.()
+      }
+    },
+    {
+      id: 'ask-agent',
+      label: uiText('askAgent'),
+      shortcut: formatShortcut('ask-agent'),
+      onSelect: () => {
+        markExternalAction()
+        host?.onAskAgent?.()
       }
     },
     {
@@ -308,10 +367,10 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
     { kind: 'separator' },
     {
       id: 'cut',
-      label: 'Cut',
+      label: uiText('cutLabel'),
       shortcut: formatKeys('Mod-X'),
       disabled: sel.empty || readOnly,
-      reason: readOnly ? uiText('readOnly') : sel.empty ? 'Nothing selected' : undefined,
+      reason: readOnly ? uiText('readOnly') : sel.empty ? uiText('nothingSelected') : undefined,
       onSelect: async () => {
         const text = view.state.sliceDoc(sel.from, sel.to)
         if (!text) return
@@ -322,10 +381,10 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
     },
     {
       id: 'copy',
-      label: 'Copy',
+      label: uiText('copyLabel'),
       shortcut: formatKeys('Mod-C'),
       disabled: sel.empty,
-      reason: sel.empty ? 'Nothing selected' : undefined,
+      reason: sel.empty ? uiText('nothingSelected') : undefined,
       onSelect: async () => {
         const text = view.state.sliceDoc(sel.from, sel.to)
         if (!text) return
@@ -337,7 +396,7 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
   if (canReadClipboard) {
     items.push({
       id: 'paste',
-      label: 'Paste',
+      label: uiText('pasteLabel'),
       shortcut: formatKeys('Mod-V'),
       disabled: readOnly,
       reason: readOnly ? uiText('readOnly') : undefined,
@@ -352,6 +411,19 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
     })
   }
 
+  return items
+}
+
+function openEditorContextMenu(view: EditorView, pos: number, coords: { x: number; y: number }): void {
+  closeActiveContextMenu()
+  const host = view.state.facet(editorActionsFacet)
+  let focusEditorOnClose = true
+  const items = buildEditorContextMenuItems(view, pos, {
+    onActionTaken: () => {
+      focusEditorOnClose = false
+    }
+  })
+
   activeContextMenu = openContextMenu(items, coords, {
     container: host?.getMenuContainer?.() ?? view.dom.closest<HTMLElement>('.lt-app') ?? document.body,
     scrollEl: view.scrollDOM,
@@ -363,31 +435,55 @@ function openEditorContextMenu(view: EditorView, pos: number, coords: { x: numbe
   })
 }
 
+const activePointerCleanups = new WeakMap<EditorView, () => void>()
+
 const menuLifecyclePlugin = ViewPlugin.fromClass(
   class {
+    constructor(readonly view: EditorView) {}
     destroy(): void {
       closeActiveContextMenu()
+      const cleanup = activePointerCleanups.get(this.view)
+      if (cleanup) {
+        activePointerCleanups.delete(this.view)
+        cleanup()
+      }
     }
   }
 )
+
+export function handlePillMouseDown(view: EditorView): void {
+  activePointerCleanups.get(view)?.()
+  view.dispatch({ effects: setPillGate.of({ pointerDown: true }) })
+  const removeListeners = () => {
+    window.removeEventListener('mouseup', onRelease, true)
+    window.removeEventListener('pointercancel', onRelease, true)
+    window.removeEventListener('blur', onRelease, true)
+  }
+  const onRelease = () => {
+    removeListeners()
+    if (activePointerCleanups.get(view) === removeListeners) {
+      activePointerCleanups.delete(view)
+    }
+    try {
+      if (view.dom.isConnected) {
+        view.dispatch({ effects: setPillGate.of({ pointerDown: false }) })
+      }
+    } catch {
+      // View destroyed
+    }
+  }
+  activePointerCleanups.set(view, removeListeners)
+  window.addEventListener('mouseup', onRelease, true)
+  window.addEventListener('pointercancel', onRelease, true)
+  window.addEventListener('blur', onRelease, true)
+}
 
 export function selectionActionsExtension(host?: EditorActionsHost): Extension {
   const focusEffect = EditorView.focusChangeEffect.of((_state, focusing) => setPillGate.of({ focused: focusing }))
 
   const domHandlers = EditorView.domEventObservers({
     mousedown(_event, view) {
-      view.dispatch({ effects: setPillGate.of({ pointerDown: true }) })
-      const onUp = () => {
-        window.removeEventListener('mouseup', onUp, true)
-        try {
-          if (view.dom.isConnected) {
-            view.dispatch({ effects: setPillGate.of({ pointerDown: false }) })
-          }
-        } catch {
-          // View destroyed
-        }
-      }
-      window.addEventListener('mouseup', onUp, true)
+      handlePillMouseDown(view)
     },
     compositionstart(_event, view) {
       view.dispatch({ effects: setPillGate.of({ composing: true }) })

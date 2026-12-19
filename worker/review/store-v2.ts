@@ -1082,7 +1082,7 @@ export async function applyReviewOps({
   knownGithubIds?: Set<string>
 }): Promise<ReviewApplyResult> {
   if (!projectDir) {
-    throw Object.assign(new Error('invalid_location: project directory is required'), { code: 'invalid_location' })
+    throw Object.assign(new Error('invalid_params: project directory is required'), { code: 'invalid_params' })
   }
   const backend = providedBackend ?? createCollabBackend(projectDir, transport, workspace)
   const lockKey = await computeReviewLockKey(projectDir, transport, workspace, backend)

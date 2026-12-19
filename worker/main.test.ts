@@ -305,8 +305,8 @@ test('activate() deletes legacy overleaf_session2 once and does not register rev
     assert.equal(setStorage?.value, true)
 
     await assert.rejects(() => worker.request('review.overleafFetchThreads', {}))
-    // review.overleafStatus remains registered (throws invalid_location when no workspace, rather than unhandled method)
-    await assert.rejects(() => worker.request('review.overleafStatus', {}), /invalid_location/)
+    // review.overleafStatus remains registered (throws invalid_params when no workspace, rather than unhandled method)
+    await assert.rejects(() => worker.request('review.overleafStatus', {}), /invalid_params/)
   } finally {
     await worker.deactivate()
   }
@@ -510,10 +510,10 @@ process.stdin.on('end', () => {
   if (typeof req.workspaceRoot === 'string' && req.workspaceRoot.startsWith('/shared/paper')) {
     req.workspaceRoot = mapDir + req.workspaceRoot.slice('/shared/paper'.length);
   }
-  const res = spawnSync('python3', [${JSON.stringify(helperPath)}], {
+  const res = spawnSync('python3', ['-B', ${JSON.stringify(helperPath)}], {
     input: JSON.stringify(req),
     encoding: 'utf8',
-    env: { ...process.env, HOME: ${JSON.stringify(fakeHome)} }
+    env: { ...process.env, HOME: ${JSON.stringify(fakeHome)}, PYTHONDONTWRITEBYTECODE: '1' }
   });
   if (res.status !== 0) {
     process.stderr.write(res.stderr || 'helper error');
@@ -951,8 +951,8 @@ test('R9 regression: collectActiveProtectedPaths and live worker protect overlap
     results: {
       'workspace.list': {
         workspaces: [
-          { id: 'ws-parent', name: 'parent', path: parentWs, hostId: 'local' },
-          { id: 'ws-nested', name: 'nested', path: nestedWs, hostId: 'local' }
+          { id: 'ws-parent', kind: 'folder', name: 'parent', path: parentWs, branch: null, hostId: 'local' },
+          { id: 'ws-nested', kind: 'folder', name: 'nested', path: nestedWs, branch: null, hostId: 'local' }
         ],
         truncated: false
       }
@@ -1022,5 +1022,229 @@ test('R9 regression: collectActiveProtectedPaths and live worker protect overlap
     await worker.request('latex.detach', { sessionId: attached.sessionId })
   } finally {
     await worker.deactivate()
+  }
+})
+
+test('Milestone 4: resolveTarget fails closed, tex.installPackage validates package, and bundle export chunks work', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-m4-worker-'))
+  const wsA = path.join(tmp, 'ws-a')
+  const wsB = path.join(tmp, 'ws-b')
+  await fs.mkdir(wsA, { recursive: true })
+  await fs.mkdir(wsB, { recursive: true })
+  const mainTexA = path.join(wsA, 'main.tex')
+  const mainTexB = path.join(wsB, 'main.tex')
+  await fs.writeFile(mainTexA, '\\documentclass{article}\n\\begin{document}\nWorkspace A\n\\end{document}\n')
+  await fs.writeFile(mainTexB, '\\documentclass{article}\n\\begin{document}\nWorkspace B\n\\end{document}\n')
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'terminal:send', 'storage:own', 'settings:own', 'secrets:own'],
+    results: {
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-a', kind: 'folder', name: 'A', path: wsA, branch: null, hostId: 'local' },
+          { id: 'ws-b', kind: 'folder', name: 'B', path: wsB, branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'terminal.create': { terminalId: 'term-123' }
+    }
+  })
+  const worker = await mountWorker(workerMain, { host })
+  try {
+    // Unknown workspaceId fails closed with invalid_params (never invalid_location or silent fallback to focused)
+    await assert.rejects(
+      () => worker.request('review.gitLog', { workspaceId: 'does-not-exist' }),
+      (err: Error & { code?: string }) => /invalid_params/i.test(err.code || err.message)
+    )
+    await assert.rejects(
+      () => worker.request('review.overleafStatus', { hostId: 'ssh:unknown-host' }),
+      (err: Error & { code?: string }) => /invalid_params/i.test(err.code || err.message)
+    )
+    await assert.rejects(
+      () => worker.request('review.gitDiff', { workspaceId: 'ws-a', projectDir: wsB, baseRev: 'HEAD', targetRev: 'WORKTREE' }),
+      (err: Error & { code?: string }) => /invalid_params/i.test(err.code || err.message)
+    )
+
+    // tex.installPackage strict validation
+    await assert.rejects(
+      () => worker.request('tex.installPackage', { workspaceId: 'ws-a', package: 'booktabs; rm -rf /' }),
+      (err: Error & { code?: string }) => /invalid_params/i.test(err.code || err.message)
+    )
+    await assert.rejects(
+      () => worker.request('tex.installPackage', { workspaceId: 'ws-a', package: '--help' }),
+      (err: Error & { code?: string }) => /invalid_params/i.test(err.code || err.message)
+    )
+
+    // Unregistered local path has workspaceId === null -> clean { ok: false } instead of crash
+    const unlistedDir = path.join(tmp, 'unlisted')
+    await fs.mkdir(unlistedDir, { recursive: true })
+    const noWsRes = (await worker.request('tex.installPackage', {
+      projectDir: unlistedDir,
+      package: 'booktabs'
+    })) as { ok: boolean; message?: string }
+    assert.equal(noWsRes.ok, false)
+
+    // Valid workspace + safe package -> launches tlmgr install -- booktabs
+    const okInstall = (await worker.request('tex.installPackage', {
+      workspaceId: 'ws-a',
+      package: 'booktabs'
+    })) as { ok: boolean; terminalId?: string }
+    assert.equal(okInstall.ok, true)
+    assert.equal(okInstall.terminalId, 'term-123')
+    const terminalCalls = host.callsOf('terminal.create') as Array<{ workspaceId: string; title?: string; command?: string }>
+    assert.equal(terminalCalls.length, 1)
+    assert.equal(terminalCalls[0].workspaceId, 'ws-a')
+    assert.equal(terminalCalls[0].command, 'tlmgr install -- booktabs')
+
+    // project.exportBundleStart + project.exportBundleChunk
+    const attached = (await worker.request('latex.attach', {
+      path: mainTexA,
+      workspaceId: 'ws-a',
+      text: await fs.readFile(mainTexA, 'utf8')
+    })) as { sessionId: string | null }
+    assert.ok(attached.sessionId)
+    const expStart = (await worker.request('project.exportBundleStart', {
+      sessionId: attached.sessionId,
+      workspaceId: 'ws-a',
+      stripComments: true
+    })) as { ok: boolean; exportId: string; chunks: number; fileCount: number }
+    assert.equal(expStart.ok, true)
+    assert.ok(expStart.chunks >= 1)
+    assert.ok(expStart.fileCount >= 1)
+    const chunk0 = (await worker.request('project.exportBundleChunk', {
+      exportId: expStart.exportId,
+      index: 0
+    })) as { data: string }
+    const bytes = Buffer.from(chunk0.data, 'base64')
+    assert.equal(bytes[0], 0x50) // 'P'
+    assert.equal(bytes[1], 0x4b) // 'K'
+    await worker.request('latex.detach', { sessionId: attached.sessionId })
+  } finally {
+    await worker.deactivate()
+    await fs.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Cycle 2 fixes: tex.installPackage surfaces MiKTeX guidance when tex.kind is miktex', async () => {
+  const mkTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-miktex-test-'))
+  const ws = path.join(mkTmp, 'ws')
+  const miktexBin = path.join(mkTmp, 'miktex-bin')
+  await fs.mkdir(ws, { recursive: true })
+  await fs.mkdir(miktexBin, { recursive: true })
+  await fs.writeFile(path.join(miktexBin, 'pdflatex'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  await fs.writeFile(path.join(ws, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'terminal:send', 'storage:own', 'settings:own', 'secrets:own'],
+    settings: { texBinDir: miktexBin },
+    results: {
+      'workspace.list': {
+        workspaces: [{ id: 'ws-mk', kind: 'folder', name: 'MK', path: ws, branch: null, hostId: 'local' }],
+        truncated: false
+      },
+      'terminal.create': { terminalId: 'term-mk' }
+    }
+  })
+  const worker = await mountWorker(workerMain, { host })
+  try {
+    const res = (await worker.request('tex.installPackage', {
+      workspaceId: 'ws-mk',
+      package: 'booktabs'
+    })) as { ok: boolean; message?: string }
+    assert.equal(res.ok, false)
+    assert.match(res.message ?? '', /MiKTeX/i)
+    assert.match(res.message ?? '', /mpm --install=booktabs/)
+    assert.equal(host.callsOf('terminal.create').length, 0)
+  } finally {
+    await worker.deactivate()
+    await fs.rm(mkTmp, { recursive: true, force: true })
+  }
+})
+
+test('Cycle 4 fixes: SSH tex.installPackage probes remote tools (miktex, missing tlmgr, non-writable sudo note)', async () => {
+  const sshTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-ssh-pkg-'))
+  const fakeBin = path.join(sshTmp, 'bin')
+  const modeFile = path.join(sshTmp, 'mode.txt')
+  await fs.mkdir(fakeBin, { recursive: true })
+  await fs.writeFile(modeFile, 'miktex')
+
+  const sshShim = path.join(fakeBin, 'ssh')
+  await fs.writeFile(
+    sshShim,
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+let stdin = '';
+process.stdin.on('data', (c) => { stdin += c.toString('utf8'); });
+process.stdin.on('end', () => {
+  if (args.includes('-O') && args.includes('exit')) process.exit(0);
+  const line1 = stdin.split('\\n')[0].trim();
+  const req = JSON.parse(Buffer.from(line1, 'base64').toString('utf8'));
+  const mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+  if (req.op === 'probe_tools') {
+    if (mode === 'miktex') {
+      process.stdout.write(JSON.stringify({ ok: true, tools: { pdflatex: 'C:/MiKTeX/pdflatex.exe', tlmgr: null }, tex: { kind: 'miktex' } }) + '\\n');
+    } else if (mode === 'no_tlmgr') {
+      process.stdout.write(JSON.stringify({ ok: true, tools: { pdflatex: '/usr/bin/pdflatex', tlmgr: null }, tex: { kind: 'system' } }) + '\\n');
+    } else {
+      process.stdout.write(JSON.stringify({ ok: true, tools: { pdflatex: '/usr/local/texlive/2025/bin/x86_64-linux/pdflatex', tlmgr: '/usr/local/texlive/2025/bin/x86_64-linux/tlmgr' }, tex: { kind: 'texlive', userWritable: false } }) + '\\n');
+    }
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify({ ok: true }) + '\\n');
+});
+`,
+    { mode: 0o755 }
+  )
+
+  const origPath = process.env.PATH ?? ''
+  process.env.PATH = `${fakeBin}${path.delimiter}${origPath}`
+  try {
+    // 1. MiKTeX on remote host
+    const hostMk = mockHost({
+      capabilities: ['workspace:read', 'workspace:write', 'terminal:send', 'storage:own', 'settings:own', 'secrets:own'],
+      settings: { remoteCompile: true, remoteHostMap: JSON.stringify({ 'pkg-mk': 'pkg-mk' }) },
+      results: {
+        'workspace.list': { workspaces: [{ id: 'ws-ssh-mk', kind: 'folder', name: 'R', path: '/remote/p', branch: null, hostId: 'ssh:pkg-mk' }], truncated: false },
+        'terminal.create': { terminalId: 'term-ssh' }
+      }
+    })
+    const wMk = await mountWorker(workerMain, { host: hostMk })
+    try {
+      const rMk = (await wMk.request('tex.installPackage', { workspaceId: 'ws-ssh-mk', package: 'booktabs' })) as { ok: boolean; message?: string }
+      assert.equal(rMk.ok, false)
+      assert.match(rMk.message ?? '', /mpm --install=booktabs/)
+      assert.equal(hostMk.callsOf('terminal.create').length, 0)
+
+      // 2. Missing tlmgr on distinct hostKey
+      await fs.writeFile(modeFile, 'no_tlmgr')
+      const rNo = (await wMk.request('tex.installPackage', { workspaceId: 'ws-ssh-mk', hostId: 'ssh:pkg-mk', package: 'booktabs' })) as { ok: boolean; message?: string }
+      assert.equal(rNo.ok, false) // cached for pkg-mk
+    } finally {
+      await wMk.deactivate()
+    }
+
+    // 3. Fresh hostKey with non-writable TeX Live surfaces sudo note + launches terminal
+    await fs.writeFile(modeFile, 'readonly_tl')
+    const hostRo = mockHost({
+      capabilities: ['workspace:read', 'workspace:write', 'terminal:send', 'storage:own', 'settings:own', 'secrets:own'],
+      settings: { remoteCompile: true, remoteHostMap: JSON.stringify({ 'pkg-ro': 'pkg-ro' }) },
+      results: {
+        'workspace.list': { workspaces: [{ id: 'ws-ssh-ro', kind: 'folder', name: 'R', path: '/remote/p', branch: null, hostId: 'ssh:pkg-ro' }], truncated: false },
+        'terminal.create': { terminalId: 'term-ssh-ro' }
+      }
+    })
+    const wRo = await mountWorker(workerMain, { host: hostRo })
+    try {
+      const rRo = (await wRo.request('tex.installPackage', { workspaceId: 'ws-ssh-ro', package: 'booktabs' })) as { ok: boolean; terminalId?: string; message?: string }
+      assert.equal(rRo.ok, true)
+      assert.equal(rRo.terminalId, 'term-ssh-ro')
+      assert.match(rRo.message ?? '', /sudo tlmgr install -- booktabs/)
+    } finally {
+      await wRo.deactivate()
+    }
+  } finally {
+    process.env.PATH = origPath
+    await fs.rm(sshTmp, { recursive: true, force: true })
   }
 })

@@ -8,7 +8,7 @@ import type { ResolvedTarget } from '../files'
 import { readSecretSafe, SECRET_GIT_TOKEN } from '../review/overleaf'
 import { loadReviewTreeDetailed, serializeRecordV2 } from '../review/store-v2'
 import { redactUrl } from './classify'
-import { createCollabBackend, validateRemoteName } from './backend'
+import { createCollabBackend, normalizeRemoteUrlOrOverleafId, validateRemoteName } from './backend'
 import {
   detectCollabStatus,
   hostKeyOf,
@@ -109,7 +109,7 @@ async function resolveGhContext(
   })
   const ghRemote = status.remotes.find((r) => r.kind === 'github' || r.kind === 'ghe')
   if (!ghRemote || !ghRemote.owner || !ghRemote.repo) {
-    fail('invalid_location', 'No GitHub remote found in this repository.')
+    fail('invalid_params', 'No GitHub remote found in this repository.')
   }
   const host = ghRemote.host || 'github.com'
   const ghPathSetting = String((await orca.settings.get('ghPath').catch(() => '')) || '')
@@ -144,7 +144,7 @@ export function registerCollabHandlers(orca: OrcaWorkerApi, deps: CollabRegister
       hostId: input?.hostId,
       hostKey: input?.hostKey
     })
-    if (!target) fail('invalid_location', 'No workspace or project is active.')
+    if (!target) fail('invalid_params', 'No workspace or project is active.')
     return target
   }
 
@@ -175,6 +175,45 @@ export function registerCollabHandlers(orca: OrcaWorkerApi, deps: CollabRegister
       workspace: target.workspace,
       refresh: true
     })
+  })
+
+  orca.panels.handle('collab.addRemote', async (input) => {
+    const target = await requireTarget(input)
+    const name = validateRemoteName(input?.name)
+    const cleanUrl = normalizeRemoteUrlOrOverleafId(input?.urlOrId)
+    const backend = createCollabBackend(target.projectDir, target.transport, target.workspace)
+    let probe = await backend.probe()
+    if (!probe.isGitRepo) {
+      if (input?.initGit === true && backend.gitInit) {
+        const initRes = await backend.gitInit()
+        if (!initRes.ok) {
+          fail('action_failed', initRes.stderr || 'Failed to initialize Git repository.')
+        }
+        probe = await backend.probe()
+      }
+      if (!probe.isGitRepo) {
+        fail('action_failed', 'Project is not a Git repository.')
+      }
+    }
+    if (!backend.gitAddOrSetRemote) {
+      fail('action_failed', 'Adding Git remotes is not supported on this backend.')
+    }
+    const res = await backend.gitAddOrSetRemote(name, cleanUrl)
+    const hKey = hostKeyOf(target.workspace, target.transport)
+    invalidateCollabCache(hKey, target.projectDir)
+    const status = await detectCollabStatus({
+      orca,
+      projectDir: target.projectDir,
+      transport: target.transport,
+      workspace: target.workspace,
+      refresh: true
+    })
+    return {
+      ok: res.ok,
+      ...(res.ok ? { remoteUrl: res.remoteUrl ?? cleanUrl } : {}),
+      ...(res.stderr ? { message: res.stderr } : {}),
+      status
+    }
   })
 
   orca.panels.handle('collab.verifyOverleafToken', async (input) => {
@@ -544,7 +583,7 @@ export function registerCollabHandlers(orca: OrcaWorkerApi, deps: CollabRegister
     const target = await requireTarget(input)
     const ctx = await resolveGhContext(orca, target)
     const pr = ctx.status.github?.pr
-    if (!pr) fail('invalid_location', 'No PR linked to this branch.')
+    if (!pr) fail('invalid_params', 'No PR linked to this branch.')
     const itemIds = Array.isArray(input?.itemIds) ? input.itemIds : []
     const loaded = await loadReviewTreeDetailed({
       projectDir: target.projectDir,
@@ -606,7 +645,7 @@ export function registerCollabHandlers(orca: OrcaWorkerApi, deps: CollabRegister
     const target = await requireTarget(input)
     const ctx = await resolveGhContext(orca, target)
     const pr = ctx.status.github?.pr
-    if (!pr) fail('invalid_location', 'No PR linked to this branch.')
+    if (!pr) fail('invalid_params', 'No PR linked to this branch.')
     const text = String(input?.text ?? '').trim()
     if (!text) fail('invalid_params', 'Reply text is required.')
     const cached = await readCachedPrThreads(orca, ctx.host, ctx.owner, ctx.repo, pr.number)
@@ -641,7 +680,7 @@ export function registerCollabHandlers(orca: OrcaWorkerApi, deps: CollabRegister
     const target = await requireTarget(input)
     const ctx = await resolveGhContext(orca, target)
     const pr = ctx.status.github?.pr
-    if (!pr) fail('invalid_location', 'No PR linked to this branch.')
+    if (!pr) fail('invalid_params', 'No PR linked to this branch.')
     const cached = await readCachedPrThreads(orca, ctx.host, ctx.owner, ctx.repo, pr.number)
     const thread = cached?.threads.find((t) => t.id === input?.threadId || t.external?.threadNodeId === input?.threadId)
     const threadNodeId = thread?.external?.threadNodeId || (input?.threadId?.startsWith('gh-') ? input.threadId.slice(3) : input?.threadId)

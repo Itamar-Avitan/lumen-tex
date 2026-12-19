@@ -5,7 +5,7 @@
   "id": "lumen-tex",
   "name": "Lumen TeX",
   "version": "1.1.0",
-  "description": "Write LaTeX visually or as code, with live PDF, SyncTeX, review comments, and remote SSH compile.",
+  "description": "Local-first, zero-telemetry LaTeX editor with Visual/Code modes, live PDF, SyncTeX, review comments, and SSH compile.",
   "author": {
     "name": "Itamar Avitan",
     "url": "https://github.com/Itamar-Avitan"
@@ -21,7 +21,7 @@
     "orca": ">=1.4.248"
   },
   "pluginApi": 1,
-  "main": "worker/main.ts",
+  "main": "worker/bundle.mjs",
   "capabilities": [
     {
       "kind": "workspace:read"
@@ -114,9 +114,40 @@
         "title": "LaTeX document",
         "extension": ".tex",
         "template": "templates/article.tex"
+      },
+      {
+        "id": "latex-beamer",
+        "title": "Beamer presentation",
+        "extension": ".tex",
+        "template": "templates/beamer.tex"
+      },
+      {
+        "id": "latex-conference",
+        "title": "Conference paper",
+        "extension": ".tex",
+        "template": "templates/conference.tex"
+      },
+      {
+        "id": "latex-ieee",
+        "title": "IEEE conference paper",
+        "extension": ".tex",
+        "template": "templates/ieee.tex"
+      },
+      {
+        "id": "latex-letter",
+        "title": "Academic cover / rebuttal letter",
+        "extension": ".tex",
+        "template": "templates/letter.tex"
       }
     ],
     "settings": [
+      {
+        "key": "spellcheck",
+        "title": "Editor · Spellcheck prose",
+        "description": "Highlight spelling mistakes in prose regions while keeping LaTeX commands, math, and code unchecked.",
+        "type": "boolean",
+        "default": true
+      },
       {
         "key": "engine",
         "title": "Build · TeX engine",

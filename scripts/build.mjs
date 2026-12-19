@@ -32,7 +32,8 @@ async function writeIfChanged(path, data) {
 async function mirror(dest, files) {
   let changed = 0
   for (const [name, source] of Object.entries(files)) {
-    if (await writeIfChanged(join(dest, name), await readFile(source))) changed++
+    const content = typeof source === 'string' ? await readFile(source) : source.data
+    if (await writeIfChanged(join(dest, name), content)) changed++
   }
   const existing = await readdir(dest, { recursive: true, withFileTypes: true }).catch(() => [])
   for (const entry of existing) {
@@ -52,15 +53,36 @@ async function mirror(dest, files) {
   return changed
 }
 
+function cleanKatexCss(cssText, emittedFontNames) {
+  // Strip .woff and .ttf fallback url(...) format("...") entries from @font-face rules
+  // so every url() in katex.min.css points to an emitted .woff2 file.
+  const cleaned = cssText
+    .replace(/,\s*url\([^)]+\.(?:woff|ttf)\)\s*format\([^)]+\)/gi, '')
+    .replace(/url\([^)]+\.(?:woff|ttf)\)\s*format\([^)]+\)\s*,?/gi, '')
+  for (const m of cleaned.matchAll(/url\(([^)]+)\)/g)) {
+    const ref = m[1].trim().replace(/^["']|["']$/g, '')
+    const name = ref.startsWith('fonts/') ? ref.slice('fonts/'.length) : ref
+    if (!ref.startsWith('fonts/') || !name.endsWith('.woff2') || !emittedFontNames.has(name)) {
+      throw new Error(`Unexpected KaTeX CSS font url() reference after cleanup: ${ref}`)
+    }
+  }
+  return cleaned
+}
+
 async function katexVendorFiles() {
   const katex = dirname(require.resolve('katex/package.json'))
+  const emittedFonts = new Set()
   const files = {
-    'katex.min.css': join(katex, 'dist/katex.min.css'),
     LICENSE: join(katex, 'LICENSE')
   }
   for (const file of await readdir(join(katex, 'dist/fonts'))) {
-    if (file.endsWith('.woff2')) files[`fonts/${file}`] = join(katex, 'dist/fonts', file)
+    if (file.endsWith('.woff2')) {
+      files[`fonts/${file}`] = join(katex, 'dist/fonts', file)
+      emittedFonts.add(file)
+    }
   }
+  const rawCss = await readFile(join(katex, 'dist/katex.min.css'), 'utf8')
+  files['katex.min.css'] = { data: cleanKatexCss(rawCss, emittedFonts) }
   return files
 }
 
@@ -78,12 +100,9 @@ const pdfjsChanges = await mirror(join(root, 'editor/vendor/pdfjs'), await pdfjs
 console.log(`vendor/katex: ${katexChanges ? `${katexChanges} files updated` : 'unchanged'}`)
 console.log(`vendor/pdfjs: ${pdfjsChanges ? `${pdfjsChanges} files updated` : 'unchanged'}`)
 
-if (!(await exists(entryFile))) {
-  console.log('src/main.ts not present yet; skipping app.js bundle.')
-  process.exit(0)
-}
-
 const chunksDir = join(root, 'editor/chunks')
+const workerEntry = join(root, 'worker/main.ts')
+const MAX_WORKER_BUNDLE_BYTES = 1024 * 1024
 
 const options = {
   absWorkingDir: root,
@@ -124,6 +143,7 @@ const options = {
       name: 'write-if-changed',
       setup(build) {
         build.onEnd(async (result) => {
+          if (result.errors.length > 0) return
           const producedPaths = new Set()
           let totalBytes = 0
           for (const file of result.outputFiles ?? []) {
@@ -149,10 +169,67 @@ const options = {
   ]
 }
 
-const ctx = await context(options)
-if (process.argv.includes('--watch')) {
-  await ctx.watch()
+const contexts = []
+
+if (await exists(entryFile)) {
+  contexts.push(await context(options))
 } else {
-  await ctx.rebuild()
-  await ctx.dispose()
+  console.log('src/main.ts not present yet; skipping app.js bundle.')
+}
+
+if (await exists(workerEntry)) {
+  const workerOptions = {
+    absWorkingDir: root,
+    entryPoints: ['worker/main.ts'],
+    outfile: 'worker/bundle.mjs',
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node22',
+    minifyWhitespace: true,
+    minifyIdentifiers: false,
+    minifySyntax: false,
+    sourcemap: false,
+    charset: 'utf8',
+    legalComments: 'eof',
+    external: ['node:*', 'node:sqlite'],
+    banner: {
+      js: '// Lumen TeX: generated from worker/main.ts by scripts/build.mjs. Edit worker/, not this file.\n// SPDX-License-Identifier: MIT. Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.). See THIRD_PARTY_LICENSES.txt'
+    },
+    logLevel: 'warning',
+    write: false,
+    plugins: [
+      {
+        name: 'write-worker-if-changed',
+        setup(build) {
+          build.onEnd(async (result) => {
+            if (result.errors.length > 0) return
+            for (const file of result.outputFiles ?? []) {
+              if (file.contents.length >= MAX_WORKER_BUNDLE_BYTES) {
+                throw new Error(
+                  `worker/bundle.mjs exceeds 1 MiB cap: ${file.contents.length} bytes >= ${MAX_WORKER_BUNDLE_BYTES}`
+                )
+              }
+              const wrote = await writeIfChanged(file.path, file.contents)
+              console.log(
+                `${wrote ? 'wrote' : 'unchanged'} ${relative(root, file.path)} (${(file.contents.length / 1024).toFixed(1)} KB)`
+              )
+            }
+          })
+        }
+      }
+    ]
+  }
+  contexts.push(await context(workerOptions))
+} else {
+  console.log('worker/main.ts not present yet; skipping worker/bundle.mjs bundle.')
+}
+
+if (process.argv.includes('--watch')) {
+  await Promise.all(contexts.map((c) => c.watch()))
+} else {
+  for (const c of contexts) {
+    await c.rebuild()
+    await c.dispose()
+  }
 }

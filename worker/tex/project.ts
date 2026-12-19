@@ -2,7 +2,15 @@
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
 import { readdir, readFile } from 'node:fs/promises'
 import * as path from 'node:path'
+import {
+  VENUE_LIMITS,
+  detectVenueBudget,
+  isCameraReadyDocument,
+  parseMagicBudget
+} from '../../src/latex/venues'
 import type { BeamerNoteEntry, CitationEntry, LabelEntry, OutlineEntry, ProjectData, VenueBudgetConfig } from '../../src/protocol'
+
+export { VENUE_LIMITS, detectVenueBudget, isCameraReadyDocument, parseMagicBudget }
 
 const SECTION_LEVELS: Record<string, number> = { part: 0, chapter: 1, section: 2, subsection: 3, subsubsection: 4, paragraph: 5 }
 const SECTION = /\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\s*(?:\[[^\]]*\])?\s*\{/g
@@ -19,7 +27,6 @@ const ADDBIB = /\\addbibresource\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}/g
 const BIBITEM = /\\bibitem\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}/g
 const USEPACKAGE = /\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}/g
 const DOCCLASS = /\\documentclass\s*(?:\[([^\]]*)\])?\s*\{([^}]+)\}/
-const MAGIC_BUDGET = /^\s*%\s*!\s*LUMEN\s+budget\s*=\s*(\d+(?:\.\d+)?)\s*(pages?|pp|p|words?|w)\b/im
 const BODY_END = /\\bibliography\s*\{|\\printbibliography\b|\\begin\s*\{thebibliography\}|\\appendix\b|\\begin\s*\{appendices\}|\\(?:part|chapter|section)\*?\s*(?:\[[^\]]*\])?\s*\{\s*(?:References|Bibliography)\s*\}/
 const AUTHOR_CMD = /\\author\s*(?:\[[^\]]*\])?\s*\{/g
 const THANKS_RE = /\\thanks\b|\\begin\s*\{acks?(?:nowledgements?)?\}|\\acks?\b|\\(?:section|paragraph)\*?\s*\{\s*Acknowledg(?:e)?ments?\s*\}/i
@@ -29,40 +36,6 @@ const NOTE_RE = /\\note(?:\s*\[[^\]]*\])?\s*\{/g
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.pdf', '.eps', '.svg', '.gif', '.tif', '.tiff'])
 const MAX_FILES = 200
 const MAX_LIST = 3000
-
-const VENUE_BUDGET_SEED: Record<string, Omit<VenueBudgetConfig, 'source'>> = {
-  icml2027: { venue: 'ICML', unit: 'pages', limit: 8, cameraReadyBonus: 1 },
-  icml2026: { venue: 'ICML', unit: 'pages', limit: 8, cameraReadyBonus: 1 },
-  icml2025: { venue: 'ICML', unit: 'pages', limit: 8, cameraReadyBonus: 1 },
-  icml2024: { venue: 'ICML', unit: 'pages', limit: 8, cameraReadyBonus: 1 },
-  icml: { venue: 'ICML', unit: 'pages', limit: 8, cameraReadyBonus: 1 },
-  neurips_2026: { venue: 'NeurIPS', unit: 'pages', limit: 9 },
-  neurips_2025: { venue: 'NeurIPS', unit: 'pages', limit: 9 },
-  neurips_2024: { venue: 'NeurIPS', unit: 'pages', limit: 9 },
-  neurips: { venue: 'NeurIPS', unit: 'pages', limit: 9 },
-  iclr2026_conference: { venue: 'ICLR', unit: 'pages', limit: 9 },
-  iclr2025_conference: { venue: 'ICLR', unit: 'pages', limit: 9 },
-  iclr2024_conference: { venue: 'ICLR', unit: 'pages', limit: 9 },
-  iclr: { venue: 'ICLR', unit: 'pages', limit: 9 },
-  cvpr: { venue: 'CVPR', unit: 'pages', limit: 8 },
-  iccv: { venue: 'ICCV', unit: 'pages', limit: 8 },
-  eccv: { venue: 'ECCV', unit: 'pages', limit: 14 },
-  acl: { venue: 'ACL', unit: 'pages', limit: 8 },
-  acl_latex: { venue: 'ACL', unit: 'pages', limit: 8 },
-  emnlp: { venue: 'EMNLP', unit: 'pages', limit: 8 },
-  naacl: { venue: 'NAACL', unit: 'pages', limit: 8 },
-  eacl: { venue: 'EACL', unit: 'pages', limit: 8 },
-  aaai2026: { venue: 'AAAI', unit: 'pages', limit: 7, cameraReadyBonus: 1 },
-  aaai2025: { venue: 'AAAI', unit: 'pages', limit: 7, cameraReadyBonus: 1 },
-  aaai25: { venue: 'AAAI', unit: 'pages', limit: 7, cameraReadyBonus: 1 },
-  aaai24: { venue: 'AAAI', unit: 'pages', limit: 7, cameraReadyBonus: 1 },
-  aaai: { venue: 'AAAI', unit: 'pages', limit: 7, cameraReadyBonus: 1 },
-  nature: { venue: 'Nature', unit: 'words', limit: 3000, abstractLimit: 150 },
-  naturemag: { venue: 'Nature', unit: 'words', limit: 3000, abstractLimit: 150 },
-  'revtex4-2': { venue: 'Physical Review', unit: 'words', limit: 3750 },
-  'revtex4-1': { venue: 'Physical Review', unit: 'words', limit: 3750 },
-  revtex: { venue: 'Physical Review', unit: 'words', limit: 3750 }
-}
 
 export function stripComments(text: string): string {
   return text.replace(/(^|[^\\])%.*$/gm, '$1')
@@ -168,7 +141,7 @@ export function parseAuthorNames(text: string): string[] {
       /\\(?:thanks|footnote|affil|affiliation|email|orcid|inst|textsuperscript)\s*(?:\[[^\]]*\])?\s*\{/g
     )
     inner = inner
-      .replace(/\\and\b/g, '\n')
+      .replace(/\\(?:and|AND|And)\b/g, '\n')
       .replace(/\\\\\s*(?:\[[^\]]*\])?/g, '\n')
       .replace(/\\(?:IEEEauthorblockN|authorblockN)\s*\{([^}]*)\}/g, '$1')
     inner = stripNamedMacroWithGroup(inner, /\\(?:IEEEauthorblockA|authorblockA)\s*\{/g)
@@ -180,49 +153,40 @@ export function parseAuthorNames(text: string): string[] {
 export function parseVenueBudget(
   rawMainOrTexts: string | string[],
   documentClass: string | null,
-  packages: string[]
+  packages: string[],
+  documentClassOptions?: string[]
 ): VenueBudgetConfig | null {
   const rawList = Array.isArray(rawMainOrTexts) ? rawMainOrTexts : [rawMainOrTexts]
 
-  let classMatch: Omit<VenueBudgetConfig, 'source'> | null = null
-  let source: 'class' | 'package' = 'class'
-  if (documentClass) {
-    const key = documentClass.trim().toLowerCase().replace(/\.cls$/, '')
-    if (VENUE_BUDGET_SEED[key]) {
-      classMatch = VENUE_BUDGET_SEED[key]
-      source = 'class'
-    }
+  for (const raw of rawList) {
+    const magic = parseMagicBudget(raw)
+    if (magic) return magic
   }
-  if (!classMatch) {
-    for (const pkg of packages) {
-      const key = pkg.trim().toLowerCase().replace(/\.sty$/, '')
-      if (VENUE_BUDGET_SEED[key]) {
-        classMatch = VENUE_BUDGET_SEED[key]
-        source = 'package'
+
+  let classOptions = documentClassOptions
+  if (!classOptions) {
+    for (const raw of rawList) {
+      const dc = DOCCLASS.exec(stripComments(raw))
+      if (dc) {
+        classOptions = dc[1] ? dc[1].split(',').map((s) => s.trim()).filter(Boolean) : []
         break
       }
     }
   }
 
-  for (const raw of rawList) {
-    const magic = MAGIC_BUDGET.exec(raw)
-    if (magic) {
-      const limit = Number(magic[1])
-      if (Number.isFinite(limit) && limit > 0) {
-        const unit: 'pages' | 'words' = /^w/i.test(magic[2]) ? 'words' : 'pages'
-        return {
-          venue: classMatch?.venue ?? 'custom',
-          unit,
-          limit,
-          ...(classMatch?.abstractLimit !== undefined ? { abstractLimit: classMatch.abstractLimit } : {}),
-          ...(classMatch?.cameraReadyBonus !== undefined ? { cameraReadyBonus: classMatch.cameraReadyBonus } : {}),
-          source: 'magic'
-        }
-      }
-    }
-  }
+  const preambleText = rawList
+    .map((raw) => {
+      const idx = raw.indexOf('\\begin{document}')
+      return idx >= 0 ? raw.slice(0, idx) : raw
+    })
+    .join('\n')
 
-  return classMatch ? { ...classMatch, source } : null
+  return detectVenueBudget({
+    documentClass,
+    documentClassOptions: classOptions,
+    packages,
+    preambleText
+  })
 }
 
 const LAYOUT_WRAPPERS = new Set([
@@ -619,7 +583,7 @@ export async function scanProject(build: {
   }
 
   const packageList = [...packages].filter(Boolean)
-  const venueBudget = parseVenueBudget(texts, documentClass, packageList)
+  const venueBudget = parseVenueBudget(texts, documentClass, packageList, documentClassOptions)
 
   return {
     outline,

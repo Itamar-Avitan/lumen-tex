@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlparse
 
 MAX_SCAN_DEPTH = 6
 MAX_SCAN_ENTRIES = 20000
@@ -64,6 +65,9 @@ IMAGE_MIME = {
     "webp": "image/webp",
     "svg": "image/svg+xml",
     "pdf": "application/pdf",
+    "eps": "application/postscript",
+    "tif": "image/tiff",
+    "tiff": "image/tiff",
 }
 SENSITIVE_NAME_RE = re.compile(
     r"^(?:\.env(?:\..*)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|id_ecdsa(?:\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.pfx|\.npmrc|\.netrc)$",
@@ -82,6 +86,8 @@ TOOL_NAMES = [
     "biber",
     "kpsewhich",
     "tlmgr",
+    "miktex",
+    "mpm",
     "latexdiff",
     "latexpand",
     "git-latexdiff",
@@ -102,9 +108,13 @@ SYSTEM_RC = [
 
 DOCUMENTCLASS_RE = re.compile(r"^[^%\n]*\\documentclass\b", re.M)
 MAGIC_ROOT_RE = re.compile(r"^\s*%\s*!\s*TEX\s+root\s*=\s*(.+?)\s*$", re.I | re.M)
-MAGIC_PROGRAM_RE = re.compile(r"^\s*%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*(\w+)\s*$", re.I | re.M)
+MAGIC_PROGRAM_RE = re.compile(r"^\s*%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*([a-z0-9._-]+)\s*$", re.I | re.M)
 UNICODE_PACKAGES_RE = re.compile(
-    r"^[^%\n]*\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{[^}]*\b(?:fontspec|unicode-math|polyglossia|xeCJK|luaotfload)\b",
+    r"^[^%\n]*\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{[^}]*\b(?:fontspec|unicode-math|polyglossia|xeCJK|mathspec)\b",
+    re.M,
+)
+LUA_PACKAGES_RE = re.compile(
+    r"(?:^[^%\n]*\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{[^}]*\b(?:luaotfload|luacode|luatexbase|luacolor)\b|\\directlua\b|\\luaexec\b)",
     re.M,
 )
 UNSAFE_PREAMBLE_RE = re.compile(
@@ -353,6 +363,8 @@ def describe_tex(tools):
     if not engine:
         return {"kind": "none"}
     where = engine.replace("\\", "/")
+    if "miktex" in where.lower() or ((tools.get("miktex") or tools.get("mpm")) and not tools.get("tlmgr")):
+        return {"kind": "miktex", "bin": os.path.dirname(engine)}
     if "/tinytex/" in where.lower():
         return {"kind": "tinytex", "bin": os.path.dirname(engine), "userWritable": True}
     if "/Library/TeX/" in where or (sys.platform == "darwin" and "/texlive/" in where):
@@ -498,6 +510,8 @@ def op_read_tex(req):
         return {"ok": False, "error": "file_too_large", "size": st.st_size}
     with open(target, "rb") as f:
         raw = f.read()
+    if b"\x00" in raw:
+        return {"ok": False, "error": "binary_file_rejected"}
     return {
         "ok": True,
         "found": True,
@@ -588,8 +602,9 @@ def op_stat_inputs(req):
     for rel in rel_paths:
         if not isinstance(rel, str):
             continue
-        base = posixpath.basename(rel.replace("\\", "/"))
-        if is_excluded_name(base) or is_review_sidecar_path(rel):
+        norm_rel = rel.replace("\\", "/")
+        base = posixpath.basename(norm_rel)
+        if is_excluded_name(base) or is_review_sidecar_path(norm_rel) or is_sensitive_rel(norm_rel, allow_review_sidecar=False):
             stats[rel] = None
             continue
         target = resolve_contained(real_ws, rel, allow_empty=False, allow_missing=False)
@@ -630,12 +645,20 @@ def op_resolve_root(req):
 
     magic = MAGIC_ROOT_RE.search(head)
     if magic:
-        cand = os.path.normpath(os.path.join(os.path.dirname(target), magic.group(1)))
-        if is_contained_dir_entry(real_ws, cand) and os.path.isfile(cand):
-            return {"ok": True, "rootRel": os.path.relpath(os.path.realpath(cand), real_ws).replace(os.sep, "/")}
+        raw_ref = magic.group(1).strip()
+        if (raw_ref.startswith('"') and raw_ref.endswith('"')) or (raw_ref.startswith("'") and raw_ref.endswith("'")):
+            raw_ref = raw_ref[1:-1].strip()
+        if raw_ref:
+            cand = os.path.normpath(os.path.join(os.path.dirname(target), raw_ref))
+            if not (is_contained_dir_entry(real_ws, cand) and os.path.isfile(cand)) and not os.path.splitext(cand)[1]:
+                cand_tex = cand + ".tex"
+                if is_contained_dir_entry(real_ws, cand_tex) and os.path.isfile(cand_tex):
+                    cand = cand_tex
+            if is_contained_dir_entry(real_ws, cand) and os.path.isfile(cand):
+                return {"ok": True, "rootRel": os.path.relpath(os.path.realpath(cand), real_ws).replace(os.sep, "/"), "realWs": real_ws}
 
     if DOCUMENTCLASS_RE.search(head):
-        return {"ok": True, "rootRel": os.path.relpath(target, real_ws).replace(os.sep, "/")}
+        return {"ok": True, "rootRel": os.path.relpath(target, real_ws).replace(os.sep, "/"), "realWs": real_ws}
 
     preferred = {"main.tex", "thesis.tex", "paper.tex", "report.tex"}
     cur_dir = os.path.dirname(target)
@@ -648,12 +671,12 @@ def op_resolve_root(req):
         for name in names:
             cand = os.path.join(cur_dir, name)
             if cand != target and is_contained_dir_entry(real_ws, cand) and is_main_tex(cand):
-                return {"ok": True, "rootRel": os.path.relpath(os.path.realpath(cand), real_ws).replace(os.sep, "/")}
+                return {"ok": True, "rootRel": os.path.relpath(os.path.realpath(cand), real_ws).replace(os.sep, "/"), "realWs": real_ws}
         if cur_dir == real_ws or os.path.dirname(cur_dir) == cur_dir:
             break
         cur_dir = os.path.dirname(cur_dir)
 
-    return {"ok": True, "rootRel": os.path.relpath(target, real_ws).replace(os.sep, "/")}
+    return {"ok": True, "rootRel": os.path.relpath(target, real_ws).replace(os.sep, "/"), "realWs": real_ws}
 
 
 def op_choose_engine(req):
@@ -673,7 +696,7 @@ def op_choose_engine(req):
         return {"ok": True, "engine": "pdflatex"}
     magic = MAGIC_PROGRAM_RE.search(text)
     if magic:
-        name = magic.group(1).lower()
+        name = re.sub(r"(?:-dev|\.exe)$", "", magic.group(1).lower())
         if name.startswith("xe"):
             return {"ok": True, "engine": "xelatex"}
         if name.startswith("lua"):
@@ -681,6 +704,8 @@ def op_choose_engine(req):
         if name.startswith("pdf"):
             return {"ok": True, "engine": "pdflatex"}
     preamble = re.split(r"\\begin\s*\{document\}", text, maxsplit=1)[0]
+    if LUA_PACKAGES_RE.search(preamble):
+        return {"ok": True, "engine": "lualatex"}
     return {"ok": True, "engine": "xelatex" if UNICODE_PACKAGES_RE.search(preamble) else "pdflatex"}
 
 
@@ -700,12 +725,39 @@ def latexmk_rc_args(main_dir, trust_project_rc):
     return args
 
 
+def _strip_tex_comments(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        eol = ""
+        body = line
+        if body.endswith("\r\n"):
+            eol = "\r\n"
+            body = body[:-2]
+        elif body.endswith("\n") or body.endswith("\r"):
+            eol = body[-1]
+            body = body[:-1]
+        i = 0
+        n = len(body)
+        cut = n
+        while i < n:
+            ch = body[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "%":
+                cut = i
+                break
+            i += 1
+        out.append(body[:cut] + eol)
+    return "".join(out)
+
+
 def preamble_of(text):
     idx = text.find("\\begin{document}")
     if idx < 0:
         return None
     preamble = text[:idx]
-    code = re.sub(r"(^|[^\\])%.*$", r"\1", preamble, flags=re.M)
+    code = _strip_tex_comments(preamble)
     if "\\documentclass" not in code or UNSAFE_PREAMBLE_RE.search(code) or "\\endofdump" in code:
         return None
     return preamble
@@ -792,7 +844,7 @@ def _safe_tex_input_arg(name):
 
 def _extract_input_tokens(tex_text):
     tokens = []
-    stripped = re.sub(r"(^|[^\\])%.*$", r"\1", tex_text, flags=re.M)
+    stripped = _strip_tex_comments(tex_text)
     for match in LOCAL_INPUT_RE.finditer(stripped):
         for raw_name in match.group(1).split(","):
             base = raw_name.strip()
@@ -801,17 +853,88 @@ def _extract_input_tokens(tex_text):
     return tokens
 
 
-def _resolve_local_dep(cand, roots):
-    if not is_safe_rel(cand, allow_empty=False):
+def _is_safe_tex_include_cand(cand):
+    if not isinstance(cand, str) or not cand or "\x00" in cand:
+        return None
+    if cand.startswith("/") or cand.startswith("\\"):
+        return None
+    if len(cand) >= 2 and cand[1] == ":" and cand[0].isalpha():
+        return None
+    if re.match(r"^[a-z][a-z0-9+.-]*://", cand, re.I):
         return None
     clean_rel = posixpath.normpath(cand.replace("\\", "/"))
-    for root in roots:
+    if not clean_rel or clean_rel in (".", "..") or clean_rel.startswith("/"):
+        return None
+    parts = [p for p in clean_rel.split("/") if p]
+    if any(
+        p != ".."
+        and (
+            p in PROTECTED_MUTABLE_SEGMENTS
+            or p == ".ssh"
+            or p.startswith(".lumen-review.tmp-")
+            or bool(SENSITIVE_NAME_RE.match(p))
+        )
+        for p in parts
+    ):
+        return None
+    base = parts[-1] if parts else ""
+    if base == ".." or is_review_sidecar_path(clean_rel) or bool(SENSITIVE_NAME_RE.match(base)):
+        return None
+    return clean_rel
+
+
+def _leading_parent_count(norm_rel):
+    count = 0
+    for p in norm_rel.split("/"):
+        if p == "..":
+            count += 1
+        else:
+            break
+    return count
+
+
+def _resolve_local_dep(cand, roots):
+    clean_rel = _is_safe_tex_include_cand(cand)
+    if not clean_rel:
+        return None
+    has_parent = clean_rel == ".." or clean_rel.startswith("../") or "/../" in clean_rel
+    up_count = _leading_parent_count(clean_rel)
+
+    for entry in roots:
+        if isinstance(entry, dict):
+            root = entry["root"]
+            bound = entry.get("bound")
+            allow_symlink_inside = entry.get("allow_symlink_inside") or []
+            max_up = entry.get("max_up_if_unbounded")
+        else:
+            root = entry
+            bound = entry
+            allow_symlink_inside = []
+            max_up = None
+
         real_root = os.path.realpath(root)
+        if has_parent:
+            if bound:
+                lex_bound = os.path.realpath(bound)
+            elif max_up is not None and up_count <= max_up:
+                lex_bound = os.path.normpath(os.path.join(real_root, *([".."] * up_count)))
+            else:
+                continue
+        else:
+            lex_bound = real_root
+
         p = os.path.normpath(os.path.join(real_root, clean_rel))
-        if not inside_dir(p, real_root):
+        if not inside_dir(p, lex_bound):
             continue
         real_p = os.path.realpath(p)
-        if not inside_dir(real_p, real_root):
+        real_bound = os.path.realpath(lex_bound)
+        contained = inside_dir(real_p, real_bound)
+        if not contained and allow_symlink_inside:
+            for extra in allow_symlink_inside:
+                if extra and inside_dir(real_p, os.path.realpath(extra)):
+                    contained = True
+                    break
+        if not contained:
             continue
         try:
             st = os.stat(real_p)
@@ -823,7 +946,21 @@ def _resolve_local_dep(cand, roots):
     return None
 
 
-def prepare_preamble(main_file, main_dir, cwd_dir, out_dir, overlay_dir, engine, tools, env, main_text, shell_escape=False):
+def prepare_preamble(
+    main_file,
+    main_dir,
+    cwd_dir,
+    out_dir,
+    overlay_dir,
+    engine,
+    tools,
+    env,
+    main_text,
+    shell_escape=False,
+    real_ws=None,
+    overlay_base_dir=None,
+    work_dir=None,
+):
     if engine != "pdflatex" or not tools.get("pdflatex") or not tools.get("kpsewhich"):
         return None
     preamble = preamble_of(main_text)
@@ -854,7 +991,24 @@ def prepare_preamble(main_file, main_dir, cwd_dir, out_dir, overlay_dir, engine,
     except OSError:
         pass
 
-    search_roots = [d for d in (overlay_dir, main_dir) if d]
+    search_roots = []
+    if work_dir and cwd_dir and cwd_dir != main_dir:
+        search_roots.append({
+            "root": cwd_dir,
+            "bound": work_dir,
+            "allow_symlink_inside": [real_ws] if real_ws else [],
+        })
+    if overlay_dir:
+        search_roots.append({
+            "root": overlay_dir,
+            "bound": overlay_base_dir or overlay_dir,
+        })
+    if main_dir:
+        search_roots.append({
+            "root": main_dir,
+            "bound": real_ws or main_dir,
+            "max_up_if_unbounded": None if real_ws else 4,
+        })
     seen_deps = set()
     queue = [(preamble, 0)]
     while queue and len(seen_deps) < 64:
@@ -1094,11 +1248,41 @@ def _remove_entry(p):
         pass
 
 
-def build_work_dir(work_dir, main_dir, overlay_dir, staged_rels):
+def _kpse_safe_dir_list(paths, alias_dir):
+    out = []
+    seen = set()
+    unsafe_chars = set(":$;{}")
+    created_alias_dir = False
+    for p in paths:
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        if any(ch in p for ch in unsafe_chars):
+            if not created_alias_dir:
+                os.makedirs(alias_dir, exist_ok=True)
+                created_alias_dir = True
+            alias = os.path.join(alias_dir, hashlib.sha256(p.encode("utf-8")).hexdigest()[:12])
+            if not os.path.lexists(alias):
+                try:
+                    os.symlink(p, alias)
+                except OSError:
+                    continue
+            out.append(alias)
+        else:
+            out.append(p)
+    return out
+
+
+def build_work_dir(work_dir, main_dir, overlay_dir, staged_rels, ensure_real_dirs=None):
     overlaid_set = set(posixpath.normpath(r.replace("\\", "/")) for r in staged_rels)
     ancestor_dirs = {""}
     for rel in overlaid_set:
         cur = posixpath.dirname(rel)
+        while cur and cur != ".":
+            ancestor_dirs.add(cur)
+            cur = posixpath.dirname(cur)
+    for extra_dir in ensure_real_dirs or []:
+        cur = posixpath.normpath(extra_dir.replace("\\", "/")).strip("/")
         while cur and cur != ".":
             ancestor_dirs.add(cur)
             cur = posixpath.dirname(cur)
@@ -1138,7 +1322,10 @@ def build_work_dir(work_dir, main_dir, overlay_dir, staged_rels):
                     try:
                         os.symlink(src, dst)
                     except OSError:
-                        pass
+                        if os.path.isdir(src):
+                            shutil.copytree(src, dst, dirs_exist_ok=True)
+                        elif os.path.isfile(src):
+                            shutil.copy2(src, dst)
 
         # Materialize overlaid files in rel_dir that don't yet exist on disk in src_dir
         for ov_rel in overlaid_set:
@@ -1298,6 +1485,88 @@ def _aux_tree_has_bibdata(out_dir, main_base, aux_text=""):
             if child_rel:
                 queue.append((child_rel, depth + 1))
     return False
+
+
+def _find_bibtex_aux_targets(out_dir, main_base, log_text="", aux_text=""):
+    real_out_dir = os.path.realpath(out_dir)
+    max_aux_depth = 16
+    max_aux_files = 256
+    visited = set()
+    queue = [(f"{main_base}.aux", 0)]
+    main_has_direct_bibdata = False
+    children_with_bibdata = []
+    while queue:
+        rel_aux, depth = queue.pop(0)
+        if depth > max_aux_depth:
+            break
+        if not is_safe_rel(rel_aux, allow_empty=False):
+            continue
+        clean_aux_rel = posixpath.normpath(rel_aux.replace("\\", "/"))
+        if clean_aux_rel in visited:
+            continue
+        if len(visited) >= max_aux_files:
+            break
+        visited.add(clean_aux_rel)
+        cand_aux = os.path.normpath(os.path.join(real_out_dir, clean_aux_rel))
+        if not inside_dir(cand_aux, real_out_dir):
+            continue
+        real_aux = os.path.realpath(cand_aux)
+        if not inside_dir(real_aux, real_out_dir):
+            continue
+        cur_text = None
+        if os.path.isfile(real_aux):
+            try:
+                with open(real_aux, "r", encoding="utf-8", errors="replace") as f:
+                    cur_text = f.read()
+            except OSError:
+                continue
+        elif depth == 0 and isinstance(aux_text, str) and aux_text:
+            cur_text = aux_text
+        else:
+            continue
+        has_bibdata = bool(BIBDATA_RE.search(cur_text))
+        if clean_aux_rel == f"{main_base}.aux":
+            main_has_direct_bibdata = has_bibdata
+        elif has_bibdata:
+            children_with_bibdata.append(re.sub(r"\.aux$", "", clean_aux_rel, flags=re.I))
+        for m in re.finditer(r"\\@input\{([^}]+)\}", cur_text):
+            child_rel = m.group(1).strip()
+            if child_rel:
+                queue.append((child_rel, depth + 1))
+
+    targets = []
+    is_chapterbib = (not main_has_direct_bibdata) and (
+        bool(re.search(r"\bchapterbib\b", log_text or "", re.I)) or len(children_with_bibdata) > 1
+    )
+    if is_chapterbib:
+        targets.extend(children_with_bibdata)
+    elif main_has_direct_bibdata or children_with_bibdata:
+        targets.append(main_base)
+
+    try:
+        top_entries = sorted(os.scandir(real_out_dir), key=lambda e: e.name)
+    except OSError:
+        top_entries = []
+    for entry in top_entries:
+        try:
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                continue
+            if not re.fullmatch(r"bu\d+\.aux", entry.name, re.I) or entry.name in visited:
+                continue
+            with open(entry.path, "r", encoding="utf-8", errors="replace") as f:
+                t = f.read()
+            if BIBDATA_RE.search(t):
+                targets.append(re.sub(r"\.aux$", "", entry.name, flags=re.I))
+        except OSError:
+            continue
+
+    seen_t = set()
+    unique = []
+    for t in targets:
+        if t not in seen_t:
+            seen_t.add(t)
+            unique.append(t)
+    return unique
 
 
 def _compute_bib_fingerprint(
@@ -1601,6 +1870,16 @@ def _compute_bib_fingerprint(
     return h.hexdigest()
 
 
+def _resolve_out_dir_from_rel(real_ws, main_dir_rel, out_dir_rel, default_out_dir):
+    clean = (out_dir_rel or "").strip()
+    if not clean:
+        return default_out_dir
+    if "\x00" in clean or clean.startswith("/") or clean.startswith("\\") or (len(clean) >= 2 and clean[1] == ":" and clean[0].isalpha()):
+        raise PathTraversalError("path_traversal_rejected")
+    combined_rel = posixpath.normpath(posixpath.join("" if main_dir_rel in ("", ".") else main_dir_rel, clean.replace("\\", "/")))
+    return resolve_contained(real_ws, combined_rel, allow_empty=True, allow_missing=True)
+
+
 def op_compile(req):
     started = time.time()
     ws = req.get("workspaceRoot")
@@ -1625,14 +1904,7 @@ def op_compile(req):
     overlay_dir = os.path.join(cache_base, "overlay")
     work_dir = os.path.join(cache_base, "work")
 
-    out_dir_rel = (req.get("outDirRel") or "").strip()
-    if out_dir_rel:
-        if not is_safe_rel(out_dir_rel, allow_empty=True):
-            raise PathTraversalError("path_traversal_rejected")
-        combined_rel = posixpath.normpath(posixpath.join(main_dir_rel, out_dir_rel.replace("\\", "/")))
-        out_dir = resolve_contained(real_ws, combined_rel, allow_empty=True, allow_missing=True)
-    else:
-        out_dir = os.path.join(cache_base, "out")
+    out_dir = _resolve_out_dir_from_rel(real_ws, main_dir_rel, req.get("outDirRel"), os.path.join(cache_base, "out"))
 
     os.makedirs(cache_base, exist_ok=True)
     real_out_dir = os.path.realpath(out_dir)
@@ -1693,6 +1965,14 @@ def _op_compile_locked(
 ):
     os.makedirs(out_dir, exist_ok=True)
 
+    real_main_dir = os.path.realpath(main_dir)
+    use_proj_hierarchy = bool(real_ws and real_ws != real_main_dir and is_contained_dir_entry(real_ws, real_main_dir))
+    rel_root_from_proj = posixpath.normpath(os.path.relpath(real_main_dir, real_ws).replace(os.sep, "/")) if use_proj_hierarchy else ""
+    if rel_root_from_proj == ".":
+        rel_root_from_proj = ""
+    stage_base_dir = real_ws if use_proj_hierarchy else main_dir
+    main_rel_stage = posixpath.join(rel_root_from_proj, main_file) if rel_root_from_proj else main_file
+
     main_overlaid = False
     staged = {}
     overlays = req.get("overlays") or []
@@ -1701,12 +1981,12 @@ def _op_compile_locked(
         ov_target = resolve_contained(real_ws, ov_rel, allow_empty=False, allow_missing=True)
         content_b64 = ov.get("contentB64") or ""
         content_bytes = base64.b64decode(content_b64)
-        rel_to_main = os.path.relpath(ov_target, main_dir)
-        if rel_to_main.startswith("..") or os.path.isabs(rel_to_main):
+        rel_to_stage = os.path.relpath(ov_target, stage_base_dir)
+        if rel_to_stage.startswith("..") or os.path.isabs(rel_to_stage):
             continue
-        norm_rel = posixpath.normpath(rel_to_main.replace(os.sep, "/"))
+        norm_rel = posixpath.normpath(rel_to_stage.replace(os.sep, "/"))
         staged[norm_rel] = content_bytes
-        if norm_rel == main_file:
+        if norm_rel == main_rel_stage:
             main_overlaid = True
 
     _sync_overlay_dir(overlay_dir, staged)
@@ -1717,12 +1997,20 @@ def _op_compile_locked(
             os.makedirs(os.path.join(out_dir, d), exist_ok=True)
 
     if staged:
-        build_work_dir(work_dir, main_dir, overlay_dir, list(staged.keys()))
-        cwd_dir = work_dir
+        build_work_dir(
+            work_dir,
+            stage_base_dir,
+            overlay_dir,
+            list(staged.keys()),
+            ensure_real_dirs=[rel_root_from_proj] if rel_root_from_proj else None,
+        )
+        cwd_dir = os.path.join(work_dir, rel_root_from_proj) if rel_root_from_proj else work_dir
+        effective_overlay_dir = os.path.join(overlay_dir, rel_root_from_proj) if rel_root_from_proj else overlay_dir
     else:
         shutil.rmtree(work_dir, ignore_errors=True)
         work_dir = None
         cwd_dir = main_dir
+        effective_overlay_dir = overlay_dir
 
     extra_tex_bin = req.get("extraTexBinDir") or ""
     tool_info = probe_tools(extra_tex_bin)
@@ -1745,17 +2033,15 @@ def _op_compile_locked(
     env["max_print_line"] = "10000"
     env["error_line"] = "254"
     env["half_error_line"] = "238"
-    tex_inputs = []
-    for p in (work_dir, overlay_dir, out_dir, main_dir):
-        if p and p not in tex_inputs:
-            tex_inputs.append(p)
+    kpse_alias_dir = os.path.join(cache_base, "kpse-aliases")
+    tex_inputs = _kpse_safe_dir_list([cwd_dir, work_dir, effective_overlay_dir, overlay_dir, out_dir, main_dir], kpse_alias_dir)
     env["TEXINPUTS"] = ":".join(tex_inputs) + ":"
-    bib_inputs = [p for p in (work_dir, overlay_dir, main_dir) if p]
+    bib_inputs = _kpse_safe_dir_list([cwd_dir, work_dir, effective_overlay_dir, overlay_dir, main_dir], kpse_alias_dir)
     env["BIBINPUTS"] = ":".join(bib_inputs) + ":"
     env["BSTINPUTS"] = ":".join(bib_inputs) + ":"
     env["TEXFORMATS"] = f"{out_dir}:"
 
-    effective_main = os.path.join(overlay_dir, main_file) if main_overlaid else main_path
+    effective_main = os.path.join(overlay_dir, main_rel_stage) if main_overlaid else main_path
     try:
         with open(effective_main, "r", encoding="utf-8", errors="replace") as f:
             main_text = f.read()
@@ -1765,7 +2051,19 @@ def _op_compile_locked(
     fmt = None
     if precompile and not disable_preamble:
         fmt = prepare_preamble(
-            main_file, main_dir, cwd_dir, out_dir, overlay_dir, engine, tools, env, main_text, shell_escape=shell_escape
+            main_file,
+            main_dir,
+            cwd_dir,
+            out_dir,
+            effective_overlay_dir,
+            engine,
+            tools,
+            env,
+            main_text,
+            shell_escape=shell_escape,
+            real_ws=real_ws,
+            overlay_base_dir=overlay_dir,
+            work_dir=work_dir,
         )
 
     pdf_path = os.path.join(out_dir, f"{main_base}.pdf")
@@ -1773,277 +2071,394 @@ def _op_compile_locked(
     synctex_path = os.path.join(out_dir, f"{main_base}.synctex.gz")
     fls_path = os.path.join(out_dir, f"{main_base}.fls")
 
-    before_exists = os.path.isfile(pdf_path)
-    before_mtime_ns = 0
-    before_sha256 = None
-    if before_exists:
-        try:
-            before_mtime_ns = os.stat(pdf_path).st_mtime_ns
-            with open(pdf_path, "rb") as f:
-                before_sha256 = hashlib.sha256(f.read()).hexdigest()
-        except OSError:
-            pass
+    req_baseline = req.get("pdfBaseline") if isinstance(req.get("pdfBaseline"), dict) else None
+    if req_baseline is not None:
+        before_exists = bool(req_baseline.get("beforeExists", False))
+        before_mtime_ns = int(req_baseline.get("beforeMtimeNs") or 0)
+        before_sha256 = req_baseline.get("beforeSha256")
+    else:
+        before_exists = os.path.isfile(pdf_path)
+        before_mtime_ns = 0
+        before_sha256 = None
+        if before_exists:
+            try:
+                before_mtime_ns = os.stat(pdf_path).st_mtime_ns
+                with open(pdf_path, "rb") as f:
+                    before_sha256 = hashlib.sha256(f.read()).hexdigest()
+            except OSError:
+                pass
+    pdf_baseline = {
+        "beforeExists": before_exists,
+        "beforeMtimeNs": before_mtime_ns,
+        "beforeSha256": before_sha256,
+    }
     common = ["-interaction=nonstopmode", "-file-line-error", "-synctex=1", "-recorder"]
     common.append("-shell-escape" if shell_escape else "-no-shell-escape")
     if out_dir != cwd_dir:
         common.append(f"-output-directory={out_dir}")
 
-    steps = []
-    tool_error = None
     engine_cmd = tools.get(engine)
     missing_engine = None if engine_cmd else engine
     used_latexmk = bool(use_latexmk and tools.get("latexmk"))
     safe_main_file = _safe_tex_input_arg(main_file)
-
     base_hash = hashlib.sha256(main_base.encode("utf-8")).hexdigest()[:12]
 
-    if missing_engine:
-        tool_error = f"{engine} is not installed."
-    elif used_latexmk:
-        flag = {"pdflatex": "-pdf", "xelatex": "-pdfxe", "lualatex": "-pdflua"}[engine]
-        rc = latexmk_rc_args(main_dir, trust_rc)
-        shell_opt = "-shell-escape" if shell_escape else "-no-shell-escape"
-        compile_meta_path = os.path.join(out_dir, f".lumen-compile-meta-{base_hash}.json")
-        compile_meta_key = hashlib.sha256(
-            json.dumps(
-                {
-                    "engine": engine,
-                    "engineCmd": engine_cmd,
-                    "latexmk": tools.get("latexmk"),
-                    "shellEscape": shell_escape,
-                    "trustRc": trust_rc,
-                    "rc": rc,
-                    "formatName": fmt["name"] if fmt else None,
-                },
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()
-        prev_meta_key = None
-        try:
-            with open(compile_meta_path, "r", encoding="utf-8") as f:
-                prev_meta_key = json.load(f).get("key")
-        except Exception:
-            pass
-        force_rebuild = force_rebuild_req or (prev_meta_key != compile_meta_key)
+    def _run_compile_attempt(active_fmt):
+        steps = []
+        tool_error = None
 
-        latexmk_args = [
-            tools["latexmk"],
-            *rc,
-            flag,
-            "-bibtex",
-            "-f",
-            *(["-g"] if force_rebuild else []),
-            "-interaction=nonstopmode",
-            "-file-line-error",
-            "-synctex=1",
-            "-recorder",
-            f"-latexoption={shell_opt}",
-        ]
-        if fmt:
-            fmt_name = fmt["name"]
-            if not re.fullmatch(r"ltxfmt-[0-9a-f]{16}", fmt_name):
-                raise ValueError(f"Unsafe format name: {fmt_name}")
-            latexmk_args.append(f"-{engine}={shlex.quote(engine_cmd)} -fmt={fmt_name} {shell_opt} %O %S")
-        if out_dir != cwd_dir:
-            latexmk_args.append(f"-outdir={out_dir}")
-        latexmk_args.append(safe_main_file)
-        res = run_step(latexmk_args, cwd_dir, env, STEP_TIMEOUT_S)
-        steps.append({"tool": "latexmk", "code": res["code"], "timedOut": res["timedOut"]})
-        if not _ABORT_EVENT.is_set() and not res["timedOut"] and res["code"] == 0:
+        if missing_engine:
+            tool_error = f"{engine} is not installed."
+        elif used_latexmk:
+            flag = {"pdflatex": "-pdf", "xelatex": "-pdfxe", "lualatex": "-pdflua"}[engine]
+            rc = latexmk_rc_args(main_dir, trust_rc)
+            shell_opt = "-shell-escape" if shell_escape else "-no-shell-escape"
+            compile_meta_path = os.path.join(out_dir, f".lumen-compile-meta-{base_hash}.json")
+            compile_meta_key = hashlib.sha256(
+                json.dumps(
+                    {
+                        "engine": engine,
+                        "engineCmd": engine_cmd,
+                        "latexmk": tools.get("latexmk"),
+                        "shellEscape": shell_escape,
+                        "trustRc": trust_rc,
+                        "rc": rc,
+                        "formatName": active_fmt["name"] if active_fmt else None,
+                        "cwdDir": cwd_dir,
+                        "overlayFiles": sorted(staged.keys()),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+            prev_meta_key = None
             try:
-                with open(compile_meta_path, "w", encoding="utf-8") as f:
-                    json.dump({"key": compile_meta_key}, f)
+                with open(compile_meta_path, "r", encoding="utf-8") as f:
+                    prev_meta_key = json.load(f).get("key")
+            except Exception:
+                pass
+            force_rebuild = force_rebuild_req or (prev_meta_key != compile_meta_key)
+
+            latexmk_args = [
+                tools["latexmk"],
+                *rc,
+                flag,
+                "-bibtex",
+                "-f",
+                *(["-g"] if force_rebuild else []),
+                "-interaction=nonstopmode",
+                "-file-line-error",
+                "-synctex=1",
+                "-recorder",
+                f"-latexoption={shell_opt}",
+            ]
+            if active_fmt:
+                fmt_name = active_fmt["name"]
+                if not re.fullmatch(r"ltxfmt-[0-9a-f]{16}", fmt_name):
+                    raise ValueError(f"Unsafe format name: {fmt_name}")
+                latexmk_args.append(f"-{engine}={shlex.quote(engine_cmd)} -fmt={fmt_name} {shell_opt} %O %S")
+            if out_dir != cwd_dir:
+                latexmk_args.append(f"-outdir={out_dir}")
+            latexmk_args.append(safe_main_file)
+            res = run_step(latexmk_args, cwd_dir, env, STEP_TIMEOUT_S)
+            steps.append({"tool": "latexmk", "code": res["code"], "timedOut": res["timedOut"]})
+            if not _ABORT_EVENT.is_set() and not res["timedOut"] and res["code"] == 0:
+                try:
+                    with open(compile_meta_path, "w", encoding="utf-8") as f:
+                        json.dump({"key": compile_meta_key}, f)
+                except OSError:
+                    pass
+            if res["code"] != 0 and not os.path.isfile(log_path):
+                tool_error = res["output"].strip()[-2000:]
+        else:
+            runs = 0
+            bib_done = False
+            post_bib_aux_sha = None
+            aux_path = os.path.join(out_dir, f"{main_base}.aux")
+            while True:
+                if _ABORT_EVENT.is_set():
+                    break
+                cmd = [engine_cmd, *common]
+                if active_fmt:
+                    cmd.append(f"-fmt={active_fmt['name']}")
+                cmd.extend(["--", safe_main_file])
+                res = run_step(cmd, cwd_dir, env, STEP_TIMEOUT_S)
+                runs += 1
+                steps.append({"tool": engine, "code": res["code"], "timedOut": res["timedOut"]})
+                if _ABORT_EVENT.is_set():
+                    break
+                if res["timedOut"]:
+                    tool_error = f"{engine} took longer than {STEP_TIMEOUT_S} s and was stopped."
+                    break
+                if res["code"] == -1 and not os.path.isfile(log_path):
+                    tool_error = res["output"].strip()[-2000:]
+                    break
+                try:
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                        log_now = f.read()
+                except OSError:
+                    log_now = ""
+                if EMERGENCY_STOP_RE.search(log_now) and not os.path.isfile(pdf_path):
+                    break
+                if not bib_done:
+                    bib_done = True
+                    bcf = os.path.join(out_dir, f"{main_base}.bcf")
+                    try:
+                        with open(aux_path, "r", encoding="utf-8", errors="replace") as f:
+                            aux_text = f.read()
+                    except OSError:
+                        aux_text = ""
+                    if os.path.isfile(bcf):
+                        bib_tool = "biber"
+                        bib_args = [f"--input-directory={cwd_dir}", f"--output-directory={out_dir}", "--", main_base]
+                        if not tools.get(bib_tool):
+                            steps.append({"tool": bib_tool, "code": -1, "missing": True})
+                        else:
+                            bbl_path = os.path.join(out_dir, f"{main_base}.bbl")
+                            bib_meta_path = os.path.join(out_dir, f".lumen-bib-meta-{base_hash}.json")
+                            bib_fp = _compute_bib_fingerprint(
+                                bib_tool,
+                                [d for d in (work_dir, overlay_dir, main_dir) if d],
+                                out_dir,
+                                main_base,
+                                aux_text,
+                                tools.get(bib_tool),
+                                kpsewhich_cmd=tools.get("kpsewhich"),
+                                env=env,
+                                cwd_dir=cwd_dir,
+                            )
+                            prev_bib_fp = None
+                            if os.path.isfile(bbl_path):
+                                try:
+                                    with open(bib_meta_path, "r", encoding="utf-8") as f:
+                                        prev_bib_fp = json.load(f).get("key")
+                                except Exception:
+                                    pass
+                            if not os.path.isfile(bbl_path) or bib_fp is None or prev_bib_fp != bib_fp:
+                                bib_res = run_step([tools[bib_tool], *bib_args], out_dir, env, STEP_TIMEOUT_S)
+                                steps.append({"tool": bib_tool, "code": bib_res["code"], "output": bib_res["output"][-2000:]})
+                                if bib_res["code"] != 0 and not tool_error:
+                                    tool_error = bib_res["output"].strip()[-2000:] or f"{bib_tool} exited with code {bib_res['code']}"
+                                if bib_fp is not None and bib_res["code"] == 0 and not _ABORT_EVENT.is_set():
+                                    try:
+                                        with open(bib_meta_path, "w", encoding="utf-8") as f:
+                                            json.dump({"key": bib_fp}, f)
+                                    except OSError:
+                                        pass
+                                if runs < MAX_ENGINE_RUNS and not _ABORT_EVENT.is_set():
+                                    try:
+                                        with open(aux_path, "rb") as f:
+                                            post_bib_aux_sha = hashlib.sha256(f.read()).hexdigest()
+                                    except OSError:
+                                        post_bib_aux_sha = ""
+                                    continue
+                    else:
+                        bib_targets = _find_bibtex_aux_targets(out_dir, main_base, log_now, aux_text)
+                        if bib_targets:
+                            bib_tool = "bibtex"
+                            if not tools.get(bib_tool):
+                                steps.append({"tool": bib_tool, "code": -1, "missing": True})
+                            else:
+                                ran_any_bib = False
+                                for aux_target in bib_targets:
+                                    target_hash = (
+                                        base_hash
+                                        if aux_target == main_base
+                                        else hashlib.sha256(aux_target.encode("utf-8")).hexdigest()[:12]
+                                    )
+                                    bbl_path = os.path.join(out_dir, f"{aux_target}.bbl")
+                                    bib_meta_path = os.path.join(out_dir, f".lumen-bib-meta-{target_hash}.json")
+                                    bib_fp = _compute_bib_fingerprint(
+                                        bib_tool,
+                                        [d for d in (work_dir, overlay_dir, main_dir) if d],
+                                        out_dir,
+                                        aux_target,
+                                        aux_text if aux_target == main_base else "",
+                                        tools.get(bib_tool),
+                                        kpsewhich_cmd=tools.get("kpsewhich"),
+                                        env=env,
+                                        cwd_dir=cwd_dir,
+                                    )
+                                    prev_bib_fp = None
+                                    if os.path.isfile(bbl_path):
+                                        try:
+                                            with open(bib_meta_path, "r", encoding="utf-8") as f:
+                                                prev_bib_fp = json.load(f).get("key")
+                                        except Exception:
+                                            pass
+                                    if not os.path.isfile(bbl_path) or bib_fp is None or prev_bib_fp != bib_fp:
+                                        bib_res = run_step(
+                                            [tools[bib_tool], _safe_tex_input_arg(aux_target)],
+                                            out_dir,
+                                            env,
+                                            STEP_TIMEOUT_S,
+                                        )
+                                        steps.append(
+                                            {"tool": bib_tool, "code": bib_res["code"], "output": bib_res["output"][-2000:]}
+                                        )
+                                        ran_any_bib = True
+                                        if bib_res["code"] != 0 and not tool_error:
+                                            tool_error = (
+                                                bib_res["output"].strip()[-2000:]
+                                                or f"{bib_tool} exited with code {bib_res['code']}"
+                                            )
+                                        if bib_fp is not None and bib_res["code"] == 0 and not _ABORT_EVENT.is_set():
+                                            try:
+                                                with open(bib_meta_path, "w", encoding="utf-8") as f:
+                                                    json.dump({"key": bib_fp}, f)
+                                            except OSError:
+                                                pass
+                                if ran_any_bib and runs < MAX_ENGINE_RUNS and not _ABORT_EVENT.is_set():
+                                    try:
+                                        with open(aux_path, "rb") as f:
+                                            post_bib_aux_sha = hashlib.sha256(f.read()).hexdigest()
+                                    except OSError:
+                                        post_bib_aux_sha = ""
+                                    continue
+                elif post_bib_aux_sha is not None:
+                    prev_aux_sha = post_bib_aux_sha
+                    post_bib_aux_sha = None
+                    if runs < MAX_ENGINE_RUNS:
+                        try:
+                            with open(aux_path, "rb") as f:
+                                next_aux_sha = hashlib.sha256(f.read()).hexdigest()
+                        except OSError:
+                            next_aux_sha = ""
+                        if next_aux_sha != prev_aux_sha:
+                            continue
+                if runs >= MAX_ENGINE_RUNS or not RERUN_RE.search(log_now):
+                    break
+
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                log_text = f.read()
+        except OSError:
+            log_text = ""
+
+        pdf_raw = None
+        pdf_b64 = None
+        pdf_size = 0
+        pdf_mtime = 0.0
+        after_mtime_ns = 0
+        after_sha256 = None
+        if os.path.isfile(pdf_path):
+            try:
+                st_pdf = os.stat(pdf_path)
+                after_mtime_ns = st_pdf.st_mtime_ns
+                pdf_mtime = st_pdf.st_mtime * 1000.0
+                pdf_size = st_pdf.st_size
+                if pdf_size > 0:
+                    with open(pdf_path, "rb") as f:
+                        pdf_raw = f.read()
+                    after_sha256 = hashlib.sha256(pdf_raw).hexdigest()
+                    if not (known_pdf_sha and after_sha256 == known_pdf_sha):
+                        pdf_b64 = base64.b64encode(pdf_raw).decode("ascii")
             except OSError:
                 pass
-        if res["code"] != 0 and not os.path.isfile(log_path):
-            tool_error = res["output"].strip()[-2000:]
-    else:
-        runs = 0
-        bib_done = False
-        post_bib_aux_sha = None
-        aux_path = os.path.join(out_dir, f"{main_base}.aux")
-        while True:
-            if _ABORT_EVENT.is_set():
-                break
-            cmd = [engine_cmd, *common]
-            if fmt:
-                cmd.append(f"-fmt={fmt['name']}")
-            cmd.extend(["--", safe_main_file])
-            res = run_step(cmd, cwd_dir, env, STEP_TIMEOUT_S)
-            runs += 1
-            steps.append({"tool": engine, "code": res["code"], "timedOut": res["timedOut"]})
-            if _ABORT_EVENT.is_set():
-                break
-            if res["timedOut"]:
-                tool_error = f"{engine} took longer than {STEP_TIMEOUT_S} s and was stopped."
-                break
-            if res["code"] == -1 and not os.path.isfile(log_path):
-                tool_error = res["output"].strip()[-2000:]
-                break
+
+        newly_produced = pdf_size > 0 and (
+            not before_exists or after_mtime_ns > before_mtime_ns or after_sha256 != before_sha256
+        )
+        up_to_date_reuse = (
+            pdf_size > 0
+            and before_exists
+            and not newly_produced
+            and not _ABORT_EVENT.is_set()
+            and not tool_error
+            and used_latexmk
+            and bool(steps)
+            and steps[-1].get("tool") == "latexmk"
+            and steps[-1].get("code") == 0
+            and not steps[-1].get("timedOut")
+        )
+        produced = newly_produced or up_to_date_reuse
+        pdf_unchanged = bool(produced and known_pdf_sha and after_sha256 and after_sha256 == known_pdf_sha)
+
+        synctex_gz_b64 = None
+        if os.path.isfile(synctex_path):
             try:
-                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                    log_now = f.read()
+                with open(synctex_path, "rb") as f:
+                    synctex_gz_b64 = base64.b64encode(f.read()).decode("ascii")
             except OSError:
-                log_now = ""
-            if EMERGENCY_STOP_RE.search(log_now) and not os.path.isfile(pdf_path):
-                break
-            if not bib_done:
-                bib_done = True
-                bcf = os.path.join(out_dir, f"{main_base}.bcf")
-                try:
-                    with open(aux_path, "r", encoding="utf-8", errors="replace") as f:
-                        aux_text = f.read()
-                except OSError:
-                    aux_text = ""
-                bib_tool = None
-                bib_args = []
-                if os.path.isfile(bcf):
-                    bib_tool = "biber"
-                    bib_args = [f"--input-directory={cwd_dir}", f"--output-directory={out_dir}", "--", main_base]
-                elif _aux_tree_has_bibdata(out_dir, main_base, aux_text):
-                    bib_tool = "bibtex"
-                    bib_args = [_safe_tex_input_arg(main_base)]
-                if bib_tool:
-                    if not tools.get(bib_tool):
-                        steps.append({"tool": bib_tool, "code": -1, "missing": True})
-                    else:
-                        bbl_path = os.path.join(out_dir, f"{main_base}.bbl")
-                        bib_meta_path = os.path.join(out_dir, f".lumen-bib-meta-{base_hash}.json")
-                        bib_fp = _compute_bib_fingerprint(
-                            bib_tool,
-                            [d for d in (work_dir, overlay_dir, main_dir) if d],
-                            out_dir,
-                            main_base,
-                            aux_text,
-                            tools.get(bib_tool),
-                            kpsewhich_cmd=tools.get("kpsewhich"),
-                            env=env,
-                            cwd_dir=cwd_dir,
-                        )
-                        prev_bib_fp = None
-                        if os.path.isfile(bbl_path):
-                            try:
-                                with open(bib_meta_path, "r", encoding="utf-8") as f:
-                                    prev_bib_fp = json.load(f).get("key")
-                            except Exception:
-                                pass
-                        if not os.path.isfile(bbl_path) or bib_fp is None or prev_bib_fp != bib_fp:
-                            bib_res = run_step([tools[bib_tool], *bib_args], out_dir, env, STEP_TIMEOUT_S)
-                            steps.append({"tool": bib_tool, "code": bib_res["code"], "output": bib_res["output"][-2000:]})
-                            if bib_fp is not None and bib_res["code"] == 0 and not _ABORT_EVENT.is_set():
-                                try:
-                                    with open(bib_meta_path, "w", encoding="utf-8") as f:
-                                        json.dump({"key": bib_fp}, f)
-                                except OSError:
-                                    pass
-                            if runs < MAX_ENGINE_RUNS and not _ABORT_EVENT.is_set():
-                                try:
-                                    with open(aux_path, "rb") as f:
-                                        post_bib_aux_sha = hashlib.sha256(f.read()).hexdigest()
-                                except OSError:
-                                    post_bib_aux_sha = ""
-                                continue
-            elif post_bib_aux_sha is not None:
-                prev_aux_sha = post_bib_aux_sha
-                post_bib_aux_sha = None
-                if runs < MAX_ENGINE_RUNS:
+                pass
+
+        digest, fls_inputs = compute_inputs_digest(fls_path, real_ws, main_dir, overlay_dir, work_dir, out_dir, engine)
+
+        return {
+            "ok": True,
+            "produced": produced,
+            "newlyProduced": newly_produced,
+            "pdfB64": pdf_b64,
+            "pdfSha256": after_sha256,
+            "pdfUnchanged": pdf_unchanged,
+            "buildHash": build_hash,
+            "pdfSize": pdf_size,
+            "pdfMtime": pdf_mtime,
+            "synctexGzB64": synctex_gz_b64,
+            "logText": log_text,
+            "logTail": log_text[-LOG_TAIL_BYTES:],
+            "steps": steps,
+            "toolError": tool_error,
+            "missingEngine": missing_engine,
+            "tools": tools,
+            "tex": tool_info["tex"],
+            "usedLatexmk": used_latexmk,
+            "usedPreamble": bool(active_fmt),
+            "preambleFresh": bool(active_fmt and active_fmt.get("fresh")),
+            "preambleKey": active_fmt.get("key") if active_fmt else None,
+            "durationMs": int((time.time() - started) * 1000),
+            "flsInputs": fls_inputs,
+            "inputsDigest": digest,
+            "overlayDir": overlay_dir,
+            "workDir": work_dir,
+            "mainDir": main_dir,
+            "outDir": out_dir,
+            "realWs": real_ws,
+            "platform": sys.platform,
+            "pdfBaseline": pdf_baseline,
+        }, pdf_raw
+
+    def _count_compile_errors(res_dict):
+        count = 0
+        if res_dict.get("missingEngine"):
+            count += 1
+        if res_dict.get("toolError"):
+            count += 1
+        for st in res_dict.get("steps") or []:
+            if st.get("timedOut") or int(st.get("code") or 0) != 0:
+                count += 1
+        lt = res_dict.get("logText") or ""
+        if lt:
+            for ln in lt.splitlines():
+                if ln.startswith("! ") or re.match(r"^.+?:\d+:\s", ln):
+                    count += 1
+        return count
+
+    first_res, first_pdf_raw = _run_compile_attempt(fmt)
+    if fmt and fmt.get("fresh") and not _ABORT_EVENT.is_set():
+        first_errors = _count_compile_errors(first_res)
+        if first_errors > 0:
+            plain_res, _ = _run_compile_attempt(None)
+            plain_errors = _count_compile_errors(plain_res)
+            if plain_errors < first_errors:
+                fmt_key = fmt.get("key")
+                if isinstance(fmt_key, str) and re.fullmatch(r"[0-9a-f]{16}", fmt_key):
+                    meta_path = os.path.join(out_dir, f"ltxfmt-{fmt_key}.fmt.meta.json")
                     try:
-                        with open(aux_path, "rb") as f:
-                            next_aux_sha = hashlib.sha256(f.read()).hexdigest()
+                        _atomic_write_text(meta_path, json.dumps({"key": fmt_key, "state": "failed"}))
                     except OSError:
-                        next_aux_sha = ""
-                    if next_aux_sha != prev_aux_sha:
-                        continue
-            if runs >= MAX_ENGINE_RUNS or not RERUN_RE.search(log_now):
-                break
-
-    try:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-            log_text = f.read()
-    except OSError:
-        log_text = ""
-
-    pdf_b64 = None
-    pdf_size = 0
-    pdf_mtime = 0.0
-    after_mtime_ns = 0
-    after_sha256 = None
-    pdf_unchanged = False
-    if os.path.isfile(pdf_path):
-        try:
-            st_pdf = os.stat(pdf_path)
-            after_mtime_ns = st_pdf.st_mtime_ns
-            pdf_mtime = st_pdf.st_mtime * 1000.0
-            pdf_size = st_pdf.st_size
-            if pdf_size > 0:
-                with open(pdf_path, "rb") as f:
-                    pdf_raw = f.read()
-                after_sha256 = hashlib.sha256(pdf_raw).hexdigest()
-                if not (known_pdf_sha and after_sha256 == known_pdf_sha):
-                    pdf_b64 = base64.b64encode(pdf_raw).decode("ascii")
-        except OSError:
-            pass
-
-    newly_produced = pdf_size > 0 and (
-        not before_exists or after_mtime_ns > before_mtime_ns or after_sha256 != before_sha256
-    )
-    up_to_date_reuse = (
-        pdf_size > 0
-        and before_exists
-        and not newly_produced
-        and not _ABORT_EVENT.is_set()
-        and not tool_error
-        and used_latexmk
-        and bool(steps)
-        and steps[-1].get("tool") == "latexmk"
-        and steps[-1].get("code") == 0
-        and not steps[-1].get("timedOut")
-    )
-    produced = newly_produced or up_to_date_reuse
-    pdf_unchanged = bool(produced and known_pdf_sha and after_sha256 and after_sha256 == known_pdf_sha)
-
-    synctex_gz_b64 = None
-    if os.path.isfile(synctex_path):
-        try:
-            with open(synctex_path, "rb") as f:
-                synctex_gz_b64 = base64.b64encode(f.read()).decode("ascii")
-        except OSError:
-            pass
-
-    digest, fls_inputs = compute_inputs_digest(fls_path, real_ws, main_dir, overlay_dir, work_dir, out_dir, engine)
-
-    return {
-        "ok": True,
-        "produced": produced,
-        "newlyProduced": newly_produced,
-        "pdfB64": pdf_b64,
-        "pdfSha256": after_sha256,
-        "pdfUnchanged": pdf_unchanged,
-        "buildHash": build_hash,
-        "pdfSize": pdf_size,
-        "pdfMtime": pdf_mtime,
-        "synctexGzB64": synctex_gz_b64,
-        "logText": log_text,
-        "logTail": log_text[-LOG_TAIL_BYTES:],
-        "steps": steps,
-        "toolError": tool_error,
-        "missingEngine": missing_engine,
-        "tools": tools,
-        "tex": tool_info["tex"],
-        "usedLatexmk": used_latexmk,
-        "usedPreamble": bool(fmt),
-        "preambleFresh": bool(fmt and fmt.get("fresh")),
-        "preambleKey": fmt.get("key") if fmt else None,
-        "durationMs": int((time.time() - started) * 1000),
-        "flsInputs": fls_inputs,
-        "inputsDigest": digest,
-        "overlayDir": overlay_dir,
-        "workDir": work_dir,
-        "mainDir": main_dir,
-        "outDir": out_dir,
-        "realWs": real_ws,
-        "platform": sys.platform,
-    }
+                        pass
+                plain_res["preambleFallbackEvaluated"] = True
+                plain_res["durationMs"] = int((time.time() - started) * 1000)
+                return plain_res
+            if first_pdf_raw is not None:
+                try:
+                    with open(pdf_path, "wb") as f:
+                        f.write(first_pdf_raw)
+                except OSError:
+                    pass
+        first_res["preambleFallbackEvaluated"] = True
+    first_res["durationMs"] = int((time.time() - started) * 1000)
+    return first_res
 
 
 def op_invalidate_preamble(req):
@@ -2451,23 +2866,50 @@ def count_words(texts):
 
 
 VENUE_SEEDS = [
-    (re.compile(r"^icml(?:20\d{2})?$", re.I), {"venue": "ICML", "unit": "pages", "limit": 8, "cameraReadyBonus": 1}),
     (re.compile(r"^neurips(?:_?20\d{2})?$", re.I), {"venue": "NeurIPS", "unit": "pages", "limit": 9}),
+    (re.compile(r"^icml(?:20\d{2})?$", re.I), {"venue": "ICML", "unit": "pages", "limit": 8, "cameraReadyBonus": 1}),
     (re.compile(r"^iclr(?:20\d{2})?(?:_conference)?$", re.I), {"venue": "ICLR", "unit": "pages", "limit": 9}),
     (re.compile(r"^cvpr$", re.I), {"venue": "CVPR", "unit": "pages", "limit": 8}),
     (re.compile(r"^iccv$", re.I), {"venue": "ICCV", "unit": "pages", "limit": 8}),
     (re.compile(r"^eccv$", re.I), {"venue": "ECCV", "unit": "pages", "limit": 14}),
+    (re.compile(r"^aaai(?:20\d{2}|\d{2})?$", re.I), {"venue": "AAAI", "unit": "pages", "limit": 7, "cameraReadyBonus": 1}),
     (re.compile(r"^acl(?:_latex|20\d{2})?$", re.I), {"venue": "ACL", "unit": "pages", "limit": 8}),
     (re.compile(r"^emnlp(?:20\d{2})?$", re.I), {"venue": "EMNLP", "unit": "pages", "limit": 8}),
     (re.compile(r"^naacl(?:20\d{2})?$", re.I), {"venue": "NAACL", "unit": "pages", "limit": 8}),
     (re.compile(r"^eacl(?:20\d{2})?$", re.I), {"venue": "EACL", "unit": "pages", "limit": 8}),
-    (re.compile(r"^aaai(?:20\d{2}|\d{2})?$", re.I), {"venue": "AAAI", "unit": "pages", "limit": 7, "cameraReadyBonus": 1}),
+    (re.compile(r"^(?:chi|sigchi)$", re.I), {"venue": "CHI", "unit": "pages", "limit": 10}),
+    (re.compile(r"^uist$", re.I), {"venue": "UIST", "unit": "pages", "limit": 10}),
+    (re.compile(r"^acmart$", re.I), {"venue": "ACM", "unit": "pages", "limit": 10}),
+    (re.compile(r"^ieeetran$", re.I), {"venue": "IEEE", "unit": "pages", "limit": 8}),
+    (re.compile(r"^llncs$", re.I), {"venue": "Springer LNCS", "unit": "pages", "limit": 12}),
+    (re.compile(r"^elsarticle$", re.I), {"venue": "Elsevier", "unit": "pages", "limit": 12}),
+    (re.compile(r"^aistats(?:20\d{2})?$", re.I), {"venue": "AISTATS", "unit": "pages", "limit": 8}),
+    (re.compile(r"^uai(?:20\d{2})?$", re.I), {"venue": "UAI", "unit": "pages", "limit": 8}),
+    (re.compile(r"^corl(?:_?20\d{2})?$", re.I), {"venue": "CoRL", "unit": "pages", "limit": 8}),
     (re.compile(r"^nature(?:mag)?$", re.I), {"venue": "Nature", "unit": "words", "limit": 3000, "abstractLimit": 150}),
+    (re.compile(r"^(?:scifile|science)$", re.I), {"venue": "Science", "unit": "words", "limit": 2500}),
+    (re.compile(r"^pnas$", re.I), {"venue": "PNAS", "unit": "pages", "limit": 6}),
     (re.compile(r"^revtex(?:4-[12])?$", re.I), {"venue": "Physical Review", "unit": "words", "limit": 3750}),
 ]
 
 
-def detect_venue_budget(raw_main, doc_class, packages):
+def is_camera_ready_document(text, doc_class_opts=None):
+    opts = doc_class_opts or []
+    for o in opts:
+        if o.strip().lower() in ("final", "accepted", "cameraready", "camera-ready"):
+            return True
+    if re.search(
+        r"\\(?:usepackage|RequirePackage)\s*\[[^\]]*\b(?:final|accepted|cameraready)\b[^\]]*\]\s*\{[^}]*\}|\\(?:icmlfinalcopy|aclfinalcopy|emnlpfinalcopy|cvprfinalcopy|iccvfinalcopy|iclrfinalcopy|neuripsfinalcopy)\b",
+        text,
+        re.I,
+    ):
+        return True
+    return False
+
+
+def detect_venue_budget(raw_main, doc_class, packages, all_texts=None, doc_class_opts=None):
+    search_texts = all_texts if all_texts else [raw_main]
+    combined = "\n".join(t for t in search_texts if t)
     class_match = None
     source = "class"
     if doc_class:
@@ -2487,19 +2929,55 @@ def detect_venue_budget(raw_main, doc_class, packages):
                     break
             if class_match:
                 break
-    m = re.search(r"^\s*%\s*!\s*LUMEN\s+budget\s*=\s*(\d+(?:\.\d+)?)\s*(pages?|words?|pp|p|w)\b", raw_main, re.I | re.M)
-    if m:
-        limit = float(m.group(1))
-        if limit.is_integer():
-            limit = int(limit)
-        unit = "words" if m.group(2).lower().startswith("w") else "pages"
-        res = {"venue": class_match["venue"] if class_match else "custom", "unit": unit, "limit": limit, "source": "magic"}
-        if class_match and "abstractLimit" in class_match:
-            res["abstractLimit"] = class_match["abstractLimit"]
-        if class_match and "cameraReadyBonus" in class_match:
-            res["cameraReadyBonus"] = class_match["cameraReadyBonus"]
-        return res
-    return {**class_match, "source": source} if class_match else None
+    effective_cfg = dict(class_match) if class_match else None
+    if effective_cfg and effective_cfg.get("cameraReadyBonus") and is_camera_ready_document(combined, doc_class_opts):
+        effective_cfg["limit"] = effective_cfg["limit"] + effective_cfg["cameraReadyBonus"]
+    for t in search_texts:
+        if not t:
+            continue
+        m = re.search(r"^\s*%\s*!\s*LUMEN\s+budget\s*=\s*(\d+(?:\.\d+)?)\s*(pages?|words?|pp|p|w)\b", t, re.I | re.M)
+        if m:
+            limit = float(m.group(1))
+            if limit.is_integer():
+                limit = int(limit)
+            unit = "words" if m.group(2).lower().startswith("w") else "pages"
+            res = {"venue": effective_cfg["venue"] if effective_cfg else "custom", "unit": unit, "limit": limit, "source": "magic"}
+            if effective_cfg and "abstractLimit" in effective_cfg:
+                res["abstractLimit"] = effective_cfg["abstractLimit"]
+            if effective_cfg and "cameraReadyBonus" in effective_cfg:
+                res["cameraReadyBonus"] = effective_cfg["cameraReadyBonus"]
+            return res
+    return {**effective_cfg, "source": source} if effective_cfg else None
+
+
+def _strip_nested_macro_calls(text, macro_names):
+    pat = re.compile(r"\\(?:" + "|".join(macro_names) + r")\s*(?:\[[^\]]*\])?\s*\{")
+    out = text
+    for _ in range(32):
+        m = pat.search(out)
+        if not m:
+            break
+        open_idx = m.end() - 1
+        depth = 0
+        i = open_idx
+        end_idx = None
+        while i < len(out):
+            ch = out[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+            i += 1
+        if end_idx is None:
+            break
+        out = out[: m.start()] + " " + out[end_idx + 1 :]
+    return out
 
 
 def extract_author_names(text):
@@ -2508,11 +2986,13 @@ def extract_author_names(text):
         content = group_at(text, m.end() - 1)
         if not content:
             continue
-        # Strip nested \thanks{...}, \footnote{...}, \affil{...}, \email{...}, \inst{...}
-        cleaned = re.sub(r"\\(?:thanks|footnote|affil|affiliation|email|orcidlink|inst)\s*(?:\[[^\]]*\])?\s*\{(?:[^{}]|\{[^{}]*\})*\}", "", content)
+        cleaned = _strip_nested_macro_calls(
+            content,
+            ("thanks", "footnote", "affil", "affiliation", "email", "orcidlink", "inst", "authorcr"),
+        )
         cleaned = re.sub(r"\$\^\{?[^}$]*\}?\$", "", cleaned)
         cleaned = re.sub(r"\\(?:textbf|textit|emph|textsuperscript|IEEEauthorblockN|IEEEauthorblockA)\s*\{([^}]*)\}", r"\1", cleaned)
-        for part in re.split(r"\\and\b|\\\\|,", cleaned):
+        for part in re.split(r"\\(?:and|And|AND)\b|\\\\|,", cleaned):
             p = plain_title(part).strip()
             if p and len(p) >= 2 and not re.match(r"^(?:and|or)$", p, re.I):
                 names.append(p)
@@ -2679,14 +3159,7 @@ def op_scan_project(req):
     build_key_src = f"{host_key}\x00{real_ws}/{posixpath.normpath(main_tex_rel.replace(os.sep, '/'))}"
     build_hash = hashlib.sha256(build_key_src.encode("utf-8")).hexdigest()[:16]
     cache_base = os.path.expanduser(f"~/.cache/lumen-tex/remote-builds/{build_hash}")
-    out_dir_rel = (req.get("outDirRel") or "").strip()
-    if out_dir_rel:
-        if not is_safe_rel(out_dir_rel, allow_empty=True):
-            raise PathTraversalError("path_traversal_rejected")
-        combined_rel = posixpath.normpath(posixpath.join(main_dir_rel, out_dir_rel.replace("\\", "/")))
-        out_dir = resolve_contained(real_ws, combined_rel, allow_empty=True, allow_missing=True)
-    else:
-        out_dir = os.path.join(cache_base, "out")
+    out_dir = _resolve_out_dir_from_rel(real_ws, main_dir_rel, req.get("outDirRel"), os.path.join(cache_base, "out"))
 
     overlay_map = {}
     for ov in req.get("overlays") or []:
@@ -2781,7 +3254,11 @@ def op_scan_project(req):
 
         # Author names & thanks
         author_names.extend(extract_author_names(text))
-        if re.search(r"\\thanks\b|\\begin\{acks\}|\\section\*?\{Acknowledg(?:e)?ments?\}", text, re.I):
+        if re.search(
+            r"\\thanks\b|\\acks\b|\\begin\{(?:acks|acknowledgements?|acknowledgments?)\}|\\section\*?\{Acknowledg(?:e)?ments?\}",
+            text,
+            re.I,
+        ):
             nonlocal has_thanks
             has_thanks = True
 
@@ -2944,7 +3421,8 @@ def op_scan_project(req):
     doc_class = dc_m.group(2).strip() if dc_m else None
     doc_class_opts = [o.strip() for o in dc_m.group(1).split(",") if o.strip()] if (dc_m and dc_m.group(1)) else []
     sorted_packages = sorted(packages)
-    venue_budget = detect_venue_budget(raw_main, doc_class, sorted_packages)
+    all_raw_texts = [raw_main] + [t for fp, t in file_texts.items() if fp != main_path]
+    venue_budget = detect_venue_budget(raw_main, doc_class, sorted_packages, all_texts=all_raw_texts, doc_class_opts=doc_class_opts)
 
     ws_norm = posixpath.normpath(ws.replace(os.sep, "/"))
 
@@ -2966,8 +3444,9 @@ def op_scan_project(req):
     dedup_authors = []
     seen_authors = set()
     for a in author_names:
-        if a not in seen_authors:
-            seen_authors.add(a)
+        key_a = a.lower()
+        if key_a not in seen_authors:
+            seen_authors.add(key_a)
             dedup_authors.append(a)
 
     return {
@@ -3576,6 +4055,9 @@ def find_image_contained(real_ws, tex_dir, ref, graphics_path):
             if not is_contained_dir_entry(real_ws, cand):
                 continue
             real_file = os.path.realpath(cand)
+            rel_ws = os.path.relpath(real_file, real_ws).replace(os.sep, "/")
+            if is_sensitive_rel(rel_ws, allow_review_sidecar=False) or is_review_sidecar_path(rel_ws):
+                continue
             fext = os.path.splitext(real_file)[1].lstrip(".").lower()
             if fext not in IMAGE_MIME or not os.path.isfile(real_file):
                 continue
@@ -3618,8 +4100,9 @@ def op_read_binary(req):
     offset = int(req.get("offset") or 0)
     chunk_bytes = int(req.get("chunkBytes") or (700 * 1024))
     draw_pdf = bool(req.get("drawPdf", False))
+    raw_bytes = bool(req.get("rawBytes", False))
 
-    if mime == "application/pdf" and draw_pdf:
+    if mime == "application/pdf" and draw_pdf and not raw_bytes:
         tools = probe_tools()["tools"]
         conv = tools.get("pdftocairo") or tools.get("mutool")
         if conv:
@@ -3648,8 +4131,10 @@ def op_read_binary(req):
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
 
-    if mime == "application/pdf":
+    if mime == "application/pdf" and not raw_bytes:
         return {"ok": True, "found": True, "path": rel_path, "mime": mime, "size": st.st_size, "mtimeMs": st.st_mtime * 1000.0, "data": "", "next": None}
+    if offset < 0 or chunk_bytes <= 0:
+        return {"ok": False, "error": "invalid_offset"}
     if offset > st.st_size:
         return {"ok": False, "error": "offset_past_end"}
     with open(real_file, "rb") as f:
@@ -3679,7 +4164,19 @@ def op_write_binary(req):
     if not ws or not os.path.isdir(ws):
         return {"ok": False, "error": "workspace_not_found"}
     real_ws = os.path.realpath(ws)
+    if rel_dir:
+        norm_rel_dir = posixpath.normpath(rel_dir.replace("\\", "/"))
+        if norm_rel_dir != ".":
+            segs = [s for s in norm_rel_dir.split("/") if s]
+            if (
+                is_sensitive_rel(norm_rel_dir, allow_review_sidecar=False)
+                or is_review_sidecar_path(norm_rel_dir)
+                or any(seg in PROTECTED_MUTABLE_SEGMENTS for seg in segs)
+            ):
+                raise PathTraversalError("path_traversal_rejected")
     target_dir = resolve_contained(real_ws, rel_dir, allow_empty=True, allow_missing=True)
+    if os.path.normpath(target_dir) != os.path.normpath(real_ws):
+        _assert_canonical_mutable(real_ws, target_dir)
     os.makedirs(target_dir, exist_ok=True)
     for n in range(1000):
         name = f"{stem}.{ext}" if n == 0 else f"{stem}-{n}.{ext}"
@@ -3701,11 +4198,68 @@ def op_write_binary(req):
     return {"ok": False, "error": "no_free_name"}
 
 
+_ALLOWED_SVG_TAGS = {
+    "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+    "text", "tspan", "defs", "use", "symbol", "clippath", "mask", "lineargradient",
+    "radialgradient", "stop", "pattern", "marker", "style", "title", "desc", "metadata",
+    "switch", "a",
+}
+_SAFE_SVG_HREF_RE = re.compile(
+    r"^(?:#[A-Za-z_][A-Za-z0-9._:-]*|data:image/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+)$",
+    re.I,
+)
+_UNSAFE_STYLE_RE = re.compile(r"(?:javascript:|vbscript:|expression\s*\(|@import|url\s*\(\s*[\"']?\s*(?!#))", re.I)
+
+
 def sanitize_svg_basic(svg):
-    svg = re.sub(r"<script\b[\s\S]*?</script>", "", svg, flags=re.I)
-    svg = re.sub(r"<foreignObject\b[\s\S]*?</foreignObject>", "", svg, flags=re.I)
-    svg = re.sub(r"\son[a-z]+\s*=\s*([\"']).*?\1", "", svg, flags=re.I | re.S)
-    return svg
+    import xml.etree.ElementTree as ET
+
+    if not isinstance(svg, str) or not svg.strip():
+        return ""
+    try:
+        ET.register_namespace("", "http://www.w3.org/2000/svg")
+        ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+        root = ET.fromstring(svg)
+    except Exception:
+        # Strict strip fallback if malformed XML
+        out = re.sub(r"<(?:script|foreignObject|iframe|object|embed|meta|link|base)\b[\s\S]*?</(?:script|foreignObject|iframe|object|embed|meta|link|base)>", "", svg, flags=re.I)
+        out = re.sub(r"<(?:script|foreignObject|iframe|object|embed|meta|link|base)\b[^>]*/?>", "", out, flags=re.I)
+        out = re.sub(r"\son[a-z]+\s*=\s*(?:([\"']).*?\1|[^\s>]+)", "", out, flags=re.I | re.S)
+        out = re.sub(r"\s(?:xlink:)?href\s*=\s*([\"'])\s*(?:javascript|vbscript|data:text/html|data:image/svg\+xml)[^\"']*\1", "", out, flags=re.I)
+        return out
+
+    def _local(tag):
+        return tag.split("}", 1)[1] if "}" in tag else tag
+
+    def _clean_elem(elem):
+        for child in list(elem):
+            lname = _local(child.tag).lower()
+            if lname not in _ALLOWED_SVG_TAGS:
+                elem.remove(child)
+                continue
+            _clean_elem(child)
+        for attr in list(elem.attrib.keys()):
+            lattr = _local(attr).lower()
+            val = elem.attrib[attr]
+            if lattr.startswith("on"):
+                del elem.attrib[attr]
+                continue
+            if lattr in ("href", "src"):
+                if not _SAFE_SVG_HREF_RE.match(val.strip()):
+                    del elem.attrib[attr]
+                    continue
+            if lattr == "style" and _UNSAFE_STYLE_RE.search(val):
+                del elem.attrib[attr]
+                continue
+            if re.search(r"(?:javascript|vbscript)\s*:|data\s*:\s*(?:text/html|image/svg\+xml)", val, re.I):
+                del elem.attrib[attr]
+        if _local(elem.tag).lower() == "style" and elem.text and _UNSAFE_STYLE_RE.search(elem.text):
+            elem.text = ""
+
+    if _local(root.tag).lower() != "svg":
+        return ""
+    _clean_elem(root)
+    return ET.tostring(root, encoding="unicode")
 
 
 def op_render_picture(req):
@@ -3716,6 +4270,7 @@ def op_render_picture(req):
     tex_dir_rel = str(req.get("texDirRel") or "")
     graphics_path = req.get("graphicsPath") or []
     allow_lua = bool(req.get("allowLua", False))
+    req_engine = req.get("engine")
 
     tool_info = probe_tools()
     tools = tool_info["tools"]
@@ -3738,9 +4293,20 @@ def op_render_picture(req):
         except Exception:
             pass
 
-    use_xe = bool(UNICODE_PACKAGES_RE.search(preamble))
-    wants_lua = bool(re.search(r"\\directlua\b|luacode", preamble)) and not allow_lua
-    if use_xe and tools.get("xelatex") and tools.get("dvisvgm"):
+    use_lua = bool(req_engine == "lualatex" or LUA_PACKAGES_RE.search(preamble))
+    use_xe = bool(not use_lua and (req_engine == "xelatex" or UNICODE_PACKAGES_RE.search(preamble)))
+    wants_lua = bool(re.search(r"\\directlua\b|\\luaexec\b|luacode", preamble)) and not allow_lua
+    if use_lua and not wants_lua and tools.get("lualatex") and tools.get("dvisvgm"):
+        engine_cmd = tools["lualatex"]
+        route = "dvi"
+        eng_args = ["--output-format=dvi", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-no-shell-escape"]
+        label = "LuaLaTeX (remote)"
+    elif use_lua and not wants_lua and tools.get("lualatex") and tools.get("pdftocairo"):
+        engine_cmd = tools["lualatex"]
+        route = "pdf"
+        eng_args = ["-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-no-shell-escape"]
+        label = "LuaLaTeX (remote)"
+    elif use_xe and tools.get("xelatex") and tools.get("dvisvgm"):
         engine_cmd = tools["xelatex"]
         route = "xdv"
         eng_args = ["-no-pdf", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-no-shell-escape"]
@@ -3806,7 +4372,9 @@ def op_render_picture(req):
         env = dict(os.environ)
         env["PATH"] = os.pathsep.join(tool_info["dirs"] + ([env.get("PATH", "")] if env.get("PATH") else []))
         if tex_inputs:
-            env["TEXINPUTS"] = ":".join(tex_inputs) + ":"
+            safe_ti = _kpse_safe_dir_list(tex_inputs, os.path.join(cwd, "kpse-aliases"))
+            if safe_ti:
+                env["TEXINPUTS"] = ":".join(safe_ti) + ":"
         env["openout_any"] = "p"
         env["openin_any"] = "p"
         env["shell_escape"] = "f"
@@ -4007,7 +4575,7 @@ def op_git_diff(req):
     if chk["code"] != 0 or chk["output"].strip() != "true":
         return {"ok": True, "isGitRepo": False, "baseRev": base_rev, "targetRev": target_rev, "files": []}
 
-    args = [git_bin, "-C", real_ws, "diff", "--no-color", "-U3"]
+    args = [git_bin, "-c", "core.quotepath=false", "-C", real_ws, "diff", "--no-color", "-U3"]
     if target_rev in ("WORKTREE", "OVERLAY"):
         if base_rev not in ("WORKTREE", "OVERLAY"):
             args.append(base_rev)
@@ -4112,6 +4680,9 @@ def op_git_latexdiff(req):
     git_bin = tools.get("git") or "git"
     env = dict(os.environ)
     env["PATH"] = os.pathsep.join(tool_info["dirs"] + ([env.get("PATH", "")] if env.get("PATH") else []))
+    env["openout_any"] = "p"
+    env["openin_any"] = "p"
+    env["shell_escape"] = "f"
 
     tmp_dir = tempfile.mkdtemp(prefix="lumen-latexdiff-")
     try:
@@ -4123,7 +4694,7 @@ def op_git_latexdiff(req):
                 "--main",
                 main_clean,
                 "--latexopt",
-                "-interaction=nonstopmode",
+                "-interaction=nonstopmode -no-shell-escape",
                 "-o",
                 out_pdf,
             ]
@@ -4245,7 +4816,7 @@ GH_ENDPOINT_RES = [
     re.compile(rf"^repos/{_GH_O}/{_GH_R}/pulls/\d+/(?:comments|reviews|files)(?:\?.*)?$"),
     re.compile(rf"^repos/{_GH_O}/{_GH_R}/pulls/\d+/comments/\d+/replies$"),
     re.compile(rf"^repos/{_GH_O}/{_GH_R}/issues/\d+/comments(?:\?.*)?$"),
-    re.compile(rf"^repos/{_GH_O}/{_GH_R}/contents/[A-Za-z0-9._/%-]+\?ref=[0-9a-f]{{40}}$"),
+    re.compile(rf"^repos/{_GH_O}/{_GH_R}/contents/[A-Za-z0-9._/%~()'!*_-]+\?ref=[0-9a-f]{{40}}$"),
 ]
 
 
@@ -4318,7 +4889,16 @@ def resolve_ssh_alias_py(alias):
 
 
 def validate_remote_name(remote):
-    if not isinstance(remote, str) or not SAFE_REMOTE_RE.match(remote) or remote.startswith("-"):
+    if (
+        not isinstance(remote, str)
+        or not remote
+        or remote in (".", "..")
+        or ".." in remote
+        or remote.startswith(".")
+        or remote.endswith(".lock")
+        or remote.startswith("-")
+        or not SAFE_REMOTE_RE.match(remote)
+    ):
         raise ValueError("invalid_remote_name")
     return remote
 
@@ -4954,7 +5534,7 @@ def op_git_sync(req):
                 subprocess.run([git_bin, "-C", repo_root, "update-ref", "-d", pending_ref], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
             else:
                 cf = subprocess.run(
-                    [git_bin, "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
+                    [git_bin, "-c", "core.quotepath=false", "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
                     cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
                 )
                 conflicts = [ln.strip() for ln in cf.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
@@ -4973,7 +5553,7 @@ def op_git_sync(req):
         conflicts = []
         if res["code"] != 0:
             cf = subprocess.run(
-                [git_bin, "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
+                [git_bin, "-c", "core.quotepath=false", "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
                 cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
             )
             conflicts = [ln.strip() for ln in cf.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
@@ -4987,12 +5567,17 @@ def op_git_sync(req):
                 return {"ok": False, "code": 1, "stderr": "No commits to push yet."}
             filtered_tree = _build_filtered_tree_py(git_bin, repo_root, excluded)
             remote_tip = _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
-            if remote_tip:
-                remote_tree = _resolve_oid_py(git_bin, repo_root, f"{remote_tip}^{{tree}}")
-                if remote_tree and remote_tree == filtered_tree:
-                    subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
-                    subprocess.run([git_bin, "-C", repo_root, "update-ref", local_ref, head_oid], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
-                    return {"ok": True, "code": 0, "ahead": 0, "behind": 0}
+            if not remote_tip:
+                return {
+                    "ok": False,
+                    "code": 1,
+                    "stderr": f"Remote branch {remote}/{target_branch} has not been fetched yet. Fetch or pull from Overleaf before pushing.",
+                }
+            remote_tree = _resolve_oid_py(git_bin, repo_root, f"{remote_tip}^{{tree}}")
+            if remote_tree and remote_tree == filtered_tree:
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                subprocess.run([git_bin, "-C", repo_root, "update-ref", local_ref, head_oid], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                return {"ok": True, "code": 0, "ahead": 0, "behind": 0}
             mp = subprocess.run(
                 [git_bin, "-C", repo_root, "log", "-1", "--format=%B", "HEAD"],
                 cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
@@ -5000,10 +5585,7 @@ def op_git_sync(req):
             cmsg = mp.stdout.decode("utf-8", errors="replace").strip() if mp.returncode == 0 else ""
             if not cmsg:
                 cmsg = "Update from Lumen TeX"
-            ct_args = [git_bin, "-C", repo_root, "commit-tree", filtered_tree]
-            if remote_tip:
-                ct_args.extend(["-p", remote_tip])
-            ct_args.extend(["-m", cmsg])
+            ct_args = [git_bin, "-C", repo_root, "commit-tree", filtered_tree, "-p", remote_tip, "-m", cmsg]
             ctp = subprocess.run(ct_args, cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
             if ctp.returncode != 0:
                 return {"ok": False, "code": ctp.returncode, "stderr": ctp.stderr.decode("utf-8", errors="replace").strip()}
@@ -5051,7 +5633,7 @@ def op_git_merge_state(req):
 
     def _lines(args, timeout=8):
         p = subprocess.run(
-            [git_bin, "-C", repo_root] + args,
+            [git_bin, "-c", "core.quotepath=false", "-C", repo_root] + args,
             cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout
         )
         if p.returncode != 0:
@@ -5189,11 +5771,17 @@ def op_git_resolve_merge(req):
                 return {"ok": False, "stderr": co.stderr.decode("utf-8", errors="replace").strip() or f"checkout --{pick} failed"}
         elif isinstance(item.get("text"), str):
             target = os.path.join(repo_root, *norm.split("/"))
+            cur_anc = repo_root
+            for seg in norm.split("/")[:-1]:
+                cur_anc = os.path.join(cur_anc, seg)
+                if os.path.islink(cur_anc):
+                    raise PathTraversalError("symlink ancestor rejected")
+            if os.path.islink(target):
+                raise PathTraversalError("symlink target rejected")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
             parent_real = os.path.realpath(os.path.dirname(target))
             if not (parent_real == repo_root or parent_real.startswith(repo_root + os.sep)):
                 raise PathTraversalError("escaped repo root")
-            if os.path.islink(target):
-                raise PathTraversalError("symlink target rejected")
             final_path = os.path.join(parent_real, os.path.basename(target))
             tmp_path = f"{final_path}.lumen-merge-{os.getpid()}.tmp"
             with open(tmp_path, "wb") as fh:
@@ -5210,7 +5798,7 @@ def op_git_resolve_merge(req):
             return {"ok": False, "stderr": add_p.stderr.decode("utf-8", errors="replace").strip() or "git add failed"}
 
     rem_p = subprocess.run(
-        [git_bin, "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
+        [git_bin, "-c", "core.quotepath=false", "-C", repo_root, "diff", "--name-only", "--diff-filter=U"],
         cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10
     )
     remaining = [ln.strip() for ln in rem_p.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()] if rem_p.returncode == 0 else []
@@ -5234,7 +5822,7 @@ def op_git_working_changes(req):
     git_bin = probe_tools()["tools"].get("git") or "git"
     repo_root = _resolve_repo_root_py(git_bin, real_ws)
     p = subprocess.run(
-        [git_bin, "-C", repo_root, "status", "--porcelain=v1", "-z", "-uall"],
+        [git_bin, "-c", "core.quotepath=false", "-C", repo_root, "status", "--porcelain=v1", "-z", "-uall"],
         cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
     )
     return {"ok": p.returncode == 0, "entries": _parse_porcelain_status_z(p.stdout) if p.returncode == 0 else []}
@@ -5379,9 +5967,13 @@ def op_git_ignore_write(req):
     text = str(req.get("text") or "")
     if scope == "local":
         info_dir = os.path.join(git_dir, "info")
+        if os.path.islink(git_dir) or os.path.islink(info_dir):
+            return {"ok": False, "stderr": "Refusing to write through symlink git info directory"}
         os.makedirs(info_dir, exist_ok=True)
-        with open(os.path.join(info_dir, "exclude"), "w", encoding="utf-8") as fh:
-            fh.write(text)
+        excl_target = os.path.join(info_dir, "exclude")
+        if os.path.islink(excl_target):
+            return {"ok": False, "stderr": "Refusing to write through symlink info/exclude"}
+        _atomic_write_text(excl_target, text)
         return {"ok": True}
     fname = ".overleafignore" if scope == "overleaf" else ".gitignore"
     target = os.path.join(repo_root, fname)
@@ -5418,6 +6010,41 @@ def op_git_untrack_paths(req):
     return {"ok": p.returncode == 0, "stderr": p.stderr.decode("utf-8", errors="replace").strip()}
 
 
+def _parse_numstat_z(raw_bytes):
+    tokens = raw_bytes.decode("utf-8", errors="replace").split("\x00")
+    rows = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        parts = tok.split("\t", 2)
+        if len(parts) < 3:
+            i += 1
+            continue
+        added_s, deleted_s, path_s = parts[0], parts[1], parts[2]
+        if path_s == "":
+            # Rename record under -M -z: <added>\t<deleted>\t\0<old>\0<new>\0
+            if i + 2 >= len(tokens):
+                break
+            rel = tokens[i + 2]
+            i += 3
+        else:
+            rel = path_s
+            i += 1
+        if not rel:
+            continue
+        is_bin = added_s == "-" or deleted_s == "-"
+        rows.append({
+            "rel": rel,
+            "added": 0 if is_bin else int(added_s),
+            "deleted": 0 if is_bin else int(deleted_s),
+            "binary": is_bin,
+        })
+    return rows
+
+
 def op_git_diff_stat(req):
     ws = req.get("workspaceRoot")
     if not ws or not os.path.isdir(ws):
@@ -5434,31 +6061,16 @@ def op_git_diff_stat(req):
     tail = ["--", file_rel.replace("\\", "/")] if file_rel else []
 
     ns_p = subprocess.run(
-        [git_bin, "-C", real_ws, "diff", "--numstat", "-M", *rev_args, *tail],
+        [git_bin, "-c", "core.quotepath=false", "-C", real_ws, "diff", "--numstat", "-M", "-z", *rev_args, *tail],
         cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30
     )
-    numstat = []
-    for line in ns_p.stdout.decode("utf-8", errors="replace").splitlines():
-        parts = line.split("\t")
-        if len(parts) < 3:
-            continue
-        is_bin = parts[0] == "-" or parts[1] == "-"
-        numstat.append({
-            "rel": parts[-1],
-            "added": 0 if is_bin else int(parts[0]),
-            "deleted": 0 if is_bin else int(parts[1]),
-            "binary": is_bin,
-        })
+    numstat = _parse_numstat_z(ns_p.stdout)
 
     w_p = subprocess.run(
-        [git_bin, "-C", real_ws, "diff", "-w", "--numstat", "-M", *rev_args, *tail],
+        [git_bin, "-c", "core.quotepath=false", "-C", real_ws, "diff", "-w", "--numstat", "-M", "-z", *rev_args, *tail],
         cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30
     )
-    w_map = {}
-    for line in w_p.stdout.decode("utf-8", errors="replace").splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 3 and parts[0] != "-":
-            w_map[parts[-1]] = int(parts[0]) + int(parts[1])
+    w_map = {row["rel"]: row["added"] + row["deleted"] for row in _parse_numstat_z(w_p.stdout) if not row["binary"]}
     eol = []
     for item in numstat:
         if item["binary"]:
@@ -5471,7 +6083,7 @@ def op_git_diff_stat(req):
     out = {"ok": True, "numstat": numstat, "eol": eol}
     if req.get("unified0"):
         u0_p = subprocess.run(
-            [git_bin, "-C", real_ws, "diff", "--no-color", "-U0", *rev_args, *tail],
+            [git_bin, "-c", "core.quotepath=false", "-C", real_ws, "diff", "--no-color", "-U0", *rev_args, *tail],
             cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30
         )
         out["hunks"] = parse_unified_diff(u0_p.stdout.decode("utf-8", errors="replace"))
@@ -5684,6 +6296,8 @@ def _op_review_tree_write_locked(real_ws, writes, deletes, expect):
 
     conflicts = []
     latest_mtime = time.time() * 1000.0
+    resolved_writes = []
+    resolved_deletes = []
 
     for w in writes:
         rel = w["rel"]
@@ -5700,12 +6314,7 @@ def _op_review_tree_write_locked(real_ws, writes, deletes, expect):
                     cur_sha = ""
             if (expected_sha or "") != cur_sha:
                 conflicts.append(rel)
-                continue
-        _atomic_write_text(target, w["text"])
-        try:
-            latest_mtime = max(latest_mtime, os.stat(target).st_mtime * 1000.0)
-        except OSError:
-            pass
+        resolved_writes.append((target, w["text"]))
 
     for rel in deletes:
         _assert_no_symlink_review_segments(real_ws, rel)
@@ -5721,14 +6330,26 @@ def _op_review_tree_write_locked(real_ws, writes, deletes, expect):
                     cur_sha = ""
             if (expected_sha or "") != cur_sha:
                 conflicts.append(rel)
-                continue
+        resolved_deletes.append(target)
+
+    if conflicts:
+        return {"ok": False, "mtimeMs": latest_mtime, "conflicts": conflicts}
+
+    for target, text in resolved_writes:
+        _atomic_write_text(target, text)
+        try:
+            latest_mtime = max(latest_mtime, os.stat(target).st_mtime * 1000.0)
+        except OSError:
+            pass
+
+    for target in resolved_deletes:
         try:
             if os.path.isfile(target):
                 os.unlink(target)
         except OSError:
             pass
 
-    return {"ok": len(conflicts) == 0, "mtimeMs": latest_mtime, "conflicts": conflicts}
+    return {"ok": True, "mtimeMs": latest_mtime, "conflicts": []}
 
 
 def _safe_review_id_py(raw_id):
@@ -5813,6 +6434,22 @@ def op_review_migrate(req):
         return {"ok": False, "error": "workspace_not_found"}
     real_ws = os.path.realpath(ws)
     dry_run = bool(req.get("dryRun", False))
+    ws_lock_key = hashlib.sha256(real_ws.encode("utf-8")).hexdigest()[:16]
+    review_lock_path = os.path.expanduser(f"~/.cache/lumen-tex/remote-locks/review-{ws_lock_key}.lock")
+    os.makedirs(os.path.dirname(review_lock_path), exist_ok=True)
+    lock_fd = os.open(review_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _op_review_migrate_locked(real_ws, dry_run)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def _op_review_migrate_locked(real_ws, dry_run):
     legacy_path = os.path.join(real_ws, ".lumen-review.json")
     rev_dir = os.path.join(real_ws, ".lumen-review")
 
@@ -6265,8 +6902,142 @@ def op_agent_suggestions_consume(req):
     return {"ok": True, "consumed": consumed}
 
 
+def op_git_init(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "stderr": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    chk = subprocess.run(
+        [git_bin, "-C", real_ws, "rev-parse", "--is-inside-work-tree"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    if chk.returncode == 0 and chk.stdout.decode("utf-8", errors="replace").strip() == "true":
+        return {"ok": True}
+    res = subprocess.run(
+        [git_bin, "init", "-b", "main"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10
+    )
+    if res.returncode != 0:
+        res = subprocess.run(
+            [git_bin, "init"],
+            cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10
+        )
+        if res.returncode == 0:
+            subprocess.run(
+                [git_bin, "-C", real_ws, "symbolic-ref", "HEAD", "refs/heads/main"],
+                cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+            )
+    stderr = redact(res.stderr.decode("utf-8", errors="replace").strip()) if res.stderr else ""
+    return {"ok": res.returncode == 0, **({"stderr": stderr} if stderr else {})}
+
+
+def op_git_remote_set(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "stderr": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    remote = validate_remote_name(req.get("remote") or req.get("name"))
+    raw_url = str(req.get("url") or req.get("remoteUrl") or req.get("urlOrId") or "").strip()
+    if not raw_url or raw_url.startswith("-") or "\x00" in raw_url or re.search(r"\s", raw_url):
+        raise ValueError("invalid_remote_url")
+    if re.fullmatch(r"[0-9a-f]{24}", raw_url, re.I):
+        clean_url = f"https://git.overleaf.com/{raw_url.lower()}"
+    else:
+        if not raw_url.lower().startswith("https://") or "@" in raw_url:
+            raise ValueError("invalid_remote_url")
+        parsed = urlparse(raw_url)
+        if parsed.scheme.lower() != "https" or parsed.username or parsed.password or not parsed.hostname:
+            raise ValueError("invalid_remote_url")
+        host = parsed.hostname.lower()
+        if host in ("www.overleaf.com", "overleaf.com"):
+            m = re.match(r"^/project/([0-9a-f]{24})(?:/.*)?$", parsed.path or "", re.I)
+            clean_url = f"https://git.overleaf.com/{m.group(1).lower()}" if m else raw_url
+        elif host == "git.overleaf.com":
+            m = re.match(r"^/([0-9a-f]{24})(?:\.git)?/?$", parsed.path or "", re.I)
+            clean_url = f"https://git.overleaf.com/{m.group(1).lower()}" if m else raw_url
+        else:
+            clean_url = raw_url
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    chk = subprocess.run(
+        [git_bin, "-C", real_ws, "rev-parse", "--is-inside-work-tree"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    )
+    if chk.returncode != 0 or chk.stdout.decode("utf-8", errors="replace").strip() != "true":
+        return {"ok": False, "stderr": "Not a Git repository."}
+    repo_root = _resolve_repo_root_py(git_bin, real_ws)
+    list_p = subprocess.run(
+        [git_bin, "-C", repo_root, "remote"],
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5
+    )
+    if list_p.returncode != 0:
+        return {"ok": False, "remoteUrl": clean_url, "stderr": redact(list_p.stderr.decode("utf-8", errors="replace").strip())}
+    existing = [ln.strip() for ln in list_p.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    sub_cmd = "set-url" if remote in existing else "add"
+    res = subprocess.run(
+        [git_bin, "-C", repo_root, "remote", sub_cmd, "--", remote, clean_url],
+        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8
+    )
+    return {
+        "ok": res.returncode == 0,
+        "remoteUrl": clean_url,
+        **({"stderr": redact(res.stderr.decode("utf-8", errors="replace").strip())} if res.stderr else {}),
+    }
+
+
+def op_read_out_bbl(req):
+    ws = req.get("workspaceRoot")
+    main_tex_rel = req.get("mainTexRel") or req.get("rootRel")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    main_path = resolve_contained(real_ws, main_tex_rel, allow_empty=False, allow_missing=True)
+    main_dir = os.path.dirname(main_path)
+    main_base = os.path.splitext(os.path.basename(main_path))[0]
+    main_dir_rel = posixpath.normpath(os.path.relpath(main_dir, real_ws).replace(os.sep, "/"))
+    host_key = str(req.get("hostKey") or "ssh")
+    build_key_src = f"{host_key}\x00{real_ws}/{posixpath.normpath(main_tex_rel.replace(os.sep, '/'))}"
+    build_hash = hashlib.sha256(build_key_src.encode("utf-8")).hexdigest()[:16]
+    cache_base = os.path.expanduser(f"~/.cache/lumen-tex/remote-builds/{build_hash}")
+    default_out = os.path.join(cache_base, "out")
+    out_dir_rel = req.get("outDirRel")
+    if out_dir_rel is not None:
+        out_dir = _resolve_out_dir_from_rel(real_ws, main_dir_rel, out_dir_rel, default_out)
+    elif isinstance(req.get("outDir"), str) and req.get("outDir").strip():
+        raw_out = req.get("outDir").strip()
+        if raw_out.startswith("/") or raw_out.startswith("~"):
+            exp_out = os.path.realpath(os.path.expanduser(raw_out))
+            cache_builds_root = os.path.realpath(os.path.expanduser("~/.cache/lumen-tex/remote-builds"))
+            if is_contained_dir_entry(cache_builds_root, exp_out) or is_contained_dir_entry(real_ws, exp_out):
+                out_dir = exp_out
+            else:
+                raise PathTraversalError("path_traversal_rejected")
+        else:
+            out_dir = _resolve_out_dir_from_rel(real_ws, main_dir_rel, raw_out, default_out)
+    else:
+        out_dir = default_out
+    bbl_path = os.path.join(out_dir, f"{main_base}.bbl")
+    if not os.path.isfile(bbl_path) or os.path.islink(bbl_path):
+        return {"ok": True, "found": False}
+    real_bbl = os.path.realpath(bbl_path)
+    if not inside_dir(real_bbl, os.path.realpath(out_dir)):
+        raise PathTraversalError("path_traversal_rejected")
+    try:
+        st = os.stat(real_bbl)
+        if st.st_size > MAX_TEX_BYTES:
+            return {"ok": False, "error": "file_too_large"}
+        with open(real_bbl, "rb") as f:
+            raw = f.read()
+        if b"\x00" in raw:
+            return {"ok": False, "error": "binary_file_rejected"}
+        return {"ok": True, "found": True, "text": raw.decode("utf-8", errors="replace"), "mtimeMs": st.st_mtime * 1000.0}
+    except OSError:
+        return {"ok": True, "found": False}
+
+
 OPS = {
     "ping": op_ping,
+    "probe_tools": op_ping,
     "locate": op_locate,
     "list_tex": op_list_tex,
     "read_tex": op_read_tex,
@@ -6304,6 +7075,9 @@ OPS = {
     "git_diff_stat": op_git_diff_stat,
     "git_show_file": op_git_show_file,
     "git_fetch_commit": op_git_fetch_commit,
+    "git_init": op_git_init,
+    "git_remote_set": op_git_remote_set,
+    "read_out_bbl": op_read_out_bbl,
     "review_tree_read": op_review_tree_read,
     "review_tree_write": op_review_tree_write,
     "review_migrate": op_review_migrate,

@@ -2143,8 +2143,15 @@ class Renderer {
     const file = name === 'bibliography' ? this.raw(this.readArg(end)).trim() : ''
     let heading = this.hasChapters ? this.terms.bibliography : this.terms.references
     if (opt) heading = keyValues(this.raw(opt)).get('title') ?? heading
+    const filesText = file
+      ? file
+          .split(',')
+          .map((f) => (f.trim().endsWith('.bib') ? f.trim() : f.trim() + '.bib'))
+          .join(', ')
+      : ''
+    const sentinel = 'LUMEN_BIB_FILES_SENTINEL'
     const note = file
-      ? uiText('bibEntriesFrom', { files: `<code>${esc(file.split(',').map((f) => (f.trim().endsWith('.bib') ? f.trim() : f.trim() + '.bib')).join(', '))}</code>` })
+      ? esc(uiText('bibEntriesFrom', { files: sentinel })).replace(sentinel, `<code>${esc(filesText)}</code>`)
       : esc(uiText('bibEntries'))
     this.block(
       sink,

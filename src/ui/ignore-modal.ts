@@ -1,6 +1,8 @@
 // Clean Ignore Manager dialog: Shared (.gitignore), Local only (.git/info/exclude), and Overleaf only (.overleafignore).
+import { uiText } from '../i18n/index'
 import { IGNORE_PRESETS, type IgnoreScope } from '../ignore-rules'
 import type { CollabStatus, IgnoreManagerState } from '../protocol'
+import { mountDialogFocusTrap } from './dialog-trap'
 import { createIcon } from './icons'
 
 export interface IgnoreModalOptions {
@@ -23,6 +25,7 @@ export interface IgnoreModalController {
   open(opts?: { initialScope?: IgnoreScope; addPattern?: string }): Promise<void>
   close(): void
   isOpen(): boolean
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -57,20 +60,20 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
   dialog.className = 'lt-wizard-dialog lt-ignore-dialog'
   dialog.setAttribute('role', 'dialog')
   dialog.setAttribute('aria-modal', 'true')
-  dialog.setAttribute('aria-label', 'Ignore Rules')
+  dialog.setAttribute('aria-label', uiText('ignoreModalTitle'))
 
   const header = document.createElement('div')
   header.className = 'lt-drawer-header'
   const titleEl = document.createElement('span')
   titleEl.className = 'lt-drawer-title'
-  titleEl.textContent = 'Ignore Rules (.gitignore / Overleaf)'
+  titleEl.textContent = uiText('ignoreModalTitle')
   const spacer = document.createElement('span')
   spacer.className = 'lt-spacer'
   const closeBtn = document.createElement('button')
   closeBtn.type = 'button'
   closeBtn.className = 'lt-icon-btn'
-  closeBtn.setAttribute('aria-label', 'Close Ignore Rules dialog')
-  closeBtn.title = 'Close'
+  closeBtn.setAttribute('aria-label', uiText('closeNamed', { name: uiText('ignoreModalTitle') }))
+  closeBtn.title = uiText('closeLabel')
   closeBtn.append(createIcon('close'))
   closeBtn.addEventListener('click', () => close())
   header.append(titleEl, spacer, closeBtn)
@@ -93,6 +96,7 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
   let state: IgnoreManagerState | null = null
   let activeScope: IgnoreScope = 'gitignore'
   let searchQuery = ''
+  let focusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
   const draftPresets: Record<IgnoreScope, Set<string>> = {
     gitignore: new Set(),
     local: new Set(),
@@ -148,7 +152,7 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
     if (!state) {
       const loading = document.createElement('div')
       loading.className = 'lt-muted'
-      loading.textContent = 'Loading ignore rules…'
+      loading.textContent = uiText('ignoreLoading')
       body.append(loading)
       return
     }
@@ -156,12 +160,12 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
     if (!state.isGitRepo) {
       const msg = document.createElement('div')
       msg.className = 'lt-merge-callout'
-      msg.textContent = 'Initialize a Git repository in this project folder to manage ignore rules.'
+      msg.textContent = uiText('ignoreInitGitPrompt')
       body.append(msg)
       const okBtn = document.createElement('button')
       okBtn.type = 'button'
       okBtn.className = 'lt-btn lt-btn-sm'
-      okBtn.textContent = 'Close'
+      okBtn.textContent = uiText('closeLabel')
       okBtn.addEventListener('click', () => close())
       footer.append(okBtn)
       return
@@ -206,7 +210,7 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
       const untrackBtn = document.createElement('button')
       untrackBtn.type = 'button'
       untrackBtn.className = 'lt-btn lt-btn-sm'
-      untrackBtn.textContent = 'Stop tracking in Git (keep files on disk)'
+      untrackBtn.textContent = uiText('ignoreUntrackBtn')
       untrackBtn.disabled = busy
       untrackBtn.addEventListener('click', () => void handleUntrack(scopeState.stillTrackedFiles))
       warn.append(wTitle, wDesc, untrackBtn)
@@ -222,7 +226,7 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
     // 1. Classic Presets
     const presetHdr = document.createElement('div')
     presetHdr.className = 'lt-collab-sec-title'
-    presetHdr.textContent = 'Classic Presets'
+    presetHdr.textContent = uiText('ignorePresetsHeading')
     body.append(presetHdr)
 
     const presetGrid = document.createElement('div')
@@ -254,7 +258,7 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
       if (preset.recommendedFor.includes(activeScope)) {
         const rec = document.createElement('span')
         rec.className = 'lt-badge lt-badge-accent'
-        rec.textContent = 'Recommended'
+        rec.textContent = uiText('ignoreRecommended')
         topRow.append(rec)
       }
       const descEl = document.createElement('div')
@@ -271,11 +275,11 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
     pickerHdrRow.className = 'lt-row-between'
     const pickerHdr = document.createElement('div')
     pickerHdr.className = 'lt-collab-sec-title'
-    pickerHdr.textContent = 'Pick specific files or folders'
+    pickerHdr.textContent = uiText('ignorePickerHeading')
     const filterInput = document.createElement('input')
     filterInput.type = 'text'
     filterInput.className = 'lt-input lt-ignore-filter'
-    filterInput.placeholder = 'Filter files…'
+    filterInput.placeholder = uiText('filterFilesPlaceholder')
     filterInput.value = searchQuery
     filterInput.addEventListener('input', () => {
       searchQuery = filterInput.value
@@ -298,7 +302,7 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
       if (filtered.length === 0) {
         const empty = document.createElement('div')
         empty.className = 'lt-muted lt-ignore-empty'
-        empty.textContent = q ? 'No matching files or folders.' : 'No project files found.'
+        empty.textContent = q ? uiText('noFilesMatchFilter') : uiText('noProjectFiles')
         fileListEl.append(empty)
         return
       }
@@ -324,18 +328,18 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
         if (entry.isDir) {
           const b = document.createElement('span')
           b.className = 'lt-badge'
-          b.textContent = 'folder'
+          b.textContent = uiText('ignoreBadgeFolder')
           tags.append(b)
         }
         if (entry.uncommitted) {
           const b = document.createElement('span')
           b.className = 'lt-badge lt-badge-warning'
-          b.textContent = 'modified'
+          b.textContent = uiText('ignoreBadgeModified')
           tags.append(b)
         } else if (entry.tracked) {
           const b = document.createElement('span')
           b.className = 'lt-badge lt-badge-muted'
-          b.textContent = 'tracked'
+          b.textContent = uiText('ignoreBadgeTracked')
           tags.append(b)
         }
 
@@ -358,7 +362,7 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
       const empty = document.createElement('span')
       empty.className = 'lt-muted'
       empty.style.fontSize = '12px'
-      empty.textContent = 'No custom file rules yet.'
+      empty.textContent = uiText('ignoreNoCustomRules')
       chipWrap.append(empty)
     } else {
       for (const rule of draftCustom[activeScope]) {
@@ -387,11 +391,11 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
     const customInput = document.createElement('input')
     customInput.type = 'text'
     customInput.className = 'lt-input'
-    customInput.placeholder = 'Add custom pattern (e.g. drafts/, *.bak, notes.md)'
+    customInput.placeholder = uiText('ignoreCustomPlaceholder')
     const addBtn = document.createElement('button')
     addBtn.type = 'button'
     addBtn.className = 'lt-btn lt-btn-sm'
-    addBtn.textContent = 'Add'
+    addBtn.textContent = uiText('ignoreAddBtn')
     const commitAdd = () => {
       const val = customInput.value.trim()
       if (!val || val.startsWith('#')) return
@@ -416,7 +420,7 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
     const cancelBtn = document.createElement('button')
     cancelBtn.type = 'button'
     cancelBtn.className = 'lt-btn lt-btn-sm'
-    cancelBtn.textContent = 'Close'
+    cancelBtn.textContent = uiText('closeLabel')
     cancelBtn.disabled = busy
     cancelBtn.addEventListener('click', () => close())
 
@@ -502,6 +506,13 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
     setStatus(null)
     state = null
     render()
+    focusTrap?.destroy()
+    focusTrap = mountDialogFocusTrap(dialog, {
+      onClose: () => {
+        if (!busy) close()
+      }
+    })
+    requestAnimationFrame(() => focusTrap?.focusInitial())
 
     try {
       const loaded = await options.onLoadState()
@@ -525,25 +536,29 @@ export function createIgnoreModal(options: IgnoreModalOptions): IgnoreModalContr
     if (!openState) return
     openState = false
     backdrop.hidden = true
+    focusTrap?.destroy()
+    focusTrap = null
   }
 
   backdrop.addEventListener('mousedown', (e) => {
     if (e.target === backdrop && !busy) close()
   })
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (openState && e.key === 'Escape' && !busy) {
-      e.preventDefault()
-      close()
-    }
-  }
-  document.addEventListener('keydown', onKeyDown)
 
   return {
     open,
     close,
     isOpen: () => openState,
+    refreshLocale() {
+      const iTitle = uiText('ignoreModalTitle')
+      dialog.setAttribute('aria-label', iTitle)
+      titleEl.textContent = iTitle
+      closeBtn.setAttribute('aria-label', uiText('closeNamed', { name: iTitle }))
+      closeBtn.title = uiText('closeLabel')
+      if (openState) render()
+    },
     destroy() {
-      document.removeEventListener('keydown', onKeyDown)
+      focusTrap?.destroy()
+      focusTrap = null
       backdrop.remove()
     }
   }

@@ -11,8 +11,10 @@ const MAX_DOCS = 300
 
 const DOCUMENTCLASS = /^[^%\n]*\\documentclass\b/m
 const MAGIC_ROOT = /^\s*%\s*!\s*TEX\s+root\s*=\s*(.+?)\s*$/im
-const MAGIC_PROGRAM = /^\s*%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*(\w+)\s*$/im
-const UNICODE_PACKAGES = /^[^%\n]*\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{[^}]*\b(?:fontspec|unicode-math|polyglossia|xeCJK|luaotfload)\b/m
+const MAGIC_PROGRAM = /^\s*%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*([A-Za-z0-9_.-]+)\s*$/im
+const LUA_PACKAGES = /^[^%\n]*\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{[^}]*\b(?:luaotfload|luacode|luatexja|luatexja-fontspec|luamplib|selnolig)\b/m
+const LUA_COMMANDS = /\\directlua\b|\\luaexec\b|\\begin\s*\{luacode\*?\}/
+const XE_PACKAGES = /^[^%\n]*\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*\{[^}]*\b(?:fontspec|unicode-math|polyglossia|xeCJK)\b/m
 
 async function readHead(file: string, limit = 256 * 1024): Promise<string> {
   const handle = await open(file, 'r')
@@ -81,15 +83,33 @@ export async function resolveRoot(file: string, stopAt?: string): Promise<string
   }
   const magic = MAGIC_ROOT.exec(head)
   if (magic) {
-    const candidate = path.resolve(path.dirname(file), magic[1].trim())
-    const realTarget = await realpath(candidate).catch(() => null)
-    if (realTarget && (!realStopAt || isInside(realStopAt, realTarget))) {
-      try {
-        if ((await stat(realTarget)).isFile()) {
-          return stopAt && isInside(path.resolve(stopAt), candidate) ? candidate : realTarget
+    let targetSpec = magic[1].trim()
+    if (
+      targetSpec.length >= 2 &&
+      ((targetSpec.startsWith('"') && targetSpec.endsWith('"')) ||
+        (targetSpec.startsWith("'") && targetSpec.endsWith("'")))
+    ) {
+      targetSpec = targetSpec.slice(1, -1).trim()
+    }
+    if (targetSpec) {
+      let candidate = path.resolve(path.dirname(file), targetSpec)
+      let realTarget = await realpath(candidate).catch(() => null)
+      if (!realTarget && !/\.tex$/i.test(candidate)) {
+        const texCandidate = `${candidate}.tex`
+        const realTexTarget = await realpath(texCandidate).catch(() => null)
+        if (realTexTarget) {
+          candidate = texCandidate
+          realTarget = realTexTarget
         }
-      } catch {
-        // Fall through
+      }
+      if (realTarget && (!realStopAt || isInside(realStopAt, realTarget))) {
+        try {
+          if ((await stat(realTarget)).isFile()) {
+            return (stopAt ? isInside(path.resolve(stopAt), candidate) : true) ? candidate : realTarget
+          }
+        } catch {
+          // Fall through
+        }
       }
     }
   }
@@ -113,7 +133,7 @@ export async function resolveRoot(file: string, stopAt?: string): Promise<string
       if (!realCandidate || samePath(realCandidate, realFile)) continue
       if (realStopAt && !isInside(realStopAt, realCandidate)) continue
       if (await isMainDocument(realCandidate)) {
-        return stopAt && isInside(path.resolve(stopAt), candidate) ? candidate : realCandidate
+        return (stopAt ? isInside(path.resolve(stopAt), candidate) : true) ? candidate : realCandidate
       }
     }
     if ((realStopAt && samePath(realDir, realStopAt)) || samePath(dir, limit) || path.dirname(dir) === dir) break
@@ -132,11 +152,13 @@ export async function chooseEngine(file: string, setting: string): Promise<'pdfl
   }
   const magic = MAGIC_PROGRAM.exec(text)
   if (magic) {
-    const name = magic[1].toLowerCase()
+    const name = magic[1].toLowerCase().replace(/\.exe$/, '').replace(/-dev$/, '')
     if (name.startsWith('xe')) return 'xelatex'
     if (name.startsWith('lua')) return 'lualatex'
-    if (name.startsWith('pdf')) return 'pdflatex'
+    if (name.startsWith('pdf') || name === 'latex') return 'pdflatex'
   }
-  const preamble = text.split(/\\begin\s*\{document\}/)[0]
-  return UNICODE_PACKAGES.test(preamble) ? 'xelatex' : 'pdflatex'
+  const stripped = text.replace(/(^|[^\\])%.*$/gm, '$1')
+  const preamble = stripped.split(/\\begin\s*\{document\}/)[0]
+  if (LUA_PACKAGES.test(preamble) || LUA_COMMANDS.test(stripped)) return 'lualatex'
+  return XE_PACKAGES.test(preamble) ? 'xelatex' : 'pdflatex'
 }

@@ -450,7 +450,7 @@ export async function collabPushPreflight({
   const overleafExclude = isOverleaf ? await computeOverleafExcludedTrackedFiles(backend) : []
   const overleafExcludedSet = new Set(overleafExclude)
 
-  const [counts, uncommitted] = await Promise.all([
+  let [counts, uncommitted] = await Promise.all([
     backend
       .gitSync({
         action: 'counts',
@@ -459,9 +459,46 @@ export async function collabPushPreflight({
         targetBranch: remoteBranch,
         ...(overleafExclude.length > 0 ? { overleafExclude } : {})
       })
-      .catch(() => ({ ok: false, code: -1, ahead: status.sync?.ahead ?? 0, behind: status.sync?.behind ?? 0 })),
+      .catch(() => ({
+        ok: false,
+        code: -1,
+        ahead: status.sync?.ahead ?? 0,
+        behind: status.sync?.behind ?? 0,
+        remoteTipKnown: undefined as boolean | undefined
+      })),
     backend.gitWorkingChanges ? backend.gitWorkingChanges().catch(() => []) : Promise.resolve([])
   ])
+
+  let unfetchedOverleafTipMsg: string | undefined
+  if (isOverleaf && overleafExclude.length > 0 && counts.remoteTipKnown === false) {
+    const token = (await readSecretSafe(orca, SECRET_GIT_TOKEN)) ?? undefined
+    if (token) {
+      const fetchRes = await backend
+        .gitSync({
+          action: 'fetch',
+          remote,
+          branch: localBranch,
+          targetBranch: remoteBranch,
+          overleafExclude,
+          credential: { kind: 'askpass-token', token }
+        })
+        .catch(() => null)
+      if (fetchRes?.ok) {
+        counts = await backend
+          .gitSync({
+            action: 'counts',
+            remote,
+            branch: localBranch,
+            targetBranch: remoteBranch,
+            overleafExclude
+          })
+          .catch(() => counts)
+      }
+    }
+    if (counts.remoteTipKnown === false) {
+      unfetchedOverleafTipMsg = `Remote tip for ${remote}/${remoteBranch} is not fetched yet. Fetch from Overleaf before pushing with .overleafignore.`
+    }
+  }
 
   const commits = counts.ahead ?? 0
   const behind = counts.behind ?? 0
@@ -553,7 +590,11 @@ export async function collabPushPreflight({
     affectedExternalThreads,
     uncommitted,
     ...(overleafExclude.length > 0 ? { overleafExcluded: overleafExclude } : {}),
-    ...(behind > 0 ? { blocked: `Remote is ${behind} commit(s) ahead. Pull first.` } : {})
+    ...(behind > 0
+      ? { blocked: `Remote is ${behind} commit(s) ahead. Pull first.` }
+      : unfetchedOverleafTipMsg
+        ? { blocked: unfetchedOverleafTipMsg }
+        : {})
   }
 
   preflightStore.set(preflightId, {

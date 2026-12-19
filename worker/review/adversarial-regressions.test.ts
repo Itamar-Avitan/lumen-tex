@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { after, test } from 'node:test'
 import { collectAgentSuggestions } from '../agent/suggestions'
 import { LocalTransport, type CompileTransport } from '../transport/index'
+import { DiffJobManager } from './git-diff'
 import { exportLatexReviewMarkup, parseLatexReviewMarkup } from './markup'
 import { migrateV1ToV2 } from './migrate'
 
@@ -14,9 +15,10 @@ const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-adv-reg-'))
 after(() => fs.rm(tmp, { recursive: true, force: true }))
 
 function runHelper<T = Record<string, unknown>>(req: Record<string, unknown>): T {
-  const proc = spawnSync('python3', [helperPath], {
+  const proc = spawnSync('python3', ['-B', helperPath], {
     input: JSON.stringify(req),
-    encoding: 'utf8'
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
   })
   assert.equal(proc.status, 0, proc.stderr)
   return JSON.parse(proc.stdout.trim()) as T
@@ -125,4 +127,72 @@ test('Bug #5: collectAgentSuggestions over SSH transport must consume files via 
   assert.equal(first.suggestions.length, 1)
   const second = await collectAgentSuggestions({ projectDir: ws, transport: pySshTransport })
   assert.equal(second.suggestions.length, 0, 'Consumed SSH suggestion file must not be re-imported on second poll')
+})
+
+test('Milestone 1 Security: git-latexdiff passes -no-shell-escape in --latexopt and sandbox env vars (openout_any=p, openin_any=p, shell_escape=f)', async () => {
+  const repo = path.join(tmp, 'gld-sec-repo')
+  const binDir = path.join(tmp, 'gld-sec-bin')
+  const captureJson = path.join(tmp, 'gld-sec-capture.json')
+  await fs.mkdir(repo, { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+
+  execFileSync('git', ['init', repo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'a@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Alice'])
+  await fs.writeFile(path.join(repo, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nv1\n\\end{document}\n')
+  execFileSync('git', ['-C', repo, 'add', 'main.tex'])
+  execFileSync('git', ['-C', repo, 'commit', '-m', 'v1'])
+  await fs.writeFile(path.join(repo, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nv2\n\\end{document}\n')
+  execFileSync('git', ['-C', repo, 'commit', '-am', 'v2'])
+
+  const fakeGld = path.join(binDir, 'git-latexdiff')
+  await fs.writeFile(
+    fakeGld,
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.writeFileSync(${JSON.stringify(captureJson)}, JSON.stringify({
+  args,
+  env: {
+    openout_any: process.env.openout_any,
+    openin_any: process.env.openin_any,
+    shell_escape: process.env.shell_escape
+  }
+}));
+const oIdx = args.indexOf('-o');
+if (oIdx !== -1 && args[oIdx + 1]) {
+  fs.writeFileSync(args[oIdx + 1], '%PDF-1.4\\n%mock-diff\\n');
+}
+`,
+    { mode: 0o755 }
+  )
+
+  const mgr = new DiffJobManager()
+  const { jobId } = mgr.start({
+    projectDir: repo,
+    mainFile: path.join(repo, 'main.tex'),
+    engine: 'pdflatex',
+    transport: new LocalTransport(),
+    baseRev: 'HEAD~1',
+    targetRev: 'HEAD',
+    overlays: new Map(),
+    extraTexBinDir: binDir
+  })
+
+  let status: { status: string; message?: string } = { status: 'running' }
+  for (let i = 0; i < 20 && status.status === 'running'; i += 1) {
+    status = await mgr.poll(jobId)
+  }
+  assert.equal(status.status, 'ready', status.message)
+
+  const captured = JSON.parse(await fs.readFile(captureJson, 'utf8')) as {
+    args: string[]
+    env: Record<string, string>
+  }
+  const optIdx = captured.args.indexOf('--latexopt')
+  assert.notEqual(optIdx, -1)
+  assert.match(captured.args[optIdx + 1] ?? '', /-no-shell-escape/)
+  assert.equal(captured.env.openout_any, 'p')
+  assert.equal(captured.env.openin_any, 'p')
+  assert.equal(captured.env.shell_escape, 'f')
 })

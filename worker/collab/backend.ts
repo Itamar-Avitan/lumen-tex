@@ -8,7 +8,7 @@ import type { GitDiffFile, IgnoreScope, MergeConflictFile, UncommittedFileEntry 
 import { parseUnifiedDiff, validateGitRev } from '../review/git-diff'
 import { isInside, relativeSegments } from '../tex/paths'
 import { detectTools } from '../tex/tools'
-import type { CompileTransport, WorkspaceEntry } from '../transport/index'
+import type { CompileTransport, HelperOp, WorkspaceEntry } from '../transport/index'
 import { withAskpass } from './askpass'
 import { extractSshAliasCandidate, redactUrl, resolveSshAlias } from './classify'
 import { redact, withRegisteredSecret } from './redact'
@@ -91,6 +91,7 @@ export interface GitSyncResult {
   code: number
   ahead?: number
   behind?: number
+  remoteTipKnown?: boolean
   conflicts?: string[]
   stderr?: string
 }
@@ -160,6 +161,8 @@ export interface CollabBackend {
   gitInfoExclude(action: 'add' | 'remove'): Promise<{ ok: boolean; path?: string }>
   gitCommitPaths(message: string): Promise<{ ok: boolean; commit?: string; stderr?: string }>
   gitSetRemoteUrl?(remote: string, cleanUrl: string): Promise<{ ok: boolean; stderr?: string }>
+  gitInit?(): Promise<{ ok: boolean; stderr?: string }>
+  gitAddOrSetRemote?(remote: string, urlOrId: string): Promise<{ ok: boolean; remoteUrl?: string; stderr?: string }>
   readReviewTree(opts?: { maxFiles?: number; maxBytes?: number }): Promise<ReviewTreeReadResult>
   writeReviewTree(params: {
     writes: Array<{ rel: string; text: string }>
@@ -191,10 +194,65 @@ async function getLocalGitBin(): Promise<string> {
 }
 
 export function validateRemoteName(remote: unknown): string {
-  if (typeof remote !== 'string' || !SAFE_REMOTE_RE.test(remote) || remote.startsWith('-')) {
+  if (
+    typeof remote !== 'string' ||
+    !SAFE_REMOTE_RE.test(remote) ||
+    remote === '.' ||
+    remote === '..' ||
+    remote.includes('..') ||
+    remote.startsWith('.') ||
+    remote.endsWith('.lock') ||
+    remote.startsWith('-')
+  ) {
     throw Object.assign(new Error('invalid_params: invalid git remote name'), { code: 'invalid_params' })
   }
   return remote
+}
+
+export function normalizeRemoteUrlOrOverleafId(urlOrId: unknown): string {
+  if (typeof urlOrId !== 'string') {
+    throw Object.assign(new Error('invalid_params: remote URL or Overleaf project ID is required'), {
+      code: 'invalid_params'
+    })
+  }
+  const trimmed = urlOrId.trim()
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw Object.assign(new Error('invalid_params: remote URL must not contain whitespace or control characters'), {
+      code: 'invalid_params'
+    })
+  }
+  if (/^[0-9a-f]{24}$/i.test(trimmed)) {
+    return `https://git.overleaf.com/${trimmed.toLowerCase()}`
+  }
+  if (!/^https:\/\//i.test(trimmed)) {
+    throw Object.assign(new Error('invalid_params: only https:// remote URLs or 24-char Overleaf IDs are allowed'), {
+      code: 'invalid_params'
+    })
+  }
+  if (trimmed.includes('@')) {
+    throw Object.assign(new Error('invalid_params: remote URL must not contain embedded credentials (@)'), {
+      code: 'invalid_params'
+    })
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw Object.assign(new Error('invalid_params: malformed https:// remote URL'), { code: 'invalid_params' })
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !parsed.hostname) {
+    throw Object.assign(new Error('invalid_params: invalid https:// remote URL'), { code: 'invalid_params' })
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (host === 'www.overleaf.com' || host === 'overleaf.com') {
+    const m = /^\/project\/([0-9a-f]{24})(?:\/.*)?$/i.exec(parsed.pathname)
+    if (m) return `https://git.overleaf.com/${m[1].toLowerCase()}`
+  }
+  if (host === 'git.overleaf.com') {
+    const m = /^\/([0-9a-f]{24})(?:\.git)?\/?$/i.exec(parsed.pathname)
+    if (m) return `https://git.overleaf.com/${m[1].toLowerCase()}`
+  }
+  return trimmed
 }
 
 export function validateOid(oid: unknown): string {
@@ -336,6 +394,52 @@ function assertSafeRepoRel(rel: string): string {
   return norm
 }
 
+export function normalizeNumstatRenamePath(rawPath: string): string {
+  if (!rawPath.includes(' => ')) return rawPath
+  const braceM = /^(.*)\{([^{}]*?)\s=>\s([^{}]*?)\}(.*)$/.exec(rawPath)
+  if (braceM) {
+    const [, prefix, _oldPart, newPart, suffix] = braceM
+    const combined = `${prefix}${newPart}${suffix}`.replace(/\/+/g, '/').replace(/^\/+/, '')
+    return combined || rawPath
+  }
+  const idx = rawPath.lastIndexOf(' => ')
+  if (idx !== -1) {
+    return rawPath.slice(idx + 4)
+  }
+  return rawPath
+}
+
+export function parseNumstatZ(raw: string): Array<{ rel: string; added: number; deleted: number; binary: boolean }> {
+  const tokens = raw.split('\0')
+  const out: Array<{ rel: string; added: number; deleted: number; binary: boolean }> = []
+  let i = 0
+  while (i < tokens.length) {
+    const rec = tokens[i]
+    i += 1
+    if (!rec) continue
+    const parts = rec.split('\t')
+    if (parts.length < 3) continue
+    const binary = parts[0] === '-' || parts[1] === '-'
+    let rel = parts.slice(2).join('\t')
+    if (rel === '') {
+      const oldPath = tokens[i] ?? ''
+      const newPath = tokens[i + 1] ?? ''
+      i += 2
+      rel = newPath || oldPath
+    } else {
+      rel = normalizeNumstatRenamePath(rel)
+    }
+    if (!rel) continue
+    out.push({
+      rel,
+      added: binary ? 0 : Number.parseInt(parts[0], 10) || 0,
+      deleted: binary ? 0 : Number.parseInt(parts[1], 10) || 0,
+      binary
+    })
+  }
+  return out
+}
+
 function parsePorcelainStatusZ(buf: Buffer): UncommittedFileEntry[] {
   const text = buf.toString('utf8')
   const tokens = text.split('\0')
@@ -427,7 +531,7 @@ async function countAheadBehindWithMirrorLocal(
   remote: string,
   targetBranch: string,
   excludedPaths?: readonly string[]
-): Promise<{ ahead: number; behind: number }> {
+): Promise<{ ahead: number; behind: number; remoteTipKnown: boolean }> {
   const baseRef = `refs/lumen/overleaf-base/${remote}`
   const localRef = `refs/lumen/overleaf-local/${remote}`
   const baseOid = await resolveGitOidLocal(gitBin, repoRoot, baseRef)
@@ -465,7 +569,7 @@ async function countAheadBehindWithMirrorLocal(
   } catch {
     ahead = 0
   }
-  return { ahead, behind }
+  return { ahead, behind, remoteTipKnown: Boolean(remoteOid) }
 }
 
 async function countAheadBehindLocal(
@@ -473,7 +577,7 @@ async function countAheadBehindLocal(
   realRoot: string,
   remote: string,
   branch: string
-): Promise<{ ahead: number; behind: number }> {
+): Promise<{ ahead: number; behind: number; remoteTipKnown: boolean }> {
   const candidates = [...new Set([`${remote}/${branch}`, `${remote}/HEAD`, `${remote}/main`, `${remote}/master`])]
   for (const ref of candidates) {
     const res = await runArgv(gitBin, ['-C', realRoot, 'rev-list', '--left-right', '--count', `HEAD...${ref}`], {
@@ -485,12 +589,13 @@ async function countAheadBehindLocal(
       if (parts.length >= 2) {
         return {
           ahead: Number.parseInt(parts[0], 10) || 0,
-          behind: Number.parseInt(parts[1], 10) || 0
+          behind: Number.parseInt(parts[1], 10) || 0,
+          remoteTipKnown: true
         }
       }
     }
   }
-  return { ahead: 0, behind: 0 }
+  return { ahead: 0, behind: 0, remoteTipKnown: false }
 }
 
 function sha256Hex(data: string | Buffer): string {
@@ -564,10 +669,15 @@ async function resolveContainedReviewPath(
   return target
 }
 
-async function atomicWriteLocal(target: string, text: string, realRoot?: string): Promise<number> {
+async function atomicWriteLocal(
+  target: string,
+  text: string,
+  realRoot?: string,
+  { maxBytes = MAX_REVIEW_RECORD_BYTES }: { maxBytes?: number } = {}
+): Promise<number> {
   const raw = Buffer.from(text, 'utf8')
-  if (raw.length > MAX_REVIEW_RECORD_BYTES) {
-    throw Object.assign(new Error('too_large: review record exceeds 256 KiB'), { code: 'too_large' })
+  if (raw.length > maxBytes) {
+    throw Object.assign(new Error(`too_large: write exceeds ${maxBytes} bytes`), { code: 'too_large' })
   }
   if (raw.includes(0)) {
     throw Object.assign(new Error('invalid_params: binary data not allowed'), { code: 'invalid_params' })
@@ -647,12 +757,17 @@ export async function withLocalReviewWriteLock<T>(realRoot: string, fn: () => Pr
             // ignore partial/malformed lock JSON
           }
         }
-        const st = at === null ? await fs.stat(lockPath).catch(() => null) : null
+        const st = pid === null || at === null ? await fs.stat(lockPath).catch(() => null) : null
         if (raw === null && st === null && Date.now() < deadline) {
           continue
         }
         const lockAt = at ?? st?.mtimeMs
-        if (pid !== null && typeof lockAt === 'number' && Date.now() - lockAt > REVIEW_LOCK_STALE_MS) {
+        if (pid === null) {
+          if (st && Date.now() - st.mtimeMs > REVIEW_LOCK_STALE_MS) {
+            await fs.unlink(lockPath).catch(() => {})
+            if (Date.now() < deadline) continue
+          }
+        } else if (typeof lockAt === 'number' && Date.now() - lockAt > REVIEW_LOCK_STALE_MS) {
           let dead = false
           try {
             process.kill(pid, 0)
@@ -1049,11 +1164,11 @@ export class LocalCollabBackend implements CollabBackend {
         }
         let conflicts: string[] = []
         if (cp.code !== 0) {
-          const cf = await runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], {
+          const cf = await runArgv(gitBin, ['-C', repoRoot, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', '--diff-filter=U'], {
             cwd: repoRoot,
             timeoutMs: 10_000
           })
-          conflicts = cf.stdout.toString('utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+          conflicts = cf.stdout.toString('utf8').split('\0').filter(Boolean)
           if (conflicts.length === 0) {
             await runArgv(gitBin, ['-C', repoRoot, 'update-ref', '-d', pendingRef], { cwd: repoRoot, timeoutMs: 5000 })
           }
@@ -1117,11 +1232,11 @@ export class LocalCollabBackend implements CollabBackend {
         }
         let conflicts: string[] = []
         if (cp.code !== 0) {
-          const cf = await runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], {
+          const cf = await runArgv(gitBin, ['-C', repoRoot, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', '--diff-filter=U'], {
             cwd: repoRoot,
             timeoutMs: 10_000
           })
-          conflicts = cf.stdout.toString('utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+          conflicts = cf.stdout.toString('utf8').split('\0').filter(Boolean)
           if (conflicts.length === 0) {
             await runArgv(gitBin, ['-C', repoRoot, 'update-ref', '-d', pendingRef], { cwd: repoRoot, timeoutMs: 5000 })
           }
@@ -1137,14 +1252,13 @@ export class LocalCollabBackend implements CollabBackend {
       const res = await runGit(mergeArgs, 45_000)
       let conflicts: string[] = []
       if (res.code !== 0) {
-        const cf = await runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], {
+        const cf = await runArgv(gitBin, ['-C', repoRoot, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', '--diff-filter=U'], {
           cwd: repoRoot,
           timeoutMs: 10_000
         })
         conflicts = cf.stdout
           .toString('utf8')
-          .split(/\r?\n/)
-          .map((s) => s.trim())
+          .split('\0')
           .filter(Boolean)
       }
       const counts = await countAheadBehindLocal(gitBin, repoRoot, remote, targetBranch)
@@ -1158,13 +1272,48 @@ export class LocalCollabBackend implements CollabBackend {
           const headOid = await resolveGitOidLocal(gitBin, repoRoot, 'HEAD')
           if (!headOid) return { ok: false, code: 1, stderr: 'No commits to push yet.' }
           const filteredTree = await buildFilteredTreeLocal(gitBin, repoRoot, excluded)
-          const remoteTip = await resolveGitOidLocal(gitBin, repoRoot, `refs/remotes/${remote}/${targetBranch}`)
+          let remoteTip = await resolveGitOidLocal(gitBin, repoRoot, `refs/remotes/${remote}/${targetBranch}`)
+          if (!remoteTip) {
+            const fetchRes = await runGit(['fetch', '--prune', '--', remote], 30_000)
+            if (fetchRes.code !== 0) {
+              return {
+                ok: false,
+                code: fetchRes.code || 1,
+                stderr: redact(fetchRes.stderr || `Fetch from ${remote} failed before filtered Overleaf push.`, [tok])
+              }
+            }
+            remoteTip = await resolveGitOidLocal(gitBin, repoRoot, `refs/remotes/${remote}/${targetBranch}`)
+            if (!remoteTip) {
+              const lsRes = await runGit(['ls-remote', '--heads', '--', remote], 25_000)
+              if (lsRes.code !== 0 || lsRes.stdout.toString('utf8').trim().length > 0) {
+                return {
+                  ok: false,
+                  code: 1,
+                  stderr: `Remote tip for ${remote}/${targetBranch} is unknown; fetch or pull from ${remote} first.`
+                }
+              }
+            }
+          }
           if (remoteTip) {
             const remoteTree = await resolveGitOidLocal(gitBin, repoRoot, `${remoteTip}^{tree}`)
             if (remoteTree && remoteTree === filteredTree) {
               await runArgv(gitBin, ['-C', repoRoot, 'update-ref', baseRef, remoteTip], { cwd: repoRoot, timeoutMs: 5000 })
               await runArgv(gitBin, ['-C', repoRoot, 'update-ref', localRef, headOid], { cwd: repoRoot, timeoutMs: 5000 })
               return { ok: true, code: 0, ahead: 0, behind: 0 }
+            }
+            if (!mirrorBaseOid) {
+              const ancRes = await runArgv(gitBin, ['-C', repoRoot, 'merge-base', '--is-ancestor', remoteTip, 'HEAD'], {
+                cwd: repoRoot,
+                timeoutMs: 5000
+              })
+              if (ancRes.code !== 0) {
+                return {
+                  ok: false,
+                  code: 1,
+                  behind: 1,
+                  stderr: `Remote ${remote}/${targetBranch} has commits not in your branch. Pull or merge first.`
+                }
+              }
             }
           }
           const msgRes = await runArgv(gitBin, ['-C', repoRoot, 'log', '-1', '--format=%B', 'HEAD'], {
@@ -1211,12 +1360,7 @@ export class LocalCollabBackend implements CollabBackend {
     const remoteRef = `${remote}/${targetBranch}`
     const repoRoot = await resolveLocalRepoRoot(gitBin, realRoot)
 
-    const splitLines = (buf: Buffer) =>
-      buf
-        .toString('utf8')
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean)
+    const splitZ = (buf: Buffer) => buf.toString('utf8').split('\0').filter(Boolean)
 
     const baseOid = await resolveGitOidLocal(gitBin, repoRoot, `refs/lumen/overleaf-base/${remote}`)
     const localBaseOid = await resolveGitOidLocal(gitBin, repoRoot, `refs/lumen/overleaf-local/${remote}`)
@@ -1227,33 +1371,33 @@ export class LocalCollabBackend implements CollabBackend {
       runArgv(gitBin, ['-C', repoRoot, 'rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD'], { cwd: repoRoot, timeoutMs: 5000 }),
       runArgv(
         gitBin,
-        ['-C', repoRoot, 'diff', '--name-only', baseOid && localBaseOid ? `${localBaseOid}..HEAD` : `${remoteRef}...HEAD`],
+        ['-C', repoRoot, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', baseOid && localBaseOid ? `${localBaseOid}..HEAD` : `${remoteRef}...HEAD`],
         { cwd: repoRoot, timeoutMs: 8000 }
       ),
       runArgv(
         gitBin,
-        ['-C', repoRoot, 'diff', '--name-only', baseOid ? `${baseOid}..${remoteRef}` : `HEAD...${remoteRef}`],
+        ['-C', repoRoot, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', baseOid ? `${baseOid}..${remoteRef}` : `HEAD...${remoteRef}`],
         { cwd: repoRoot, timeoutMs: 8000 }
       ),
-      runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only'], { cwd: repoRoot, timeoutMs: 5000 }),
-      runArgv(gitBin, ['-C', repoRoot, 'diff', '--cached', '--name-only'], { cwd: repoRoot, timeoutMs: 5000 }),
-      runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], { cwd: repoRoot, timeoutMs: 5000 })
+      runArgv(gitBin, ['-C', repoRoot, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z'], { cwd: repoRoot, timeoutMs: 5000 }),
+      runArgv(gitBin, ['-C', repoRoot, '-c', 'core.quotepath=false', 'diff', '--cached', '--name-only', '-z'], { cwd: repoRoot, timeoutMs: 5000 }),
+      runArgv(gitBin, ['-C', repoRoot, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', '--diff-filter=U'], { cwd: repoRoot, timeoutMs: 5000 })
     ])
 
     const inMerge = mhRes.code === 0 || cpRes.code === 0
-    const rawLocalFiles = localRes.code === 0 ? splitLines(localRes.stdout) : []
+    const rawLocalFiles = localRes.code === 0 ? splitZ(localRes.stdout) : []
     const localFiles = excludedSet.size > 0 ? rawLocalFiles.filter((f) => !excludedSet.has(f)) : rawLocalFiles
-    const remoteFiles = remoteRes.code === 0 ? splitLines(remoteRes.stdout) : []
+    const remoteFiles = remoteRes.code === 0 ? splitZ(remoteRes.stdout) : []
     const dirtySet = new Set([
-      ...(dirtyUnstagedRes.code === 0 ? splitLines(dirtyUnstagedRes.stdout) : []),
-      ...(dirtyStagedRes.code === 0 ? splitLines(dirtyStagedRes.stdout) : [])
+      ...(dirtyUnstagedRes.code === 0 ? splitZ(dirtyUnstagedRes.stdout) : []),
+      ...(dirtyStagedRes.code === 0 ? splitZ(dirtyStagedRes.stdout) : [])
     ])
     const remoteSet = new Set(remoteFiles)
     const overlappingFiles = localFiles.filter((f) => remoteSet.has(f))
     const dirtyOverlapFiles = [...dirtySet].filter((f) => remoteSet.has(f))
     const dirtyOtherFiles = [...dirtySet].filter((f) => !remoteSet.has(f))
 
-    const conflictRels = unmergedRes.code === 0 ? splitLines(unmergedRes.stdout) : []
+    const conflictRels = unmergedRes.code === 0 ? splitZ(unmergedRes.stdout) : []
     const conflictFiles: MergeConflictFile[] = []
     const MAX_CONFLICT_BYTES = 1024 * 1024
 
@@ -1360,16 +1504,42 @@ export class LocalCollabBackend implements CollabBackend {
           return { ok: false, stderr: co.stderr.trim() || `Failed to checkout --${item.pick} for ${norm}` }
         }
       } else if (typeof item.text === 'string') {
-        const target = path.join(repoRoot, ...norm.split('/'))
-        const parentReal = await fs.realpath(path.dirname(target)).catch(() => null)
+        const segs = norm.split('/')
+        let curDir = repoRoot
+        for (let i = 0; i < segs.length - 1; i += 1) {
+          const nextDir = path.join(curDir, segs[i])
+          const dirSt = await fs.lstat(nextDir).catch((err: NodeJS.ErrnoException) => {
+            if (err?.code === 'ENOENT') return null
+            throw err
+          })
+          if (dirSt !== null) {
+            if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+              throw Object.assign(new Error(`not_permitted: symlink or non-directory in conflict path: ${norm}`), {
+                code: 'not_permitted'
+              })
+            }
+            const nextReal = await fs.realpath(nextDir)
+            if (!isInside(repoRoot, nextReal)) {
+              throw Object.assign(new Error(`not_permitted: path escaped repo root: ${norm}`), { code: 'not_permitted' })
+            }
+            curDir = nextReal
+          } else {
+            curDir = nextDir
+          }
+        }
+        const target = path.join(repoRoot, ...segs)
+        const parentDir = path.dirname(target)
+        await fs.mkdir(parentDir, { recursive: true })
+        const parentReal = await fs.realpath(parentDir).catch(() => null)
         if (!parentReal || !isInside(repoRoot, parentReal)) {
           throw Object.assign(new Error(`not_permitted: path escaped repo root: ${norm}`), { code: 'not_permitted' })
         }
-        const st = await fs.lstat(target).catch(() => null)
+        const leafTarget = path.join(parentReal, segs[segs.length - 1])
+        const st = await fs.lstat(leafTarget).catch(() => null)
         if (st?.isSymbolicLink()) {
           throw Object.assign(new Error(`not_permitted: symlink target not allowed: ${norm}`), { code: 'not_permitted' })
         }
-        await atomicWriteLocal(path.join(parentReal, path.basename(target)), item.text, repoRoot)
+        await atomicWriteLocal(leafTarget, item.text, repoRoot, { maxBytes: 4 * 1024 * 1024 })
       }
       addedPaths.push(norm)
     }
@@ -1384,7 +1554,7 @@ export class LocalCollabBackend implements CollabBackend {
       }
     }
 
-    const remRes = await runArgv(gitBin, ['-C', repoRoot, 'diff', '--name-only', '--diff-filter=U'], {
+    const remRes = await runArgv(gitBin, ['-C', repoRoot, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', '--diff-filter=U'], {
       cwd: repoRoot,
       timeoutMs: 10_000
     })
@@ -1392,8 +1562,7 @@ export class LocalCollabBackend implements CollabBackend {
       remRes.code === 0
         ? remRes.stdout
             .toString('utf8')
-            .split(/\r?\n/)
-            .map((s) => s.trim())
+            .split('\0')
             .filter(Boolean)
         : []
     if (remaining.length > 0) {
@@ -1586,9 +1755,18 @@ export class LocalCollabBackend implements CollabBackend {
     let targetPath: string
     if (params.scope === 'local') {
       const infoDir = path.join(gitDir, 'info')
+      const infoSt = await fs.lstat(infoDir).catch(() => null)
+      if (infoSt && (infoSt.isSymbolicLink() || !infoSt.isDirectory())) {
+        return { ok: false, stderr: 'Refusing to write through symlink .git/info' }
+      }
       await fs.mkdir(infoDir, { recursive: true })
       targetPath = path.join(infoDir, 'exclude')
-      await fs.writeFile(targetPath, params.text, 'utf8')
+      const st = await fs.lstat(targetPath).catch(() => null)
+      if (st?.isSymbolicLink()) {
+        return { ok: false, stderr: 'Refusing to write through symlink .git/info/exclude' }
+      }
+      const realGitDir = await fs.realpath(gitDir).catch(() => gitDir)
+      await atomicWriteLocal(targetPath, params.text, realGitDir, { maxBytes: 1024 * 1024 })
       return { ok: true }
     }
 
@@ -1602,7 +1780,7 @@ export class LocalCollabBackend implements CollabBackend {
       await fs.rm(targetPath, { force: true }).catch(() => undefined)
       return { ok: true }
     }
-    await atomicWriteLocal(targetPath, params.text, repoRoot)
+    await atomicWriteLocal(targetPath, params.text, repoRoot, { maxBytes: 1024 * 1024 })
     return { ok: true }
   }
 
@@ -1644,40 +1822,28 @@ export class LocalCollabBackend implements CollabBackend {
     const tail = safeFile ? ['--', safeFile] : []
 
     const [nsRes, wRes, u0Res] = await Promise.all([
-      runArgv(gitBin, ['-C', realRoot, 'diff', '--numstat', '-M', ...revArgs, ...tail], {
+      runArgv(gitBin, ['-C', realRoot, '-c', 'core.quotepath=false', 'diff', '--numstat', '-M', '-z', ...revArgs, ...tail], {
         cwd: realRoot,
         timeoutMs: 30_000
       }),
-      runArgv(gitBin, ['-C', realRoot, 'diff', '-w', '--numstat', '-M', ...revArgs, ...tail], {
+      runArgv(gitBin, ['-C', realRoot, '-c', 'core.quotepath=false', 'diff', '-w', '--numstat', '-M', '-z', ...revArgs, ...tail], {
         cwd: realRoot,
         timeoutMs: 30_000
       }),
       unified0
-        ? runArgv(gitBin, ['-C', realRoot, 'diff', '--no-color', '-U0', ...revArgs, ...tail], {
+        ? runArgv(gitBin, ['-C', realRoot, '-c', 'core.quotepath=false', 'diff', '--no-color', '-U0', ...revArgs, ...tail], {
             cwd: realRoot,
             timeoutMs: 30_000
           })
         : Promise.resolve(null)
     ])
 
-    const numstat: GitDiffStatResult['numstat'] = []
-    for (const line of nsRes.stdout.toString('utf8').split(/\r?\n/)) {
-      const parts = line.split('\t')
-      if (parts.length < 3) continue
-      const binary = parts[0] === '-' || parts[1] === '-'
-      numstat.push({
-        rel: parts[parts.length - 1],
-        added: binary ? 0 : Number.parseInt(parts[0], 10) || 0,
-        deleted: binary ? 0 : Number.parseInt(parts[1], 10) || 0,
-        binary
-      })
-    }
+    const numstat = parseNumstatZ(nsRes.stdout.toString('utf8'))
 
     const wMap = new Map<string, number>()
-    for (const line of wRes.stdout.toString('utf8').split(/\r?\n/)) {
-      const parts = line.split('\t')
-      if (parts.length >= 3 && parts[0] !== '-') {
-        wMap.set(parts[parts.length - 1], (Number.parseInt(parts[0], 10) || 0) + (Number.parseInt(parts[1], 10) || 0))
+    for (const item of parseNumstatZ(wRes.stdout.toString('utf8'))) {
+      if (!item.binary) {
+        wMap.set(item.rel, item.added + item.deleted)
       }
     }
 
@@ -1851,6 +2017,75 @@ export class LocalCollabBackend implements CollabBackend {
     return { ok: res.code === 0, stderr: redact(res.stderr) }
   }
 
+  async gitInit(): Promise<{ ok: boolean; stderr?: string }> {
+    const gitBin = await getLocalGitBin()
+    const realRoot = await fs.realpath(this.projectDir)
+    const chk = await runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--is-inside-work-tree'], {
+      cwd: realRoot,
+      timeoutMs: 5000
+    })
+    if (chk.code === 0 && chk.stdout.toString('utf8').trim() === 'true') {
+      return { ok: true }
+    }
+    let res = await runArgv(gitBin, ['init', '-b', 'main'], {
+      cwd: realRoot,
+      timeoutMs: 10_000
+    })
+    if (res.code !== 0) {
+      res = await runArgv(gitBin, ['init'], {
+        cwd: realRoot,
+        timeoutMs: 10_000
+      })
+      if (res.code === 0) {
+        await runArgv(gitBin, ['-C', realRoot, 'symbolic-ref', 'HEAD', 'refs/heads/main'], {
+          cwd: realRoot,
+          timeoutMs: 5000
+        })
+      }
+    }
+    const errText = res.stderr.trim()
+    return {
+      ok: res.code === 0,
+      ...(errText ? { stderr: redact(errText) } : {})
+    }
+  }
+
+  async gitAddOrSetRemote(
+    remote: string,
+    urlOrId: string
+  ): Promise<{ ok: boolean; remoteUrl?: string; stderr?: string }> {
+    const safeRemote = validateRemoteName(remote)
+    const cleanUrl = normalizeRemoteUrlOrOverleafId(urlOrId)
+    const realRoot = await fs.realpath(this.projectDir)
+    const gitBin = await getLocalGitBin()
+    const chk = await runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--is-inside-work-tree'], {
+      cwd: realRoot,
+      timeoutMs: 5000
+    })
+    if (chk.code !== 0 || chk.stdout.toString('utf8').trim() !== 'true') {
+      throw Object.assign(new Error('action_failed: Not a Git repository.'), { code: 'action_failed' })
+    }
+    const listRes = await runArgv(gitBin, ['-C', realRoot, 'remote'], { cwd: realRoot, timeoutMs: 5000 })
+    if (listRes.code !== 0) {
+      return { ok: false, remoteUrl: cleanUrl, stderr: redact(listRes.stderr || 'Failed to list remotes') }
+    }
+    const existing = listRes.stdout
+      .toString('utf8')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const subCmd = existing.includes(safeRemote) ? 'set-url' : 'add'
+    const res = await runArgv(gitBin, ['-C', realRoot, 'remote', subCmd, '--', safeRemote, cleanUrl], {
+      cwd: realRoot,
+      timeoutMs: 8000
+    })
+    return {
+      ok: res.code === 0,
+      remoteUrl: cleanUrl,
+      ...(res.stderr ? { stderr: redact(res.stderr) } : {})
+    }
+  }
+
   async readReviewTree(opts: { maxFiles?: number; maxBytes?: number } = {}): Promise<ReviewTreeReadResult> {
     const realRoot = await fs.realpath(this.projectDir)
     const maxFiles = Math.min(MAX_REVIEW_FILES, opts.maxFiles ?? MAX_REVIEW_FILES)
@@ -1983,6 +2218,9 @@ export class LocalCollabBackend implements CollabBackend {
       const conflicts: string[] = []
       let latestMtime = Date.now()
 
+      const checkedWrites: Array<{ rel: string; text: string }> = []
+      const checkedDeletes: Array<{ rel: string; target: string }> = []
+
       for (const w of writes) {
         const checkTarget = await resolveContainedReviewPath(realRoot, w.rel, { createParents: false })
         if (w.rel in expect) {
@@ -1991,11 +2229,9 @@ export class LocalCollabBackend implements CollabBackend {
           const curSha = curRaw ? sha256Hex(curRaw) : ''
           if (curSha !== expectedSha) {
             conflicts.push(w.rel)
-            continue
           }
         }
-        const writeTarget = await resolveContainedReviewPath(realRoot, w.rel, { createParents: true })
-        latestMtime = Math.max(latestMtime, await atomicWriteLocal(writeTarget, w.text, realRoot))
+        checkedWrites.push(w)
       }
 
       for (const rel of deletes) {
@@ -2006,13 +2242,25 @@ export class LocalCollabBackend implements CollabBackend {
           const curSha = curRaw ? sha256Hex(curRaw) : ''
           if (curSha !== expectedSha) {
             conflicts.push(rel)
-            continue
           }
         }
+        checkedDeletes.push({ rel, target })
+      }
+
+      if (conflicts.length > 0) {
+        return { ok: false, mtimeMs: latestMtime, conflicts }
+      }
+
+      for (const w of checkedWrites) {
+        const writeTarget = await resolveContainedReviewPath(realRoot, w.rel, { createParents: true })
+        latestMtime = Math.max(latestMtime, await atomicWriteLocal(writeTarget, w.text, realRoot))
+      }
+
+      for (const { target } of checkedDeletes) {
         await fs.rm(target, { force: true }).catch(() => {})
       }
 
-      return { ok: conflicts.length === 0, mtimeMs: latestMtime, conflicts }
+      return { ok: true, mtimeMs: latestMtime, conflicts: [] }
     })
   }
 
@@ -2125,6 +2373,32 @@ export class SshCollabBackend implements CollabBackend {
 
   async ghExec(params: GhExecParams): Promise<GhExecResult> {
     return this.exec<GhExecResult>('gh_exec', params as unknown as Record<string, unknown>, 30_000)
+  }
+
+  async gitInit(): Promise<{ ok: boolean; stderr?: string }> {
+    const res = await this.exec<{ ok?: boolean; error?: string; stderr?: string }>('git_init' as HelperOp, {}, 15_000)
+    return {
+      ok: res.ok !== false,
+      ...(res.stderr || res.error ? { stderr: redact(res.stderr || res.error || '') } : {})
+    }
+  }
+
+  async gitAddOrSetRemote(
+    remote: string,
+    urlOrId: string
+  ): Promise<{ ok: boolean; remoteUrl?: string; stderr?: string }> {
+    const safeRemote = validateRemoteName(remote)
+    const cleanUrl = normalizeRemoteUrlOrOverleafId(urlOrId)
+    const res = await this.exec<{ ok?: boolean; remoteUrl?: string; error?: string; stderr?: string }>(
+      'git_remote_set',
+      { remote: safeRemote, url: cleanUrl },
+      15_000
+    )
+    return {
+      ok: res.ok !== false,
+      remoteUrl: res.remoteUrl ?? cleanUrl,
+      ...(res.stderr || res.error ? { stderr: redact(res.stderr || res.error || '') } : {})
+    }
   }
 }
 

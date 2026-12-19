@@ -218,11 +218,31 @@ interface ProbeCacheEntry {
   checkedAt: number
 }
 
+const MAX_COLLAB_CACHE_ENTRIES = 256
 const probeCache = new Map<string, ProbeCacheEntry>()
 const lastEmittedHash = new Map<string, string>()
 
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const val = map.get(key)
+  if (val !== undefined) {
+    map.delete(key)
+    map.set(key, val)
+  }
+  return val
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, val: V, max = MAX_COLLAB_CACHE_ENTRIES): void {
+  if (map.has(key)) map.delete(key)
+  map.set(key, val)
+  while (map.size > max) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
 export function getCachedProbe(hostKey: string, projectDir: string): CollabProbe | null {
-  return probeCache.get(`${hostKey}:${projectDir}`)?.probe ?? null
+  return lruGet(probeCache, `${hostKey}:${projectDir}`)?.probe ?? null
 }
 
 export function invalidateCollabCache(hostKey: string, projectDir: string): void {
@@ -313,7 +333,7 @@ export async function detectCollabStatus({
     backend.probe()
   ])
 
-  const cached = !refresh ? probeCache.get(cacheKey) : undefined
+  const cached = !refresh ? lruGet(probeCache, cacheKey) : undefined
   if (
     cached &&
     cached.gitConfigMtimeMs === probe.gitConfigMtimeMs &&
@@ -594,7 +614,7 @@ export async function detectCollabStatus({
     checkedAt: Date.now()
   }
 
-  probeCache.set(cacheKey, {
+  lruSet(probeCache, cacheKey, {
     probe,
     status,
     gitConfigMtimeMs: probe.gitConfigMtimeMs,
@@ -604,8 +624,8 @@ export async function detectCollabStatus({
 
   if (emit) {
     const h = statusHash(status)
-    if (lastEmittedHash.get(cacheKey) !== h) {
-      lastEmittedHash.set(cacheKey, h)
+    if (lruGet(lastEmittedHash, cacheKey) !== h) {
+      lruSet(lastEmittedHash, cacheKey, h)
       try {
         orca.panels.post('collab.changed', status)
       } catch {

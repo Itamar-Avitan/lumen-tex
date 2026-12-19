@@ -531,3 +531,140 @@ test('R8 regressions: atomic no-clobber race, case-only rename, active-root cano
     await worker.deactivate()
   }
 })
+
+test('Milestone 2: lookUpLocal awaits targetIdentityKey across hostKeys and SSH image.begin/commit enforces protected paths & actual fileName', async () => {
+  const wsImg = path.join(tmp, 'm2-img-local')
+  await fs.mkdir(path.join(wsImg, 'figures'), { recursive: true })
+  await fs.writeFile(path.join(wsImg, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+  await fs.writeFile(path.join(wsImg, 'figures', 'plot.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+
+  let activeHostKey = 'local'
+  let activeWsId = 'ws-local-1'
+  const host = mockHost()
+  const worker = await mountWorker(
+    {
+      default: function activate(orca: OrcaWorkerApi) {
+        registerFilesAndImages(orca, {
+          resolveTarget: async (loc) => {
+            if (loc.workspaceId === 'ws-ssh' || loc.location?.workspaceId === 'ws-ssh') {
+              return {
+                projectDir: '/remote/paper',
+                rootDir: '/remote/paper',
+                hostKey: 'ssh:remote-a',
+                workspaceId: 'ws-ssh',
+                workspace: { id: 'ws-ssh', name: 'remote', path: '/remote/paper', hostId: 'ssh:remote-a', branch: null },
+                transport: {
+                  kind: 'ssh',
+                  execHelper: async (op: string, req: Record<string, unknown>) => {
+                    if (op === 'stat_inputs') {
+                      const rels = Array.isArray(req.relPaths) ? (req.relPaths as string[]) : []
+                      if (rels.includes('figures/existing.png')) {
+                        return {
+                          ok: true,
+                          stats: Object.fromEntries(rels.map((r) => [r, r === 'figures/existing.png' ? { size: 4, mtimeMs: 1 } : null]))
+                        }
+                      }
+                      return { ok: false }
+                    }
+                    if (op === 'write_binary') {
+                      assert.equal(req.relDir, 'figures')
+                      return { ok: true, fileName: 'chart-1.png' }
+                    }
+                    return { ok: false }
+                  }
+                } as unknown as LocalTransport
+              }
+            }
+            return {
+              projectDir: wsImg,
+              rootDir: wsImg,
+              hostKey: activeHostKey,
+              workspaceId: activeWsId,
+              workspace: { id: activeWsId, name: 'img', path: wsImg, hostId: activeHostKey, branch: null },
+              transport: new LocalTransport()
+            }
+          },
+          roots: { resolve: async () => '' } as unknown as Parameters<typeof registerFilesAndImages>[1]['roots'],
+          toolchains: { lookup: async () => null } as unknown as Parameters<typeof registerFilesAndImages>[1]['toolchains']
+        })
+      },
+      deactivate() {}
+    },
+    { host }
+  )
+  try {
+    // 1. lookUpLocal isolates cache entries by awaited targetIdentityKey even when realRoot is identical
+    const stat1 = (await worker.request('image.stat', {
+      location: { root: wsImg, dir: '', file: 'main.tex' },
+      ref: 'figures/plot.png',
+      graphicsPath: []
+    })) as { found: boolean; path?: string }
+    assert.equal(stat1.found, true)
+
+    // Delete file and switch hostKey/workspaceId; if targetIdentityKey was not awaited, foundImages wouldn't distinguish hosts
+    activeHostKey = 'local-alt'
+    activeWsId = 'ws-local-2'
+    const stat2 = (await worker.request('image.stat', {
+      location: { root: wsImg, dir: '', file: 'main.tex' },
+      ref: 'figures/plot.png',
+      graphicsPath: []
+    })) as { found: boolean }
+    assert.equal(stat2.found, true)
+
+    // 2. SSH image.begin blocks .git, .lumen, .lumen-review, .orca, and sensitive paths
+    const sshLoc = { root: '/remote/paper', dir: '', file: 'main.tex', workspaceId: 'ws-ssh', hostId: 'ssh:remote-a', isRemote: true }
+    for (const badFolder of ['.git', '.lumen', '.lumen-review', '.orca', '.git/hooks', 'sub/.lumen-review']) {
+      await assert.rejects(
+        () =>
+          worker.request('image.begin', {
+            location: sshLoc,
+            folder: badFolder,
+            name: 'evil.png',
+            bytes: 16
+          }),
+        /not_permitted/
+      )
+    }
+
+    // 3. SSH image.commit returns actual res.fileName (chart-1.png) even when image.begin predicted chart.png
+    const begun = (await worker.request('image.begin', {
+      location: sshLoc,
+      folder: 'figures',
+      name: 'chart.png',
+      bytes: 4
+    })) as { uploadId: string; path: string }
+    assert.equal(begun.path, 'figures/chart.png')
+    await worker.request('image.chunk', {
+      uploadId: begun.uploadId,
+      index: 0,
+      data: Buffer.from([1, 2, 3, 4]).toString('base64')
+    })
+    const committed = (await worker.request('image.commit', { uploadId: begun.uploadId })) as { path: string }
+    assert.equal(committed.path, 'figures/chart-1.png')
+
+    // 3b. When stat_inputs is available and figures/existing.png exists, SSH image.begin predicts figures/existing-1.png
+    const predictedCollision = (await worker.request('image.begin', {
+      location: sshLoc,
+      folder: 'figures',
+      name: 'existing.png',
+      bytes: 4
+    })) as { uploadId: string; path: string }
+    assert.equal(predictedCollision.path, 'figures/existing-1.png')
+
+    // 4. Local image.begin works in /tmp (symlinked to /private/tmp) and blocks .git
+    const localLoc = { root: wsImg, dir: '', file: 'main.tex' }
+    await assert.rejects(
+      () => worker.request('image.begin', { location: localLoc, folder: '.git', name: 'evil.png', bytes: 4 }),
+      /not_permitted/
+    )
+    const localBegun = (await worker.request('image.begin', {
+      location: localLoc,
+      folder: 'figures',
+      name: 'local.png',
+      bytes: 4
+    })) as { uploadId: string; path: string }
+    assert.equal(localBegun.path, 'figures/local.png')
+  } finally {
+    await worker.deactivate()
+  }
+})

@@ -1,4 +1,5 @@
 // Sync & Merge + Interactive Per-Hunk Conflict Resolver dialog.
+import { uiText } from '../i18n/index'
 import type { CollabStatus, MergeConflictFile, MergePreview, MergeStrategy } from '../protocol'
 import {
   assembleResolvedContent,
@@ -9,6 +10,7 @@ import {
   type ConflictSegment,
   type HunkChoice
 } from './conflict-parser'
+import { mountDialogFocusTrap } from './dialog-trap'
 import { createIcon } from './icons'
 
 export interface MergeModalOptions {
@@ -32,6 +34,7 @@ export interface MergeModalController {
   open(initial?: { preview?: MergePreview; notice?: string }): Promise<void>
   close(): void
   isOpen(): boolean
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -55,20 +58,20 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
   dialog.className = 'lt-wizard-dialog lt-merge-dialog'
   dialog.setAttribute('role', 'dialog')
   dialog.setAttribute('aria-modal', 'true')
-  dialog.setAttribute('aria-label', 'Merge & Resolve Conflicts')
+  dialog.setAttribute('aria-label', uiText('mergeModalTitle'))
 
   const header = document.createElement('div')
   header.className = 'lt-drawer-header'
   const titleEl = document.createElement('span')
   titleEl.className = 'lt-drawer-title'
-  titleEl.textContent = 'Sync & Merge'
+  titleEl.textContent = uiText('mergeModalTitle')
   const spacer = document.createElement('span')
   spacer.className = 'lt-spacer'
   const closeBtn = document.createElement('button')
   closeBtn.type = 'button'
   closeBtn.className = 'lt-icon-btn'
-  closeBtn.setAttribute('aria-label', 'Close Merge dialog')
-  closeBtn.title = 'Close'
+  closeBtn.setAttribute('aria-label', uiText('closeNamed', { name: uiText('mergeModalTitle') }))
+  closeBtn.title = uiText('closeLabel')
   closeBtn.append(createIcon('close'))
   closeBtn.addEventListener('click', () => close())
   header.append(titleEl, spacer, closeBtn)
@@ -93,6 +96,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
   let activeFileRel: string | null = null
   let discardDirtyChecked = true
   const editingHunks = new Set<string>()
+  let focusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
 
   function setStatus(text: string | null, tone: 'idle' | 'running' | 'ready' | 'failed' = 'idle'): void {
     if (!text) {
@@ -151,7 +155,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
       const okBtn = document.createElement('button')
       okBtn.type = 'button'
       okBtn.className = 'lt-btn lt-btn-sm'
-      okBtn.textContent = 'Close'
+      okBtn.textContent = uiText('closeLabel')
       okBtn.addEventListener('click', () => close())
       footer.append(okBtn)
       return
@@ -350,7 +354,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
     const cancelBtn = document.createElement('button')
     cancelBtn.type = 'button'
     cancelBtn.className = 'lt-btn lt-btn-sm'
-    cancelBtn.textContent = 'Cancel'
+    cancelBtn.textContent = uiText('cancel')
     cancelBtn.disabled = busy
     cancelBtn.addEventListener('click', () => close())
     footer.append(cancelBtn)
@@ -366,7 +370,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
     if (fileStates.length === 0) {
       const empty = document.createElement('div')
       empty.className = 'lt-merge-callout'
-      empty.textContent = 'No remaining conflicted files detected. Click "Complete Merge" to finish the merge commit.'
+      empty.textContent = uiText('mergeNoRemainingConflicts')
       body.append(empty)
     } else {
       // File tabs bar
@@ -407,7 +411,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
     const abortBtn = document.createElement('button')
     abortBtn.type = 'button'
     abortBtn.className = 'lt-btn lt-btn-sm lt-danger-btn'
-    abortBtn.textContent = 'Abort Merge'
+    abortBtn.textContent = uiText('mergeAbortBtn')
     abortBtn.disabled = busy
     abortBtn.addEventListener('click', () => void handleAbort())
 
@@ -421,7 +425,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
     const applyBtn = document.createElement('button')
     applyBtn.type = 'button'
     applyBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
-    applyBtn.textContent = 'Apply & Complete Merge'
+    applyBtn.textContent = uiText('mergeApplyCompleteBtn')
     applyBtn.disabled = busy || totalRemaining > 0
     applyBtn.addEventListener('click', () => void handleComplete())
 
@@ -477,7 +481,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
       const pickAllBoth = document.createElement('button')
       pickAllBoth.type = 'button'
       pickAllBoth.className = 'lt-btn lt-btn-sm'
-      pickAllBoth.textContent = 'Keep Both'
+      pickAllBoth.textContent = uiText('mergeKeepBothBtn')
       pickAllBoth.disabled = busy
       pickAllBoth.addEventListener('click', () => {
         for (const h of hunks) st.hunkChoices.set(h.id, 'both')
@@ -542,7 +546,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
           st.hunkChoices.set(hunk.id, 'ours')
           render()
         }),
-        mkBtn('Keep Both', choice === 'both', () => {
+        mkBtn(uiText('mergeKeepBothBtn'), choice === 'both', () => {
           editingHunks.delete(editKey)
           st.hunkChoices.set(hunk.id, 'both')
           render()
@@ -591,7 +595,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
         editWrap.className = 'lt-conflict-edit-wrap'
         const editLbl = document.createElement('div')
         editLbl.className = 'lt-field-label'
-        editLbl.textContent = 'Final resolved text for this section:'
+        editLbl.textContent = uiText('mergeFinalTextLabel')
         const ta = document.createElement('textarea')
         ta.className = 'lt-input lt-conflict-textarea'
         ta.rows = Math.max(3, Math.min(12, ((typeof choice === 'object' ? choice.custom : hunk.theirs) || '').split('\n').length + 1))
@@ -680,7 +684,7 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
       footer.replaceChildren()
       const loading = document.createElement('div')
       loading.className = 'lt-muted'
-      loading.textContent = 'Inspecting branch differences…'
+      loading.textContent = uiText('mergeInspectingDiff')
       body.append(loading)
       return
     }
@@ -703,6 +707,13 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
     fileStates = preview?.conflictFiles ? buildFileStates(preview.conflictFiles) : []
     activeFileRel = fileStates[0]?.file.rel ?? null
     render()
+    focusTrap?.destroy()
+    focusTrap = mountDialogFocusTrap(dialog, {
+      onClose: () => {
+        if (!busy) close()
+      }
+    })
+    requestAnimationFrame(() => focusTrap?.focusInitial())
 
     if (!initial?.preview) {
       try {
@@ -722,25 +733,29 @@ export function createMergeModal(options: MergeModalOptions): MergeModalControll
     if (!openState) return
     openState = false
     backdrop.hidden = true
+    focusTrap?.destroy()
+    focusTrap = null
   }
 
   backdrop.addEventListener('mousedown', (e) => {
     if (e.target === backdrop && !busy) close()
   })
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (openState && e.key === 'Escape' && !busy) {
-      e.preventDefault()
-      close()
-    }
-  }
-  document.addEventListener('keydown', onKeyDown)
 
   return {
     open,
     close,
     isOpen: () => openState,
+    refreshLocale() {
+      const mTitle = uiText('mergeModalTitle')
+      dialog.setAttribute('aria-label', mTitle)
+      if (!preview) titleEl.textContent = mTitle
+      closeBtn.setAttribute('aria-label', uiText('closeNamed', { name: mTitle }))
+      closeBtn.title = uiText('closeLabel')
+      if (openState) render()
+    },
     destroy() {
-      document.removeEventListener('keydown', onKeyDown)
+      focusTrap?.destroy()
+      focusTrap = null
       backdrop.remove()
     }
   }

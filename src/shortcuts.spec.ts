@@ -87,10 +87,19 @@ test('isEditableEventTarget distinguishes external form inputs from CodeMirror e
   assert.equal(isEditableEventTarget(cmContent as unknown as EventTarget), false)
 })
 
-test('updated RC shortcut bindings free Mod-/, Mod-Shift-4, Alt-F8, and Shift-Alt-F8', () => {
-  const cmKeys = new Set(SHORTCUTS.map((s) => s.cmKey.toLowerCase()))
-  const bindings = new Set(SHORTCUTS.map((s) => s.binding.toLowerCase()))
-  for (const forbidden of ['mod-/', 'mod-shift-4', 'alt-f8', 'shift-alt-f8']) {
+test('F8 / Shift-F8 are bound to diagnostics (next-issue / prev-issue) and Alt-F8 / Shift-Alt-F8 to review navigation without key conflicts', () => {
+  const cmKeys = new Set<string>()
+  const bindings = new Set<string>()
+  for (const s of SHORTCUTS) {
+    const ck = s.cmKey.toLowerCase()
+    const bk = s.binding.toLowerCase()
+    assert.equal(cmKeys.has(ck), false, `duplicate cmKey ${s.cmKey}`)
+    assert.equal(bindings.has(bk), false, `duplicate binding ${s.binding}`)
+    cmKeys.add(ck)
+    bindings.add(bk)
+  }
+
+  for (const forbidden of ['mod-/', 'mod-shift-4']) {
     assert.equal(cmKeys.has(forbidden), false, `cmKey ${forbidden} must not exist`)
     assert.equal(bindings.has(forbidden), false, `binding ${forbidden} must not exist`)
   }
@@ -99,10 +108,14 @@ test('updated RC shortcut bindings free Mod-/, Mod-Shift-4, Alt-F8, and Shift-Al
   assert.equal(getShortcut('shortcuts-sheet').cmKey, 'Mod-Shift-/')
   assert.equal(getShortcut('insert-inline-math').binding, 'Mod-Alt-4')
   assert.equal(getShortcut('insert-inline-math').cmKey, 'Mod-Alt-4')
-  assert.equal(getShortcut('next-review-item').binding, 'F8')
-  assert.equal(getShortcut('next-review-item').cmKey, 'F8')
-  assert.equal(getShortcut('prev-review-item').binding, 'Shift-F8')
-  assert.equal(getShortcut('prev-review-item').cmKey, 'Shift-F8')
+  assert.equal(getShortcut('next-issue').binding, 'F8')
+  assert.equal(getShortcut('next-issue').cmKey, 'F8')
+  assert.equal(getShortcut('prev-issue').binding, 'Shift-F8')
+  assert.equal(getShortcut('prev-issue').cmKey, 'Shift-F8')
+  assert.equal(getShortcut('next-review-item').binding, 'Alt-F8')
+  assert.equal(getShortcut('next-review-item').cmKey, 'Alt-F8')
+  assert.equal(getShortcut('prev-review-item').binding, 'Shift-Alt-F8')
+  assert.equal(getShortcut('prev-review-item').cmKey, 'Shift-Alt-F8')
 })
 
 test('matchesShortcut uses e.key when !altKey (AZERTY/Dvorak layout support) and e.code when altKey is true', () => {
@@ -166,11 +179,11 @@ test('matchesShortcut uses e.key when !altKey (AZERTY/Dvorak layout support) and
     false
   )
 
-  // F8 and Shift-F8 review navigation
+  // F8 / Shift-F8 diagnostics and Alt-F8 / Shift-Alt-F8 review navigation
   assert.equal(
     matchesShortcut(
       { code: 'F8', key: 'F8', altKey: false, shiftKey: false, ctrlKey: false, metaKey: false },
-      getShortcut('next-review-item'),
+      getShortcut('next-issue'),
       'Linux x86_64'
     ),
     true
@@ -178,9 +191,33 @@ test('matchesShortcut uses e.key when !altKey (AZERTY/Dvorak layout support) and
   assert.equal(
     matchesShortcut(
       { code: 'F8', key: 'F8', altKey: false, shiftKey: true, ctrlKey: false, metaKey: false },
+      getShortcut('prev-issue'),
+      'Linux x86_64'
+    ),
+    true
+  )
+  assert.equal(
+    matchesShortcut(
+      { code: 'F8', key: 'F8', altKey: true, shiftKey: false, ctrlKey: false, metaKey: false },
+      getShortcut('next-review-item'),
+      'Linux x86_64'
+    ),
+    true
+  )
+  assert.equal(
+    matchesShortcut(
+      { code: 'F8', key: 'F8', altKey: true, shiftKey: true, ctrlKey: false, metaKey: false },
       getShortcut('prev-review-item'),
       'Linux x86_64'
     ),
     true
+  )
+  assert.equal(
+    matchesShortcut(
+      { code: 'F8', key: 'F8', altKey: false, shiftKey: false, ctrlKey: false, metaKey: false },
+      getShortcut('next-review-item'),
+      'Linux x86_64'
+    ),
+    false
   )
 })

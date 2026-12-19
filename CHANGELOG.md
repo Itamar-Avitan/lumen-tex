@@ -2,6 +2,23 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **5 Curated Templates, Multi-File Paper Project & `New from Template…` Modal**: Added self-contained CC0-1.0 starters (`templates/article.tex`, `beamer.tex`, `conference.tex`, `ieee.tex`, `letter.tex`) and a **Multi-File Paper Project** scaffold (`main.tex`, `sections/intro.tex`, `references.bib`) exposed through Orca's New File menu and an accessible in-editor template picker modal (`createTemplateModal`) supporting new file creation, scaffold creation, or insertion into an empty buffer.
+- **Submission / arXiv Bundle Export (`.zip`)**: Added pure-Node `.zip` archive generation (`worker/bundle-export.ts` + `src/ui/bundle-modal.ts`) with comment stripping (preserving `\%`, magic comments, `\url`/`\href`/`\verb`, and verbatim environments), unreferenced figure exclusion, compiled `.bbl` inclusion, and chunked `orca.files.saveAs` delivery.
+- **Left-Sidebar `Files | Outline` Tabs & LaTeX Code Folding**: Added an integrated `Outline` tab with active-section highlight, word counts, reading time (`~N min`), proportional section bars, page spans, and error/review/agent heatmaps alongside `foldGutter` + `latexFoldService` (`\part`..`\subsubsection` and `\begin{env}...\end{env}`).
+- **First-Class Toolbar Controls, Persistent Word Stats & Helpers**: Promoted **Files**, **Errors**, **Review**, **Cite**, and **Ask Agent** to top-level toolbar controls; added persistent word/character stats (`wordStatsPill`), interactive **Symbol Picker** popover, visual **Table Size** grid helper (`booktabs`), and `2-Up` / `Fit page` PDF viewer modes.
+- **Unified Citation Picker, Crossref Search & Actionable Remote SSH Setup**: Added `createCiteModal` (live `.bib` search, free-text Crossref paper search with one-click Add & Cite, DOI/arXiv/OpenReview resolver, optional Zotero probe/picker) and `createSshSetupModal` (step-by-step remote SSH compile setup, `remoteCompile` toggle, copyable tool check command, and live tool re-check).
+- **1-Click Git Init & In-Wizard Overleaf Token Setup**: Added 1-click Git initialization (`git init`) and direct Overleaf Git token storage inside the Collaboration Wizard (`collab.addRemote` with `initGit: true` and frame-side `orca.secrets.set('overleaf_git_token', ...)`).
+- **Deterministic Compiler Quick-Fixes & Extended Venue Limits**: Added deterministic quick-fixes (`\usepackage{...}`, `-shell-escape`, `tlmgr` terminal launch, citation lookup), `unused-bib-entry` preflight detection, and `IEEEtran`, `acmart`, `LNCS`, and `JMLR` presets in `VENUE_LIMITS`.
+- **LaTeX-Aware Prose Spellcheck & Full 11-Locale Parity**: Added `spellcheck` setting and toggle with non-prose suppression in both Visual and Code modes, plus complete 11-locale translation and `uiText()` placeholder parity enforced across all of `src/`.
+
+### Fixed
+- **Orca API, Lifecycle & Multi-File Session Hardening**: Restored `orca.plugin.on` subscriptions (`build.changed`, `review.changed`, `collab.changed`, `agent.edited`, `results.changed`), `editor.readTypography` + `editor.typography.changed`, `editor.flush`, `pagehide` cleanup, and `file-session` / `build-sync` / `review-collab` race-hardened controllers (preserving secondary-file edits across switches and supporting multi-file tracked changes).
+- **Page-Based Venue Budgets, Folding & Shortcut Hygiene**: Passed `totalPages`, `pageHeightPt`, and SyncTeX `bodyEndHit` to `computeVenueBudgetStatus` so page-limited venues render live gauges; fixed stateful regex loop in `latexFoldService` on unclosed `\begin{env}`; separated `F8`/`Shift-F8` (diagnostics) from `Alt-F8`/`Shift-Alt-F8` (review items); and eliminated `Mod-Shift-K` conflict with CodeMirror `deleteLine`.
+- **Standards & Bundle Hygiene**: Bundled worker into `worker/bundle.mjs` (< 1 MiB) via `scripts/build.mjs`, staged clean plugin verification (`scripts/verify-plugin.mjs`), replaced `'invalid_location'` with `'invalid_params'`, stripped KaTeX `.woff`/`.ttf` entries in favor of `.woff2`, and wired `--lt-font-size`/`--lt-line-height` typography variables.
+
 ## [1.1.0] - 2026-12-18
 
 ### Added

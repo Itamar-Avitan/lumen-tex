@@ -25,6 +25,8 @@ export async function inputsDigest({
   rootDir,
   overlayDir,
   workDir,
+  workBaseDir,
+  overlayBaseDir,
   outDir,
   extra = ''
 }: {
@@ -33,6 +35,8 @@ export async function inputsDigest({
   rootDir: string
   overlayDir: string
   workDir?: string
+  workBaseDir?: string
+  overlayBaseDir?: string
   outDir: string
   extra?: string
 }): Promise<string | null> {
@@ -42,7 +46,9 @@ export async function inputsDigest({
   for (const file of recordedInputs(fls)) {
     let name: string
     if (workDir && inside(file, workDir)) name = path.join(rootDir, path.relative(workDir, file))
+    else if (workBaseDir && inside(file, workBaseDir)) name = path.join(projectDir, path.relative(workBaseDir, file))
     else if (inside(file, overlayDir)) name = path.join(rootDir, path.relative(overlayDir, file))
+    else if (overlayBaseDir && inside(file, overlayBaseDir)) name = path.join(projectDir, path.relative(overlayBaseDir, file))
     else if (file.endsWith('.fmt')) name = path.basename(file)
     else if (inside(file, outDir)) continue
     else if (inside(file, projectDir)) name = file

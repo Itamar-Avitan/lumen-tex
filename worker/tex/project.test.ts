@@ -60,10 +60,9 @@ test('scanProject populates §3.2 fields: outline words/endLine, venueBudget, bo
   assert.equal(data.documentClass, 'icml2026')
   assert.deepEqual(data.documentClassOptions, ['accepted'])
   assert.deepEqual(data.venueBudget, {
-    venue: 'ICML',
+    venue: 'Custom',
     unit: 'pages',
     limit: 10,
-    cameraReadyBonus: 1,
     source: 'magic'
   })
   assert.deepEqual(data.authorNames, ['Alice Smith', 'Bob Jones'])
@@ -118,9 +117,10 @@ test('scanProject extracts beamerNotes per slide and parseVenueBudget / parseAut
   ])
 
   assert.deepEqual(parseVenueBudget('', 'article', ['neurips_2025']), {
-    venue: 'NeurIPS',
+    venue: 'NeurIPS 2025',
     unit: 'pages',
     limit: 9,
+    cameraReadyBonus: 1,
     source: 'package'
   })
   assert.deepEqual(parseAuthorNames('\\author{Carol Lee\\affiliation{ETH} \\and Dan Kim$^1$}'), [
@@ -277,4 +277,30 @@ test('SyncTeX inverse filters lineno margin boxes and full-width twocolumn wrapp
   // Also test clicking just near the margin line number when left-column box is slightly vertically separated vs margin noise
   const hitCol1 = await acc.inverse(1, 80, 120)
   assert.equal(hitCol1?.line, 18)
+})
+
+test('Milestone 2: parseVenueBudget uses unified VENUE_LIMITS (IEEEtran, acmart, llncs, jmlr, science, pnas, aaai) and parseAuthorNames splits \\And/\\AND', () => {
+  assert.deepEqual(parseAuthorNames('\\author{Alice Smith \\And Bob Jones \\AND Carol Lee \\And Dan Kim}'), [
+    'Alice Smith',
+    'Bob Jones',
+    'Carol Lee',
+    'Dan Kim'
+  ])
+
+  assert.equal(parseVenueBudget('', 'IEEEtran', [])?.venue, 'IEEEtran')
+  assert.equal(parseVenueBudget('', 'IEEEtran', [])?.limit, 8)
+  assert.equal(parseVenueBudget('', 'acmart', [])?.limit, 10)
+  assert.equal(parseVenueBudget('', 'llncs', [])?.limit, 12)
+  assert.equal(parseVenueBudget('', 'jmlr', [])?.limit, 30)
+  assert.equal(parseVenueBudget('', 'science', [])?.limit, 2500)
+  assert.equal(parseVenueBudget('', 'science', [])?.unit, 'words')
+  assert.equal(parseVenueBudget('', 'pnas-new', [])?.limit, 6)
+
+  const aaaiReview = parseVenueBudget('\\documentclass{article}\n\\usepackage{aaai25}', 'article', ['aaai25'])
+  assert.equal(aaaiReview?.venue, 'AAAI')
+  assert.equal(aaaiReview?.limit, 7)
+
+  const aaaiCamera = parseVenueBudget('\\documentclass{article}\n\\usepackage[final]{aaai25}', 'article', ['aaai25'])
+  assert.equal(aaaiCamera?.venue, 'AAAI')
+  assert.equal(aaaiCamera?.limit, 8)
 })

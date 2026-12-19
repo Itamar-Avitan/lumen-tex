@@ -170,3 +170,65 @@ test('regression: markdownToLatex handles nested code fences, escaped brackets, 
   assert.equal(links.includes('\\\\href'), false)
   assert.equal(links.includes('\\textbf{init}'), false)
 })
+
+test('markdownToLatex escapes _, %, #, & while preserving math/URLs, handles nested bold/italic and fenced code in lists', () => {
+  const input = [
+    '# Section Title_1 & 50% #tag',
+    'Text with **bold *nested* text**, `inline_code`, and [my_link](https://example.com/a_b?x=1&y=2).',
+    '- item 1 with $x_1$ math and $$y_2$$ and 100% accuracy',
+    '- item 2 with ```js',
+    'const x = 1;',
+    '```',
+    '1. numbered one'
+  ].join('\n')
+
+  const tex = markdownToLatex(input)
+  assert.ok(tex.includes('\\section{Section Title\\_1 \\& 50\\% \\#tag}'))
+  assert.ok(tex.includes('\\textbf{bold \\textit{nested} text}'))
+  assert.ok(tex.includes('\\texttt{inline\\_code}'))
+  assert.ok(tex.includes('\\href{https://example.com/a_b?x=1&y=2}{my\\_link}'))
+  assert.ok(tex.includes('$x_1$ math and $$y_2$$ and 100\\% accuracy'))
+  assert.equal((tex.match(/\\begin\{verbatim\}/g) ?? []).length, 1)
+  assert.equal((tex.match(/\\end\{verbatim\}/g) ?? []).length, 1)
+  assert.ok(tex.includes('\\begin{enumerate}\n  \\item numbered one\n\\end{enumerate}'))
+  assert.ok(tex.indexOf('\\end{verbatim}') < tex.indexOf('\\begin{enumerate}'))
+})
+
+test('parseDelimitedTable supports RFC-4180 multi-line quoted CSV cells', () => {
+  const csv = 'Name,Notes\n"Foo","line1\nline2"\n"Bar","ok, #1"'
+  const parsed = parseDelimitedTable(csv)
+  assert.ok(parsed)
+  assert.equal(parsed.delimiter, ',')
+  assert.equal(parsed.rows.length, 3)
+  assert.deepEqual(parsed.rows[0], ['Name', 'Notes'])
+  assert.deepEqual(parsed.rows[1], ['Foo', 'line1\nline2'])
+  assert.deepEqual(parsed.rows[2], ['Bar', 'ok, #1'])
+
+  const latex = tabularToLatex(csv, { includeTableEnv: false })!
+  assert.ok(latex.includes('Foo & line1 line2 \\\\'))
+  assert.ok(latex.includes('Bar & ok, \\#1 \\\\'))
+})
+
+test('parseDelimitedTable, isTabularPaste, tabularToLatex, and detectSmartPaste support Markdown pipe tables', () => {
+  const mdTable = [
+    '| Model | Score (%) | Notes |',
+    '| :--- | ---: | :---: |',
+    '| Model_A | 92.4% | best |',
+    '| Model_B | 88.1% | baseline |'
+  ].join('\n')
+
+  assert.equal(isTabularPaste(mdTable), true)
+  const parsed = parseDelimitedTable(mdTable)
+  assert.ok(parsed)
+  assert.equal(parsed.delimiter, '|')
+  assert.equal(parsed.rows.length, 3)
+  assert.deepEqual(parsed.alignments, ['l', 'r', 'c'])
+
+  const smart = detectSmartPaste(mdTable, ['booktabs'])
+  assert.equal(smart?.kind, 'table')
+  if (smart?.kind === 'table') {
+    assert.equal(smart.hasBooktabs, true)
+    assert.ok(smart.latex.includes('\\begin{tabular}{lrc}'))
+    assert.ok(smart.latex.includes('Model\\_A & 92.4\\% & best \\\\'))
+  }
+})

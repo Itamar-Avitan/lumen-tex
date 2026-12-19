@@ -1,5 +1,6 @@
 import { uiText } from '../i18n/index'
 import type { BeamerNoteEntry } from '../protocol'
+import { mountDialogFocusTrap } from './dialog-trap'
 import { createIcon } from './icons'
 
 export interface BeamerPresenterOpenOptions {
@@ -17,6 +18,7 @@ export interface BeamerPresenterController {
   isOpen(): boolean
   goToSlide(slide: number): void
   setNotes(notes: BeamerNoteEntry[]): void
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -53,7 +55,7 @@ export function createBeamerPresenter(): BeamerPresenterController {
   const resetTimerBtn = document.createElement('button')
   resetTimerBtn.type = 'button'
   resetTimerBtn.className = 'lt-btn lt-btn-sm'
-  resetTimerBtn.textContent = 'Reset timer'
+  resetTimerBtn.textContent = uiText('beamerResetTimer')
   timerBox.append(elapsedEl, slideTimerEl, resetTimerBtn)
 
   const navBox = document.createElement('div')
@@ -61,15 +63,16 @@ export function createBeamerPresenter(): BeamerPresenterController {
   const prevBtn = document.createElement('button')
   prevBtn.type = 'button'
   prevBtn.className = 'lt-btn lt-btn-sm'
-  prevBtn.textContent = '← Prev'
+  prevBtn.textContent = `← ${uiText('pdfPrevPage')}`
   const nextBtn = document.createElement('button')
   nextBtn.type = 'button'
   nextBtn.className = 'lt-btn lt-btn-sm'
-  nextBtn.textContent = 'Next →'
+  nextBtn.textContent = uiText('beamerNextBtn')
   const exitBtn = document.createElement('button')
   exitBtn.type = 'button'
   exitBtn.className = 'lt-btn lt-btn-sm'
-  exitBtn.append(createIcon('close'), document.createTextNode(uiText('beamerExitPresenter')))
+  const exitText = document.createTextNode(uiText('beamerExitPresenter'))
+  exitBtn.append(createIcon('close'), exitText)
   navBox.append(prevBtn, nextBtn, exitBtn)
 
   topBar.append(slideCounter, timerBox, navBox)
@@ -96,7 +99,7 @@ export function createBeamerPresenter(): BeamerPresenterController {
   nextCanvas.className = 'lt-presenter-next-canvas'
   const nextEnd = document.createElement('div')
   nextEnd.className = 'lt-presenter-end lt-muted'
-  nextEnd.textContent = 'End of presentation'
+  nextEnd.textContent = uiText('beamerEndOfPresentation')
   nextEnd.hidden = true
   nextStage.append(nextCanvas, nextEnd)
 
@@ -118,6 +121,7 @@ export function createBeamerPresenter(): BeamerPresenterController {
   let slideStartMs = 0
   let timerId: ReturnType<typeof setInterval> | null = null
   let renderSeq = 0
+  let focusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
 
   function updateTimers(): void {
     const now = Date.now()
@@ -185,8 +189,7 @@ export function createBeamerPresenter(): BeamerPresenterController {
   function onKeyDown(e: KeyboardEvent): void {
     if (!openState) return
     if (e.key === 'Escape') {
-      e.preventDefault()
-      close()
+      return
     } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === ' ') {
       e.preventDefault()
       goToSlide(currentSlide + 1)
@@ -226,7 +229,10 @@ export function createBeamerPresenter(): BeamerPresenterController {
     if (timerId !== null) clearInterval(timerId)
     timerId = setInterval(updateTimers, 1000)
     document.addEventListener('keydown', onKeyDown)
+    focusTrap?.destroy()
+    focusTrap = mountDialogFocusTrap(overlay, { initialFocus: exitBtn, onClose: close })
     requestAnimationFrame(() => {
+      focusTrap?.focusInitial()
       void renderSlides()
     })
   }
@@ -240,6 +246,8 @@ export function createBeamerPresenter(): BeamerPresenterController {
       timerId = null
     }
     document.removeEventListener('keydown', onKeyDown)
+    focusTrap?.destroy()
+    focusTrap = null
     currentOpts?.onClose?.()
   }
 
@@ -251,6 +259,23 @@ export function createBeamerPresenter(): BeamerPresenterController {
     setNotes(notes) {
       notesList = notes
       if (openState) renderNotes()
+    },
+    refreshLocale() {
+      overlay.setAttribute('aria-label', uiText('beamerPresent'))
+      resetTimerBtn.textContent = uiText('beamerResetTimer')
+      prevBtn.textContent = `← ${uiText('pdfPrevPage')}`
+      nextBtn.textContent = uiText('beamerNextBtn')
+      exitText.textContent = uiText('beamerExitPresenter')
+      nextHeader.textContent = uiText('beamerNextSlide')
+      nextEnd.textContent = uiText('beamerEndOfPresentation')
+      notesHeader.textContent = uiText('beamerSpeakerNotes')
+      if (openState && currentOpts) {
+        slideCounter.textContent = uiText('beamerSlideOf', {
+          n: currentSlide,
+          total: Math.max(1, currentOpts.totalSlides)
+        })
+        renderNotes()
+      }
     },
     destroy() {
       close()

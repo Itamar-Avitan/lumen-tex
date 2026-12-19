@@ -284,7 +284,7 @@ export async function resolveContainedLocalFile(
   if (isSensitiveRelPath(relPosix) || (isReviewSidecarPath(relPosix) && relPosix !== '.lumen-review.json')) {
     fail('not_permitted', 'refusing access to sensitive or .git path')
   }
-  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
+  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_params', 'workspace root does not exist'))
   const candidate = path.resolve(realRoot, ...segments)
   if (!isInside(realRoot, candidate)) fail('not_permitted', 'path escapes workspace root')
   if (allowMissing) {
@@ -432,7 +432,7 @@ async function makeSafeMutableFolder(realRoot: string, folder: string): Promise<
 
 export async function createFolderLocal(projectDir: string, rel: string): Promise<{ ok: true; rel: string }> {
   const relPosix = validateMutableProjectRel(rel)
-  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
+  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_params', 'workspace root does not exist'))
   const candidate = path.resolve(realRoot, ...relPosix.split('/'))
   if (!isInside(realRoot, candidate)) fail('not_permitted', 'path escapes workspace root')
   const existing = await fs.lstat(candidate).catch(() => null)
@@ -452,7 +452,7 @@ export async function createFileLocal(
   const relPosix = validateMutableProjectRel(rel)
   const buf = Buffer.from(text, 'utf8')
   assertValidTextBuffer(buf, relPosix)
-  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
+  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_params', 'workspace root does not exist'))
   const candidate = path.resolve(realRoot, ...relPosix.split('/'))
   if (!isInside(realRoot, candidate)) fail('not_permitted', 'path escapes workspace root')
   const resolvedTarget = await resolveSafeMutableCandidate(realRoot, candidate)
@@ -606,7 +606,7 @@ export async function moveEntryLocal(
   if (fromPosix === toPosix) fail('invalid_params', 'source and destination are identical')
   if (toPosix.startsWith(`${fromPosix}/`)) fail('invalid_params', 'cannot move a folder inside itself')
 
-  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
+  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_params', 'workspace root does not exist'))
   const fromCand = path.resolve(realRoot, ...fromPosix.split('/'))
   const toCand = path.resolve(realRoot, ...toPosix.split('/'))
   if (!isInside(realRoot, fromCand) || !isInside(realRoot, toCand)) fail('not_permitted', 'path escapes workspace root')
@@ -664,7 +664,7 @@ export async function deleteEntryLocal(
   { recursive = false, protectedPaths }: { recursive?: boolean; protectedPaths?: ReadonlyArray<string> } = {}
 ): Promise<{ ok: true; rel: string; kind: 'file' | 'dir' }> {
   const relPosix = validateMutableProjectRel(rel)
-  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_location', 'workspace root does not exist'))
+  const realRoot = await fs.realpath(projectDir).catch(() => fail('invalid_params', 'workspace root does not exist'))
   const candidate = path.resolve(realRoot, ...relPosix.split('/'))
   if (!isInside(realRoot, candidate)) fail('not_permitted', 'path escapes workspace root')
   const parentReal = await fs.realpath(path.dirname(candidate)).catch(() => fail('action_failed', `not found: ${relPosix}`))
@@ -865,7 +865,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     const raw = fields(input) as { sessionId?: string; workspaceId?: string; projectDir?: string; hostId?: string | null; hostKey?: string }
     const { sessionId, workspaceId, projectDir, hostId, hostKey } = raw
     const target = await deps.resolveTarget({ sessionId, workspaceId, projectDir, hostId, hostKey })
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (!target) fail('invalid_params', 'no workspace or project is active')
     if (target.transport.kind === 'ssh' && target.transport.execHelper) {
       const res = await target.transport.execHelper<{ files: ProjectFileEntry[]; dirs?: string[] }>('list_files', {
         workspaceRoot: target.projectDir
@@ -911,7 +911,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
       customGroups?: CustomFileGroup[]
     }
     const target = await deps.resolveTarget(raw)
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (!target) fail('invalid_params', 'no workspace or project is active')
     const current = await loadTreePrefsForTarget(target)
     return saveTreePrefsForTarget(target, {
       viewMode: raw.viewMode !== undefined ? raw.viewMode : current.viewMode,
@@ -924,7 +924,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     const raw = fields(input) as { sessionId?: string; rel?: unknown; workspaceId?: string; projectDir?: string; hostId?: string | null; hostKey?: string }
     const relPosix = validateMutableProjectRel(raw.rel)
     const target = await deps.resolveTarget(raw)
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (!target) fail('invalid_params', 'no workspace or project is active')
     if (target.transport.kind === 'ssh' && target.transport.execHelper) {
       const res = await target.transport.execHelper<{ ok: boolean; error?: string; rel?: string }>('create_folder', {
         workspaceRoot: target.projectDir,
@@ -950,7 +950,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     const text = typeof raw.text === 'string' ? raw.text : ''
     assertValidTextBuffer(Buffer.from(text, 'utf8'), relPosix)
     const target = await deps.resolveTarget(raw)
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (!target) fail('invalid_params', 'no workspace or project is active')
     if (target.transport.kind === 'ssh' && target.transport.execHelper) {
       const res = await target.transport.execHelper<{
         ok: boolean
@@ -1016,7 +1016,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     if (fromPosix === toPosix) fail('invalid_params', 'source and destination are identical')
     if (toPosix.startsWith(`${fromPosix}/`)) fail('invalid_params', 'cannot move a folder inside itself')
     const target = await deps.resolveTarget(raw)
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (!target) fail('invalid_params', 'no workspace or project is active')
     const protectedPaths = await protectedPathsForTarget(target)
 
     let result: { ok: true; fromRel: string; toRel: string; kind: 'file' | 'dir' }
@@ -1083,7 +1083,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     const relPosix = validateMutableProjectRel(raw.rel)
     const recursive = Boolean(raw.recursive)
     const target = await deps.resolveTarget(raw)
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (!target) fail('invalid_params', 'no workspace or project is active')
     const protectedPaths = await protectedPathsForTarget(target)
 
     let result: { ok: true; rel: string; kind: 'file' | 'dir' }
@@ -1141,7 +1141,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     }
     const relPosix = segs.join('/')
     const target = await deps.resolveTarget({ sessionId, workspaceId, projectDir, hostId, hostKey })
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (!target) fail('invalid_params', 'no workspace or project is active')
 
     if (target.transport.kind === 'ssh' && target.transport.execHelper) {
       const res = await target.transport.execHelper<{
@@ -1188,7 +1188,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     assertValidTextBuffer(buf, relPosix)
 
     const target = await deps.resolveTarget({ sessionId, workspaceId, projectDir, hostId, hostKey })
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    if (!target) fail('invalid_params', 'no workspace or project is active')
 
     if (target.transport.kind === 'ssh' && target.transport.execHelper) {
       const current = await target.transport.execHelper<{
@@ -1302,9 +1302,23 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
 
   function resolveTexDir(target: ResolvedTarget, location: TexLocation | null | undefined): string {
     if (!location) return target.rootDir || target.projectDir
-    const segs = relativeSegments(location.dir) ?? fail('invalid_location', 'dir must be a relative path without ..')
+    const segs = relativeSegments(location.dir) ?? fail('invalid_params', 'dir must be a relative path without ..')
     const p = target.transport.kind === 'ssh' ? path.posix : path
     return p.join(target.projectDir, ...segs)
+  }
+
+  function assertSafeImageFolderRel(relFolder: string): void {
+    if (!relFolder || relFolder === '.') return
+    const segs = relFolder.split(/[\\/]+/).filter((s) => s && s !== '.')
+    if (segs.length === 0) return
+    const norm = segs.join('/')
+    if (
+      isSensitiveRelPath(norm) ||
+      isReviewSidecarPath(norm) ||
+      segs.some((seg) => INTERNAL_PROTECTED_SEGMENTS.has(seg))
+    ) {
+      fail('not_permitted', 'refusing to upload images into sensitive or protected path')
+    }
   }
 
   orca.panels.handle('image.begin', async (input) => {
@@ -1316,22 +1330,40 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     forgetIdleUploads()
     if (uploads.size >= MAX_UPLOADS) fail('rate_limited', 'too many uploads in progress')
 
-    const target = (await deps.resolveTarget({ sessionId, location })) ?? fail('invalid_location', 'no workspace is focused')
+    const target = (await deps.resolveTarget({ sessionId, location })) ?? fail('invalid_params', 'no workspace is focused')
     const texDir = resolveTexDir(target, location)
 
     if (target.transport.kind === 'ssh' && target.transport.execHelper) {
-      const relFromProj = path.posix.relative(target.projectDir, path.posix.join(texDir, ...segments))
+      const destPosix = path.posix.join(texDir, ...segments)
+      const relFromProj = path.posix.relative(target.projectDir, destPosix)
       if (relFromProj.startsWith('..') || path.posix.isAbsolute(relFromProj)) {
         fail('outside_workspace', 'the folder is outside the workspace')
       }
+      assertSafeImageFolderRel(relFromProj)
+      const relFolder = relFromProj === '.' ? '' : relFromProj
+      // Predict the first non-colliding filename via stat_inputs (image.commit returns the authoritative O_EXCL fileName).
+      let fileName = `${parts.stem}.${parts.ext}`
+      const candidateNames = Array.from({ length: 16 }, (_, n) =>
+        n === 0 ? `${parts.stem}.${parts.ext}` : `${parts.stem}-${n}.${parts.ext}`
+      )
+      const candidateRels = candidateNames.map((cand) => (relFolder ? `${relFolder}/${cand}` : cand))
+      const statRes = await target.transport
+        .execHelper<{ ok?: boolean; stats?: Record<string, unknown> }>('stat_inputs', {
+          workspaceRoot: target.projectDir,
+          relPaths: candidateRels
+        })
+        .catch(() => null)
+      if (statRes?.ok && statRes.stats) {
+        const freeIdx = candidateRels.findIndex((rel) => statRes.stats![rel] === null)
+        if (freeIdx >= 0) fileName = candidateNames[freeIdx]
+      }
       const uploadId = randomUUID()
-      const fileName = `${parts.stem}.${parts.ext}`
       uploads.set(uploadId, {
         id: uploadId,
         target,
         realRoot: target.projectDir,
-        folder: path.posix.join(texDir, ...segments),
-        relFolder: relFromProj,
+        folder: destPosix,
+        relFolder,
         segments,
         ...parts,
         bytes,
@@ -1343,9 +1375,16 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
       return { uploadId, path: [...segments, fileName].join('/') }
     }
 
-    const realRoot = await fs.realpath(target.projectDir).catch(() => fail('invalid_location', 'the workspace is not on this machine'))
+    const realRoot = await fs.realpath(target.projectDir).catch(() => fail('invalid_params', 'the workspace is not on this machine'))
     const destFolder = path.join(texDir, ...segments)
+    const lexRoot = path.resolve(target.projectDir)
+    const preLexRel = toPosixRel(lexRoot, path.resolve(destFolder))
+    if (preLexRel === '..' || preLexRel.startsWith('../') || path.isAbsolute(preLexRel)) {
+      fail('outside_workspace', 'the folder is outside the workspace')
+    }
+    assertSafeImageFolderRel(preLexRel)
     const realFolder = await makeFolder(realRoot, destFolder)
+    assertSafeImageFolderRel(toPosixRel(realRoot, realFolder))
     const fileName = await freeName(realFolder, parts.stem, parts.ext)
     const uploadId = randomUUID()
     uploads.set(uploadId, {
@@ -1400,8 +1439,17 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
         ext: current.ext,
         dataB64: bytes.toString('base64')
       })
-      if (!res.ok || !res.fileName) fail('action_failed', res.error ?? 'remote image write failed')
-      return { path: [...current.segments, res.fileName].join('/') }
+      if (!res.ok || !res.fileName) {
+        fail(
+          res.error === 'path_traversal_rejected' || res.error === 'not_permitted' ? 'not_permitted' : 'action_failed',
+          res.error ?? 'remote image write failed'
+        )
+      }
+      const actualName = path.posix.basename(String(res.fileName))
+      if (!actualName || actualName === '.' || actualName === '..' || actualName !== res.fileName) {
+        fail('action_failed', 'remote image write returned invalid file name')
+      }
+      return { path: [...current.segments, actualName].join('/') }
     }
     const realFolder = await makeFolder(current.realRoot, current.folder)
     const fileName = await writeUnique(realFolder, current.stem, current.ext, bytes)
@@ -1417,7 +1465,7 @@ export function registerFilesAndImages(orca: OrcaWorkerApi, deps: FilesDeps): vo
     const realRoot = await fs.realpath(target.projectDir).catch(() => null)
     if (!realRoot) return null
     const texDir = resolveTexDir(target, location)
-    const targetId = targetIdentityKey(target)
+    const targetId = await targetIdentityKey(target)
     const key = JSON.stringify([targetId, realRoot, texDir, location?.file ?? null, ref, folders])
     const known = foundImages.get(key)
     if (

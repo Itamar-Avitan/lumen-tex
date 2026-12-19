@@ -87,7 +87,7 @@ export function registerReviewHandlers(orca: OrcaWorkerApi, deps: ReviewRegister
       hostId: input?.hostId,
       hostKey: input?.hostKey
     })
-    if (!target) fail('invalid_location', 'No workspace or project is active.')
+    if (!target) fail('invalid_params', 'No workspace or project is active.')
     return target
   }
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { CONFLICT_END, CONFLICT_MINE, CONFLICT_OUTSIDE } from '../../src/merge'
 import type { Issue, ProjectData } from '../../src/protocol'
+import { parseAuthorNames } from './project'
 import { runPreflight } from './preflight'
 
 test('runPreflight catches blockers, anonymity leaks in blind mode, and warnings', async () => {
@@ -265,4 +266,72 @@ test('runPreflight suppresses unused-figure warnings for hidden folders and file
   const unused = report.warnings.filter((w) => w.rule === 'unused-figure')
   assert.equal(unused.length, 1)
   assert.equal(unused[0]?.file, 'figs/real_unused.png')
+})
+
+test('Milestone 2: resolveDefaultBlindMode detects camera-ready package options and \\iclrfinalcopy across main/preamble, \\And splits authors, and \\nocite{*} suppresses unused-bib-entry', async () => {
+  const baseScan = (overrides: Partial<ProjectData> = {}): ProjectData => ({
+    outline: [],
+    labels: [],
+    commands: [],
+    environments: [],
+    packages: ['neurips_2025'],
+    citations: [
+      { key: 'cited2024', type: 'article', title: 'C', author: 'A', year: '2024', venue: 'V', file: '/proj/refs.bib', line: 1 },
+      { key: 'uncited2023', type: 'article', title: 'U', author: 'B', year: '2023', venue: 'V', file: '/proj/refs.bib', line: 2 }
+    ],
+    citationSources: 1,
+    files: { tex: ['main'], images: [], bib: ['refs.bib'] },
+    sources: ['/proj/main.tex', '/proj/preamble.tex'],
+    words: 20,
+    documentClass: 'article',
+    documentClassOptions: [],
+    authorNames: parseAuthorNames('\\author{Alice Smith \\And Bob Jones \\AND Carol Lee}'),
+    ...overrides
+  })
+
+  // 1. \usepackage[final]{neurips_2025} in preamble.tex auto-selects camera-ready
+  const filesFinal = new Map<string, string>([
+    ['main.tex', '\\documentclass{article}\n\\input{preamble}\n\\author{Alice Smith}\n\\begin{document}\n\\cite{cited2024}\n\\end{document}'],
+    ['preamble.tex', '\\usepackage[final]{neurips_2025}\n']
+  ])
+  const finalReport = await runPreflight({
+    projectDir: '/proj',
+    readFile: async (rel) => filesFinal.get(rel) ?? null,
+    listFiles: async () => ['main.tex', 'preamble.tex', 'refs.bib'],
+    scan: baseScan()
+  })
+  assert.equal(finalReport.mode, 'camera-ready')
+  assert.equal(finalReport.anonymity.length, 0)
+  assert.equal(finalReport.warnings.filter((w) => w.rule === 'unused-bib-entry').length, 1)
+  assert.equal(finalReport.warnings.find((w) => w.rule === 'unused-bib-entry')?.snippet, 'uncited2023')
+
+  // 2. \iclrfinalcopy in preamble.tex auto-selects camera-ready
+  const filesIclr = new Map<string, string>([
+    ['main.tex', '\\documentclass{article}\n\\input{preamble}\n\\begin{document}\n\\nocite{*}\n\\end{document}'],
+    ['preamble.tex', '\\usepackage{iclr2026_conference}\n\\iclrfinalcopy\n']
+  ])
+  const iclrReport = await runPreflight({
+    projectDir: '/proj',
+    readFile: async (rel) => filesIclr.get(rel) ?? null,
+    listFiles: async () => ['main.tex', 'preamble.tex', 'refs.bib'],
+    scan: baseScan({ packages: ['iclr2026_conference'] })
+  })
+  assert.equal(iclrReport.mode, 'camera-ready')
+  // \nocite{*} suppresses unused-bib-entry
+  assert.equal(iclrReport.warnings.some((w) => w.rule === 'unused-bib-entry'), false)
+
+  // 3. Blind mode catches surname leak for second/third authors split on \And / \AND
+  const filesBlind = new Map<string, string>([
+    ['main.tex', '\\documentclass{article}\n\\usepackage{neurips_2025}\n\\begin{document}\nAs shown by Jones and Lee, this works.\n\\end{document}'],
+    ['preamble.tex', '']
+  ])
+  const blindReport = await runPreflight({
+    projectDir: '/proj',
+    readFile: async (rel) => filesBlind.get(rel) ?? null,
+    listFiles: async () => ['main.tex', 'preamble.tex', 'refs.bib'],
+    scan: baseScan()
+  })
+  assert.equal(blindReport.mode, 'blind')
+  const leaks = blindReport.anonymity.filter((a) => a.rule === 'author-name-leak').map((a) => a.message)
+  assert.ok(leaks.some((m) => m.includes('Jones')))
 })

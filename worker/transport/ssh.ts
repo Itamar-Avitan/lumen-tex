@@ -24,7 +24,13 @@ import type {
   TransportContext,
   WorkspaceEntry
 } from './index'
-import { runSshHelper, type SshTargetSpec } from './ssh-connection'
+import {
+  createSshProcessTracker,
+  disposeSshTracker,
+  runSshHelper,
+  type SshProcessTracker,
+  type SshTargetSpec
+} from './ssh-connection'
 import { resolveSshTarget, type OrcaProfileSshState } from './ssh-resolve'
 
 const posix = path.posix
@@ -32,6 +38,7 @@ const MAX_SYNCTEX_GUNZIP_BYTES = 64 * 1024 * 1024
 
 export const IDEMPOTENT_HELPER_OPS: ReadonlySet<HelperOp> = new Set<HelperOp>([
   'ping',
+  'probe_tools' as HelperOp,
   'locate',
   'list_tex',
   'read_tex',
@@ -56,7 +63,12 @@ export const IDEMPOTENT_HELPER_OPS: ReadonlySet<HelperOp> = new Set<HelperOp>([
 let cachedHelperSrc: string | null = null
 function loadHelperSource(): string {
   if (!cachedHelperSrc) {
-    cachedHelperSrc = readFileSync(new URL('./remote-helper.py', import.meta.url), 'utf8')
+    try {
+      cachedHelperSrc = readFileSync(new URL('./remote-helper.py', import.meta.url), 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+      cachedHelperSrc = readFileSync(new URL('./transport/remote-helper.py', import.meta.url), 'utf8')
+    }
   }
   return cachedHelperSrc
 }
@@ -169,6 +181,9 @@ export class SshTransport implements CompileTransport {
   private runHelperFn: typeof runSshHelper
   private helperSrc: string | null
   private toolInfo: { tools: Record<string, string | null>; dirs: string[]; tex: Record<string, unknown>; platform?: string } | null = null
+  private disposed = false
+  private readonly activeAbortControllers = new Set<AbortController>()
+  private readonly processTracker: SshProcessTracker = createSshProcessTracker()
 
   constructor({
     workspace = null,
@@ -221,26 +236,51 @@ export class SshTransport implements CompileTransport {
     payload: Record<string, unknown> = {},
     { signal, timeoutMs, workspace }: { signal?: AbortSignal; timeoutMs?: number; workspace?: WorkspaceEntry | null } = {}
   ): Promise<T> {
-    const target = await this.resolveTarget(workspace ?? this.workspace)
-    const helperSrc = this.helperSrc ?? loadHelperSource()
-    const res = await this.runHelperFn<T & { ok?: boolean; error?: string }>(
-      target,
-      helperSrc,
-      { op, ...payload },
-      {
-        signal,
-        timeoutMs,
-        controlDir: this.deps.controlDir,
-        spawnImpl: this.deps.spawnImpl,
-        sshBinary: this.deps.sshBinary,
-        env: this.deps.env,
-        idempotent: IDEMPOTENT_HELPER_OPS.has(op)
-      }
-    )
-    if (!res || res.ok === false) {
-      throw new Error(res?.error || `Remote helper operation "${op}" failed.`)
+    if (this.disposed) {
+      throw Object.assign(new Error('The operation was aborted (SSH transport disposed)'), {
+        name: 'AbortError',
+        code: 'ABORT_ERR'
+      })
     }
-    return res
+    if (signal?.aborted) {
+      throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' })
+    }
+    const target = await this.resolveTarget(workspace ?? this.workspace)
+    if (this.disposed) {
+      throw Object.assign(new Error('The operation was aborted (SSH transport disposed)'), {
+        name: 'AbortError',
+        code: 'ABORT_ERR'
+      })
+    }
+    const helperSrc = this.helperSrc ?? loadHelperSource()
+    const ac = new AbortController()
+    this.activeAbortControllers.add(ac)
+    const onParentAbort = () => ac.abort()
+    signal?.addEventListener('abort', onParentAbort, { once: true })
+    try {
+      const res = await this.runHelperFn<T & { ok?: boolean; error?: string }>(
+        target,
+        helperSrc,
+        { op, ...payload },
+        {
+          signal: ac.signal,
+          timeoutMs,
+          controlDir: this.deps.controlDir,
+          spawnImpl: this.deps.spawnImpl,
+          sshBinary: this.deps.sshBinary,
+          env: this.deps.env,
+          idempotent: IDEMPOTENT_HELPER_OPS.has(op),
+          tracker: this.processTracker
+        }
+      )
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || `Remote helper operation "${op}" failed.`)
+      }
+      return res
+    } finally {
+      signal?.removeEventListener('abort', onParentAbort)
+      this.activeAbortControllers.delete(ac)
+    }
   }
 
   async detectTools(extraDir = this.extraTexBinDir) {
@@ -542,12 +582,16 @@ export class SshTransport implements CompileTransport {
     })
     const processed = await this.processCompileResponse(res, { ctx, engine, shellEscape, knownPdfSha256 })
 
-    if (precompilePreamble && res.usedPreamble && res.preambleFresh) {
+    if (precompilePreamble && res.usedPreamble && res.preambleFresh && !res.preambleFallbackEvaluated) {
       const errors = processed.issues.filter((issue) => issue.severity === 'error').length
       if (errors > 0) {
         const plainRes = await this.execHelper<Record<string, unknown>>(
           'compile',
-          { ...payload, disablePreamble: true },
+          {
+            ...payload,
+            disablePreamble: true,
+            ...(res.pdfBaseline && typeof res.pdfBaseline === 'object' ? { pdfBaseline: res.pdfBaseline } : {})
+          },
           { signal, timeoutMs: 240_000, workspace: ctx.workspace }
         )
         const plainProcessed = await this.processCompileResponse(plainRes, {
@@ -663,5 +707,17 @@ export class SshTransport implements CompileTransport {
     return inverseOnParsed(data, page, x, y)
   }
 
-  dispose() {}
+  dispose() {
+    if (this.disposed) return
+    this.disposed = true
+    for (const ac of this.activeAbortControllers) {
+      try {
+        ac.abort()
+      } catch {
+        // Ignore
+      }
+    }
+    this.activeAbortControllers.clear()
+    disposeSshTracker(this.processTracker)
+  }
 }

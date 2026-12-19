@@ -63,15 +63,18 @@ See [`docs/SETUP.md`](docs/SETUP.md) for the complete setup & troubleshooting gu
 
 ## Key Features
 
-- **Unified Visual + Code Editing**: Switch between rendered inline KaTeX math, tables, and TikZ SVGs (**Visual**) and raw LaTeX (**Code**) on a single CodeMirror 6 buffer with preserved cursor, scroll position, and undo history.
-- **Project Files Explorer (`Categories` | `Folders`)**: Switch between a smart categorized view (with optional user-defined **Custom Groups**) and a full nested **Folders** view with create file/folder, rename/move, drag-and-drop, delete (local and over SSH), and **Hide / Unhide** rules (tucking venue templates or reference folders into a collapsible `Hidden` drawer and silencing their unused-figure Preflight warnings).
-- **Live PDF Preview & Bidirectional SyncTeX**: Lazy `pdf.js` viewer with viewport-centered zoom, Home/Reset view, in-PDF search, forward (`Mod-Shift-J`) and double-click inverse SyncTeX, **PDF Reader Modes** (`Auto`, `Paper`, `Sepia`, `Night`, `Smart-Dark`), and `git-latexdiff` **Visual PDF Diff**.
-- **Line-Aligned Review Rail & Track Changes**: Scroll-synced margin **Review Rail** with comment threads, suggested edits, **Suggesting mode**, single-click accept/reject hunks, and `changes`-package markup export/import (`\added`, `\deleted`, `\replaced`, `\comment`).
-- **Upgraded Figure & Float Peek**: Hover `\ref`, `\eqref`, or `\cite` to inspect figure images, KaTeX-rendered captions, or SyncTeX PDF crops (for tables, TikZ, algorithms, and equations), and click to jump straight to `\label`.
-- **Cite Anything & Zotero Integration**: Paste a DOI, `doi.org` URL, arXiv ID/URL, or OpenReview URL to fetch deduplicated BibTeX via `doi.org`, Crossref, arXiv, and OpenReview; or type `\cite{` to pick directly from local Zotero / Better BibTeX.
-- **Smart Paste Chip**: One-click non-modal conversion when pasting Markdown, CSV/TSV tables (with optional `booktabs`), URLs, or citation identifiers.
-- **Venue Budget Gauge & Preflight Guard**: Page/word budget tracking for ML/CS and scientific venues (`% !LUMEN budget = ...`) plus preflight & double-blind anonymity checks (`??`, missing files, author/institution/PDF metadata leaks).
-- **Command & Symbol Palette + Shortcuts Sheet**: Press `Mod-Shift-P` to reach every command and LaTeX symbol, or `Mod-Shift-/` (`?` when editor is unfocused or in palette) for the interactive shortcuts sheet.
+- **Unified Visual + Code Editing & Code Folding**: Switch between rendered inline KaTeX math, tables, and TikZ SVGs (**Visual**) and raw LaTeX (**Code**) on a single CodeMirror 6 buffer with preserved cursor, scroll position, undo history, LaTeX-aware prose spellcheck (suppressing commands, math, comments, and verbatim blocks in both modes), and collapsible `\part`..`\subsubsection` / `\begin{env}...\end{env}` code folding.
+- **First-Class Toolbar, Formatting & Symbol/Table Helpers**: Direct toolbar access to **Files**, **Errors**, **Review**, **Cite**, and **Ask Agent**, persistent live word & character counts, an interactive LaTeX **Symbol Picker**, and a visual **Table Size** grid helper (`booktabs`).
+- **Project Files & Document Outline Sidebar (`Files | Outline`)**: Switch between **Files** (`Categories` with Custom Groups or nested **Folders**, drag-and-drop, create/rename/delete locally and over SSH, and **Hide / Unhide** rules) and **Outline** (active section tracking, word counts, reading time, proportional bars, page spans, and error/review heatmap badges).
+- **Curated Templates, Multi-File Paper Scaffold & Submission Bundle Export (`.zip`)**: Start papers cleanly with 5 self-contained CC0-1.0 starters (**Article**, **Beamer**, **2-Col Conference**, **IEEEtran**, **Academic / Rebuttal Letter**) or a full **Multi-File Paper Project** scaffold (`main.tex`, `sections/intro.tex`, `references.bib`) via **New from Template…**, and export arXiv / camera-ready `.zip` packages with comment stripping, unreferenced-figure exclusion, and `.bbl` inclusion via **Export Submission Bundle (`.zip`)…**.
+- **Live PDF Preview (`2-Up`, `Fit Page`) & Bidirectional SyncTeX**: Lazy `pdf.js` viewer with **2-Up spread**, **Fit page** / **Fit width**, viewport-centered zoom, Home/Reset view, in-PDF search, forward (`Mod-Shift-J`) and double-click inverse SyncTeX, **PDF Reader Modes** (`Auto`, `Paper`, `Sepia`, `Night`, `Smart-Dark`), and `git-latexdiff` **Visual PDF Diff**.
+- **Line-Aligned Review Rail & Track Changes**: Scroll-synced margin **Review Rail** with comment threads, suggested edits, **Suggesting mode**, single-click accept/reject hunks across multi-file projects, and `changes`-package markup export/import (`\added`, `\deleted`, `\replaced`, `\comment`).
+- **Upgraded Figure & Float Peek**: Hover `\ref`, `\eqref`, or `\cite` to inspect figure images, KaTeX-rendered captions, or SyncTeX PDF crops (for tables, TikZ, algorithms, and equations), and click (`F12` / `Mod+Click`) to jump straight to `\label` or target files.
+- **Unified Citation Picker & Cite Anything**: Open the **Insert Citation** modal from the toolbar, Selection Pill, context menu, or Command Palette to search project `.bib` keys, run free-text Crossref paper searches and add results with one click, resolve DOIs, `doi.org` URLs, arXiv IDs/URLs, or OpenReview URLs via `doi.org`, Crossref, arXiv, and OpenReview, or pick from optional local Zotero / Better BibTeX (`127.0.0.1:23119`).
+- **Deterministic Quick-Fixes & Actionable SSH Setup**: One-click compiler quick-fixes for missing `\usepackage{...}`, `-shell-escape`, `tlmgr` terminal installation, and citation lookup, plus an interactive **Configure SSH Compile** setup dialog when authoring without local TeX.
+- **Smart Paste Chip**: One-click non-modal conversion when pasting Markdown, CSV/TSV/Markdown tables (with optional `booktabs`), URLs, or citation identifiers, plus drag-and-drop / pasted image uploads into `figures/`.
+- **Venue Budget Gauge & Preflight Guard**: Live page and word budget gauges (`ICML`, `NeurIPS`, `ICLR`, `CVPR`, `ECCV`, `ACL`, `AAAI`, `IEEEtran`, `acmart`, `LNCS`, `JMLR`, `Nature`, `Science`, `RevTeX`, `PNAS`, and `% !LUMEN budget = ...`) plus preflight & double-blind anonymity checks (`??`, missing files, unused `.bib` entries, and author/metadata leaks).
+- **Command & Symbol Palette + Shortcuts Sheet**: Press `Mod-Shift-P` to reach every command and LaTeX symbol, or `Mod-Shift-/` (`?` in palette) for the interactive shortcuts sheet.
 
 ### Labs (Experimental Features)
 
@@ -91,7 +94,7 @@ Lumen TeX automatically classifies your workspace (override anytime in the Colla
 1. **Personal** *(no remote)*
    - Review threads and suggested edits stay in `.lumen-review/` and are kept untracked locally via `.git/info/exclude`.
 2. **Overleaf** *(official Git Bridge)*
-   - Connect your Overleaf project's Git remote (`https://git.overleaf.com/<projectId>`) in the Collaboration Wizard. Works standalone or alongside a GitHub/SSH `origin` remote, automatically detecting whether Overleaf uses `main` or `master`.
+   - Connect your Overleaf project's Git remote (`https://git.overleaf.com/<projectId>`) in the Collaboration Wizard (including **1-click Git initialization** when no `.git` repo exists yet and **in-wizard Overleaf Git token setup**). Works standalone or alongside a GitHub/SSH `origin` remote, automatically detecting whether Overleaf uses `main` or `master`.
    - Store your Overleaf Git Authentication Token in **Orca's encrypted plugin secret store** (`orca.secrets`); Lumen passes it ephemerally to `git` via `GIT_ASKPASS` (never written into `.git/config` or URLs).
    - **Commit & Push, Sync & Merge, and Interactive Conflict Resolver**: commit selected modified files directly inside the Push Preflight dialog; merge diverged branches with **Smart Merge**, **Use Overleaf/Remote as Truth**, or **Keep Local as Truth**, and resolve any same-line conflicts hunk-by-hunk (or hand-edit the final text) in-editor.
    - **3-Scope Ignore Rules Manager**: manage **Shared (`.gitignore`)**, **Local only (`.git/info/exclude`)**, and **Overleaf only (`.overleafignore`)** rules using classic LaTeX/OS/review presets or a project file picker — keeping `.lumen-review/`, `.github/`, and scripts tracked on GitHub while automatically stripping them from Overleaf pushes (and preserving them untouched when pulling Overleaf edits back).
@@ -129,7 +132,8 @@ All shortcuts follow platform conventions automatically (`Mod` = `⌘` on macOS,
 | SyncTeX forward to PDF | `⇧⌘J` | `Ctrl+Shift+J` |
 | Add review comment | `⇧⌘C` | `Ctrl+Shift+C` |
 | Add suggested edit | `⇧⌘E` | `Ctrl+Shift+E` |
-| Next / Previous review item | `F8` / `⇧F8` | `F8` / `Shift+F8` |
+| Next / Previous error or warning | `F8` / `⇧F8` | `F8` / `Shift+F8` |
+| Next / Previous review item | `⌥F8` / `⇧⌥F8` | `Alt+F8` / `Shift+Alt+F8` |
 | Ask an Agent | `⇧⌘A` | `Ctrl+Shift+A` |
 | Insert inline math (`$...$`) | `⌥⌘4` | `Ctrl+Alt+4` |
 | Insert display math (`\[...\]`) | `⇧⌘M` | `Ctrl+Shift+M` |
@@ -141,7 +145,7 @@ All shortcuts follow platform conventions automatically (`Mod` = `⌘` on macOS,
 
 ## Permissions & Data
 
-Lumen TeX is a `trusted-worker` plugin (`main: worker/main.ts` in `orca-plugin.json`) paired with an isolated custom editor (`editor/index.html` for `.tex`, `.ltx`, `.latex`).
+Lumen TeX is a `trusted-worker` plugin (`main: worker/bundle.mjs` in `orca-plugin.json`, bundled from `worker/main.ts`) paired with an isolated custom editor (`editor/index.html` for `.tex`, `.ltx`, `.latex`).
 
 | Orca Capability / Boundary | Why Lumen TeX Needs It |
 | --- | --- |

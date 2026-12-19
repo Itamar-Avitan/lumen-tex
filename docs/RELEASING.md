@@ -24,9 +24,10 @@ python3 -B -c "import ast; ast.parse(open('worker/transport/remote-helper.py').r
 # 4. Run full worker + editor test suite
 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never npm test
 
-# 5. Validate Orca plugin manifest & static checks
+# 5. Validate Orca plugin manifest, static checks & clean packaged tree
 orca plugin validate .
 orca plugin check .
+npm run verify:plugin
 
 # 6. Confirm clean working tree
 git status

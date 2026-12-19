@@ -1389,3 +1389,257 @@ reply(404, { message: 'unknown: ' + endpoint });
     await worker.deactivate()
   }
 })
+
+test('Milestone 1 GH regressions: RFC-3986 path chars in GH_ENDPOINT_RES, enqueueOnFailure on 422-retry/individual/conversation, and multi-line suggestion spans', async () => {
+  // 1. RFC-3986 path chars ~, (, ), ', *, ! allowed in contents endpoint
+  const oid = 'b'.repeat(40)
+  for (const okPath of [
+    `repos/acme/paper/contents/docs/~draft(v1)'s*note!1.tex?ref=${oid}`,
+    `repos/acme/paper/contents/fig%20(1).pdf?ref=${oid}`
+  ]) {
+    assert.equal(validateGhEndpoint(okPath), okPath)
+  }
+  assert.throws(() => validateGhEndpoint(`repos/acme/paper/contents/../secret.tex?ref=${oid}`))
+
+  // 2. publishItemsToPr honors enqueueOnFailure on 422-retry, individual, and conversation failures + multi-line suggestion spans
+  const repoDir = path.join(tmp, 'gh-m1-repo')
+  await fs.mkdir(repoDir, { recursive: true })
+  const git = (args: string[]) => execFileSync('git', args, { encoding: 'utf8' })
+  git(['init', repoDir])
+  git(['-C', repoDir, 'config', 'user.email', 'a@example.com'])
+  git(['-C', repoDir, 'config', 'user.name', 'Alice'])
+  await fs.writeFile(path.join(repoDir, 'main.tex'), 'Line 1\nLine 2\nLine 3\nLine 4\n')
+  git(['-C', repoDir, 'add', 'main.tex'])
+  git(['-C', repoDir, 'commit', '-m', 'init'])
+  const headOid = git(['-C', repoDir, 'rev-parse', 'HEAD']).trim()
+
+  const host = mockHost({ capabilities: ['storage:own', 'settings:own'] })
+  let capturedOrca!: OrcaWorkerApi
+  const worker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        capturedOrca = orca
+      }
+    },
+    { host }
+  )
+
+  try {
+    const patch = '@@ -1,4 +1,4 @@\n Line 1\n+Line 2\n Line 3\n'
+    const postedPayloads: Array<{ endpoint: string; body: Record<string, unknown> }> = []
+    let failMode: '422-retry' | 'individual' | 'conversation' | 'ok' = '422-retry'
+
+    const mockBackend = {
+      kind: 'ssh' as const,
+      projectDir: repoDir,
+      probe: async () => {
+        throw new Error('unused')
+      },
+      gitSync: async () => ({ ok: true, code: 0 }),
+      gitDiffStat: async () => ({ numstat: [], eol: [], hunks: [] }),
+      gitShowFile: async ({ rel }: { rel: string }) => ({
+        found: rel === 'main.tex',
+        text: 'Line 1\nLine 2\nLine 3\nLine 4\n',
+        sha256: 'x'
+      }),
+      gitFetchCommit: async () => ({ ok: true }),
+      gitInfoExclude: async () => ({ ok: true }),
+      gitCommitPaths: async () => ({ ok: true }),
+      readReviewTree: async () => ({ legacy: null, manifest: null, files: [], digest: '0:0:0' }),
+      writeReviewTree: async () => ({ ok: true, mtimeMs: 0, conflicts: [] }),
+      migrateReview: async () => ({ dryRun: false, from: 'none' as const, threads: 0, replies: 0, suggestions: 0, backup: null }),
+      ghExec: async (params: { endpoint?: string; method?: string; bodyJson?: string }) => {
+        const ep = params.endpoint ?? ''
+        if (ep.includes('/files')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: {},
+            body: JSON.stringify([{ filename: 'main.tex', patch }])
+          }
+        }
+        const parsedBody = params.bodyJson ? (JSON.parse(params.bodyJson) as Record<string, unknown>) : {}
+        postedPayloads.push({ endpoint: ep, body: parsedBody })
+        if (failMode === '422-retry') {
+          if (Array.isArray(parsedBody.comments) && (parsedBody.comments[0] as { line?: number })?.line) {
+            return { ok: false, status: 422, headers: {}, body: '{"message":"Unprocessable"}' }
+          }
+          return { ok: false, status: 500, headers: {}, body: '{"message":"Retry failed"}' }
+        }
+        if (failMode === 'individual' || failMode === 'conversation') {
+          return { ok: false, status: 502, headers: {}, body: '{"message":"Upstream error"}' }
+        }
+        return { ok: true, status: 201, headers: {}, body: JSON.stringify({ html_url: 'https://github.com/x', id: 1 }) }
+      }
+    }
+
+    const lineThread: ReviewThread = {
+      id: 't_line',
+      anchor: { file: 'main.tex', line: 2, startCol: 0, endCol: 6, anchorText: 'Line 2', beforeText: '', afterText: '', originalText: 'Line 2' },
+      status: 'open',
+      source: 'local',
+      createdAt: 1,
+      updatedAt: 1,
+      messages: [{ id: 'm1', author: 'a', text: 'Note', createdAt: 1 }]
+    }
+    const convoThread: ReviewThread = {
+      id: 't_convo',
+      anchor: { file: 'outside.tex', line: 1, startCol: 0, endCol: 3, anchorText: 'abc', beforeText: '', afterText: '', originalText: 'abc' },
+      status: 'open',
+      source: 'local',
+      createdAt: 1,
+      updatedAt: 1,
+      messages: [{ id: 'm2', author: 'a', text: 'Convo note', createdAt: 1 }]
+    }
+
+    // A) 422 retry failure enqueues into outbox
+    failMode = '422-retry'
+    const res422 = await publishItemsToPr({
+      orca: capturedOrca,
+      backend: mockBackend,
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'paper',
+      prNumber: 201,
+      headOid,
+      projectRelToTop: '',
+      items: [{ kind: 'thread', thread: lineThread, opId: 'op_retry422_1' }],
+      mode: 'review',
+      allowDowngrade: true,
+      runner: 'remote'
+    })
+    assert.equal(res422.results[0].fidelity, 'failed')
+    let ob = await readOutbox(capturedOrca, 'github.com', 'acme', 'paper', 201)
+    assert.equal(ob.length, 1)
+    assert.equal(ob[0].opId, 'op_retry422_1')
+    assert.equal(ob[0].downgraded, true)
+
+    // B) mode === 'individual' failure + conversation failure enqueue into outbox
+    failMode = 'individual'
+    const resInd = await publishItemsToPr({
+      orca: capturedOrca,
+      backend: mockBackend,
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'paper',
+      prNumber: 202,
+      headOid,
+      projectRelToTop: '',
+      items: [
+        { kind: 'thread', thread: lineThread, opId: 'op_ind_12345' },
+        { kind: 'thread', thread: convoThread, opId: 'op_convo_123' }
+      ],
+      mode: 'individual',
+      runner: 'remote'
+    })
+    assert.equal(resInd.results.length, 2)
+    assert.ok(resInd.results.every((r) => r.fidelity === 'failed'))
+    ob = await readOutbox(capturedOrca, 'github.com', 'acme', 'paper', 202)
+    assert.deepEqual(
+      ob.map((e) => e.opId),
+      ['op_ind_12345', 'op_convo_123']
+    )
+
+    // C) enqueueOnFailure: false does NOT enqueue
+    await publishItemsToPr({
+      orca: capturedOrca,
+      backend: mockBackend,
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'paper',
+      prNumber: 203,
+      headOid,
+      projectRelToTop: '',
+      items: [
+        { kind: 'thread', thread: lineThread, opId: 'op_noq_12345' },
+        { kind: 'thread', thread: convoThread, opId: 'op_noq_67890' }
+      ],
+      mode: 'individual',
+      runner: 'remote',
+      enqueueOnFailure: false
+    })
+    assert.equal((await readOutbox(capturedOrca, 'github.com', 'acme', 'paper', 203)).length, 0)
+
+    // D) Multi-line suggestion span [startLine..endLine]:
+    // Patch only covers lines 1..3 (NOT line 4). Suggestion spanning lines 3..4 MUST downgrade to 'file'.
+    // Suggestion spanning lines 2..3 MUST publish as 'line' with start_line=2, line=3, and 2-line baseSlice!
+    failMode = 'ok'
+    postedPayloads.length = 0
+    const resSpan = await publishItemsToPr({
+      orca: capturedOrca,
+      backend: mockBackend,
+      host: 'github.com',
+      owner: 'acme',
+      repo: 'paper',
+      prNumber: 204,
+      headOid,
+      projectRelToTop: '',
+      items: [
+        {
+          kind: 'suggestion',
+          opId: 'op_span_ok12',
+          suggestion: {
+            id: 's_span_ok',
+            anchor: {
+              file: 'main.tex',
+              line: 2,
+              startCol: 0,
+              endCol: 6,
+              anchorText: 'Line 2\nLine 3',
+              beforeText: '',
+              afterText: '',
+              originalText: 'Line 2\nLine 3'
+            },
+            proposedText: 'New 2\nNew 3',
+            author: 'Alice',
+            status: 'pending',
+            source: 'local',
+            createdAt: 1,
+            updatedAt: 1
+          }
+        },
+        {
+          kind: 'suggestion',
+          opId: 'op_span_part',
+          suggestion: {
+            id: 's_span_partial',
+            anchor: {
+              file: 'main.tex',
+              line: 3,
+              startCol: 0,
+              endCol: 6,
+              anchorText: 'Line 3\nLine 4',
+              beforeText: '',
+              afterText: '',
+              originalText: 'Line 3\nLine 4'
+            },
+            proposedText: 'New 3\nNew 4',
+            author: 'Alice',
+            status: 'pending',
+            source: 'local',
+            createdAt: 1,
+            updatedAt: 1
+          }
+        }
+      ],
+      mode: 'review',
+      allowDowngrade: true,
+      runner: 'remote'
+    })
+    assert.equal(resSpan.results[0].fidelity, 'line')
+    assert.equal(resSpan.results[1].fidelity, 'file', 'Multi-line suggestion partially outside diff must downgrade to file')
+    const revPost = postedPayloads.find((p) => p.endpoint.endsWith('/reviews'))
+    const postedComments = (revPost?.body.comments ?? []) as Array<{
+      start_line?: number
+      line?: number
+      subject_type?: string
+      body: string
+    }>
+    assert.equal(postedComments[0].start_line, 2)
+    assert.equal(postedComments[0].line, 3)
+    assert.match(postedComments[0].body, /```suggestion\nNew 2\nNew 3\n```/)
+    assert.equal(postedComments[1].subject_type, 'file')
+  } finally {
+    await worker.deactivate()
+  }
+})

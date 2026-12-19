@@ -1181,3 +1181,101 @@ test('healConflictedRecord bounds work on many conflict blocks and viaGitHistory
   assert.equal(savedOnDisk.conflictRecovery?.rawText, corruptText)
   assert.equal(loaded.state.threads.find((t) => t.id === 't_evid')?.id, 't_evid')
 })
+
+test('Milestone 1 Review: empty stale lock recovery via mtimeMs, atomic pre-validated CAS in writeReviewTree, and invalid_params error codes', async () => {
+  // 1. withLocalReviewWriteLock reclaims empty (0-byte) stale lock file via st.mtimeMs
+  const lockTargetRaw = path.join(tmp, 'empty-lock-proj')
+  await fs.mkdir(lockTargetRaw, { recursive: true })
+  const lockTarget = await fs.realpath(lockTargetRaw)
+  const lockDir = path.join(os.tmpdir(), 'lumen-review-locks')
+  await fs.mkdir(lockDir, { recursive: true })
+  const lockHash = createHash('sha256').update(lockTarget).digest('hex')
+  const lockPath = path.join(lockDir, `${lockHash}.lock`)
+  await fs.writeFile(lockPath, '', 'utf8')
+  const staleDate = new Date(Date.now() - 60_000)
+  await fs.utimes(lockPath, staleDate, staleDate)
+
+  const ran = await withLocalReviewWriteLock(lockTarget, async () => 'acquired')
+  assert.equal(ran, 'acquired')
+
+  // 2. writeReviewTree pre-validates ALL expect hashes (writes & deletes) before mutating any file on disk
+  const casProj = path.join(tmp, 'atomic-cas-proj')
+  await fs.mkdir(casProj, { recursive: true })
+  const backend = new LocalCollabBackend(casProj)
+  const seedWrite = await backend.writeReviewTree({
+    writes: [
+      { rel: '.lumen-review/manifest.json', text: '{"schema":2}\n' },
+      { rel: '.lumen-review/threads/t_a.json', text: '{"id":"t_a","v":1}\n' },
+      { rel: '.lumen-review/threads/t_b.json', text: '{"id":"t_b","v":1}\n' },
+      { rel: '.lumen-review/threads/t_del.json', text: '{"id":"t_del","v":1}\n' }
+    ],
+    deletes: []
+  })
+  assert.equal(seedWrite.ok, true)
+  const shaA = createHash('sha256').update('{"id":"t_a","v":1}\n').digest('hex')
+
+  // Batch where t_a has valid expect, t_b has wrong expect, and t_del is in deletes -> MUST NOT mutate t_a or delete t_del
+  const casFail1 = await backend.writeReviewTree({
+    writes: [
+      { rel: '.lumen-review/threads/t_a.json', text: '{"id":"t_a","v":2}\n' },
+      { rel: '.lumen-review/threads/t_b.json', text: '{"id":"t_b","v":2}\n' }
+    ],
+    deletes: ['.lumen-review/threads/t_del.json'],
+    expect: {
+      '.lumen-review/threads/t_a.json': shaA,
+      '.lumen-review/threads/t_b.json': 'f'.repeat(64)
+    }
+  })
+  assert.equal(casFail1.ok, false)
+  assert.deepEqual(casFail1.conflicts, ['.lumen-review/threads/t_b.json'])
+  assert.equal(
+    await fs.readFile(path.join(casProj, '.lumen-review/threads/t_a.json'), 'utf8'),
+    '{"id":"t_a","v":1}\n',
+    't_a must NOT be partially mutated before t_b CAS failure'
+  )
+  assert.equal(
+    await fs.readFile(path.join(casProj, '.lumen-review/threads/t_del.json'), 'utf8'),
+    '{"id":"t_del","v":1}\n',
+    't_del must NOT be deleted when a write fails CAS'
+  )
+
+  // Batch where write t_a is valid, delete t_del has wrong expect -> MUST NOT mutate t_a or delete t_del
+  const casFail2 = await backend.writeReviewTree({
+    writes: [{ rel: '.lumen-review/threads/t_a.json', text: '{"id":"t_a","v":2}\n' }],
+    deletes: ['.lumen-review/threads/t_del.json'],
+    expect: {
+      '.lumen-review/threads/t_a.json': shaA,
+      '.lumen-review/threads/t_del.json': '0'.repeat(64)
+    }
+  })
+  assert.equal(casFail2.ok, false)
+  assert.deepEqual(casFail2.conflicts, ['.lumen-review/threads/t_del.json'])
+  assert.equal(
+    await fs.readFile(path.join(casProj, '.lumen-review/threads/t_a.json'), 'utf8'),
+    '{"id":"t_a","v":1}\n'
+  )
+
+  // 3. invalid_params (not invalid_location) on missing target / projectDir
+  await assert.rejects(
+    () => applyReviewOps({ projectDir: '', transport: new LocalTransport(), ops: [] }),
+    /invalid_params/
+  )
+  await assert.rejects(
+    () => saveReviewState({ projectDir: '', transport: new LocalTransport(), state: { version: 1, threads: [], suggestions: [] } }),
+    /invalid_params/
+  )
+  const host = mockHost({ capabilities: ['storage:own', 'settings:own'] })
+  const worker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        registerReviewHandlers(orca, { resolveTarget: async () => null })
+      }
+    },
+    { host }
+  )
+  try {
+    await assert.rejects(() => worker.request('review.load', {}), /invalid_params/)
+  } finally {
+    await worker.deactivate()
+  }
+})

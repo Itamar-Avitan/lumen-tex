@@ -296,6 +296,78 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
       },
       async request(name, data) {
         switch (name) {
+          case 'tex.tools':
+            return {
+              found: !window.__lumenHarness?.missingTools,
+              distribution: 'TeX Live 2025',
+              engines: window.__lumenHarness?.missingTools ? [] : ['xelatex', 'pdflatex'],
+              converter: null,
+              postscript: false,
+              message: null
+            };
+          case 'project.readFile': {
+            const rel = String(data?.rel || '');
+            const map = window.__lumenHarnessFiles || (window.__lumenHarnessFiles = {
+              'sections/method.tex': '\\\\section{Method}\\nSecondary file initial content.\\n',
+              'references.bib': '@article{kriegeskorte2008,\\n  title={Representational similarity analysis},\\n  author={Kriegeskorte, Nikolaus},\\n  year={2008}\\n}\\n'
+            });
+            const text = map[rel] ?? '% empty\\n';
+            return { rel, text, sha256: 'sha-' + rel, size: text.length, mtimeMs: 1700000000000 };
+          }
+          case 'project.writeFile': {
+            const rel = String(data?.rel || '');
+            const text = String(data?.text || '');
+            const map = window.__lumenHarnessFiles || (window.__lumenHarnessFiles = {});
+            const written = window.__lumenHarnessWrittenFiles || (window.__lumenHarnessWrittenFiles = []);
+            map[rel] = text;
+            written.push(rel);
+            return { ok: true, rel, sha256: 'sha-written-' + rel, size: text.length, mtimeMs: Date.now() };
+          }
+          case 'project.createFile': {
+            const rel = String(data?.rel || '');
+            const text = String(data?.text || '');
+            const map = window.__lumenHarnessFiles || (window.__lumenHarnessFiles = {});
+            const created = window.__lumenHarnessCreatedFiles || (window.__lumenHarnessCreatedFiles = []);
+            map[rel] = text;
+            created.push(rel);
+            return { ok: true, rel, sha256: 'sha-created-' + rel, size: text.length, mtimeMs: Date.now() };
+          }
+          case 'bib.zoteroStatus':
+            return { running: false, betterBibTex: false, endpoint: 'http://127.0.0.1:23119' };
+          case 'bib.search':
+            return {
+              ok: true,
+              results: [
+                {
+                  doi: '10.48550/arXiv.2010.11929',
+                  title: 'An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale',
+                  authors: 'Dosovitskiy, Alexey',
+                  year: '2021',
+                  venue: 'ICLR',
+                  key: 'dosovitskiy2021vit',
+                  bibtex: '@inproceedings{dosovitskiy2021vit,\\n  author = {Dosovitskiy, Alexey},\\n  title = {An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale},\\n  booktitle = {ICLR},\\n  year = {2021},\\n  doi = {10.48550/arXiv.2010.11929}\\n}'
+                }
+              ]
+            };
+          case 'bib.resolve': {
+            const ident = String(data?.identifier || '');
+            if (ident.includes('3442188.3445922')) {
+              return {
+                ok: true,
+                key: 'vaswani2017attention',
+                bibFile: 'references.bib',
+                summary: 'Vaswani et al., 2017',
+                bibtex: '@inproceedings{vaswani2017attention,\\n  title = {Attention Is All You Need},\\n  author = {Vaswani, Ashish},\\n  booktitle = {NeurIPS},\\n  year = {2017}\\n}'
+              };
+            }
+            return {
+              ok: true,
+              key: 'dosovitskiy2021vit',
+              bibFile: 'references.bib',
+              summary: 'Dosovitskiy et al., 2021',
+              bibtex: '@inproceedings{dosovitskiy2021vit,\\n  author = {Dosovitskiy, Alexey},\\n  title = {An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale},\\n  booktitle = {ICLR},\\n  year = {2021},\\n  doi = {10.48550/arXiv.2010.11929}\\n}'
+            };
+          }
           case 'latex.attach':
             return {
               sessionId: 'harness-1',
@@ -356,7 +428,7 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
                 { name: 'fig:setup', kind: 'figure', env: 'figure', file: 'main.tex', rel: 'main.tex', line: 22, envStartLine: 20, envEndLine: 25, caption: 'Pipeline with $\\alpha$-scaling.', graphics: ['fig1.png'], context: 'Pipeline figure' }
               ],
               citations: [{ key: 'kriegeskorte2008', author: 'Kriegeskorte', year: '2008', title: 'Representational similarity analysis', venue: 'Frontiers' }],
-              files: { tex: ['main.tex'], bib: [], images: ['fig1.png'] }
+              files: { tex: ['main.tex'], bib: ['references.bib'], images: ['fig1.png'] }
             };
           case 'project.listFiles':
             return {
@@ -421,9 +493,13 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
   };
 
   window.__lumenHarness = {
+    missingTools: false,
     setTheme(theme) {
       document.documentElement.classList.toggle('dark', theme === 'dark');
       emit(listeners, 'theme', theme);
+    },
+    emitPlugin(event, payload) {
+      emit(pluginListeners, event, payload);
     }
   };
 })();
@@ -440,7 +516,8 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.woff2': 'font/woff2',
   '.svg': 'image/svg+xml',
-  '.png': 'image/png'
+  '.png': 'image/png',
+  '.tex': 'text/plain; charset=utf-8'
 }
 
 const { outDir: requestedOutDir } = parseArgs(process.argv)
@@ -459,11 +536,25 @@ const sampleReview = buildClusteredReviewState(sampleTex)
 const samplePdfBase64 = buildSamplePdfBytes().toString('base64')
 const harnessHtml = buildHarnessHtml(sampleTex, sampleReview, samplePdfBase64)
 
+const TEMPLATES_DIR = resolve(ROOT, 'templates')
+
 const server = createServer((req, res) => {
   const urlPath = (req.url || '/').split('?')[0]
   if (urlPath === '/harness.html' || urlPath === '/') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(harnessHtml)
+    return
+  }
+  if (urlPath.startsWith('/templates/')) {
+    const tplRel = urlPath.slice('/templates/'.length)
+    const tplTarget = resolve(TEMPLATES_DIR, tplRel)
+    if (!tplTarget.startsWith(TEMPLATES_DIR) || !existsSync(tplTarget)) {
+      res.writeHead(404)
+      res.end('Not found')
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+    res.end(readFileSync(tplTarget))
     return
   }
   const rel = urlPath.replace(/^\/+/, '')
@@ -706,6 +797,7 @@ with sync_playwright() as p:
           selCount: document.querySelectorAll('.cm-selectionBackground').length
         };
       }
+      const btns = Array.from(pill.querySelectorAll('.lt-sel-pill-btn')).map(b => (b.textContent || '').trim());
       const pr = pill.getBoundingClientRect();
       const sel = window.getSelection();
       const selRects = [];
@@ -723,16 +815,41 @@ with sync_playwright() as p:
         const hit = !(pr.bottom <= sr.top + 0.5 || sr.bottom <= pr.top + 0.5 || pr.right <= sr.left + 0.5 || sr.right <= pr.left + 0.5);
         if (hit) overlaps.push({ pill: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right }, sel: sr });
       }
-      return { found: true, selRectCount: selRects.length, overlaps, pillRect: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right } };
+      return { found: true, btns, selRectCount: selRects.length, overlaps, pillRect: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right } };
     }""")
     record(
         "selection_pill_no_overlap",
         pill_check.get("found") and pill_check.get("selRectCount", 0) > 0 and len(pill_check.get("overlaps", [])) == 0,
         json.dumps(pill_check)
     )
+    pill_btns = pill_check.get("btns", [])
+    record(
+        "selection_pill_has_cite_and_ask_agent",
+        any("Cite" in b for b in pill_btns) and any("Ask Agent" in b for b in pill_btns),
+        json.dumps(pill_btns)
+    )
     shot_pill = os.path.join(out_dir, "harness-sel-pill.png")
     page.screenshot(path=shot_pill)
     results["screenshots"].append(shot_pill)
+
+    # Open CiteModal from Selection Pill, filter .bib entries, and close with Escape
+    cite_pill_btn = page.locator(".lt-sel-pill-btn", has_text="Cite")
+    cite_modal_ok = False
+    cite_modal_detail = {}
+    if cite_pill_btn.count() > 0:
+        cite_pill_btn.first.click()
+        page.wait_for_timeout(180)
+        cite_input = page.locator(".lt-cite-modal .lt-cite-search-input")
+        if cite_input.count() > 0:
+            cite_input.first.fill("krieg")
+            page.wait_for_timeout(100)
+            cite_items = page.evaluate("""() => Array.from(document.querySelectorAll('.lt-cite-modal .lt-cite-key')).map(el => el.textContent?.trim() || '')""")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+            closed = page.evaluate("() => { const m = document.querySelector('.lt-cite-modal'); return !m || m.offsetParent === null; }")
+            cite_modal_ok = ("kriegeskorte2008" in cite_items) and closed
+            cite_modal_detail = {"items": cite_items, "closed": closed}
+    record("cite_modal_open_filter_close", cite_modal_ok, json.dumps(cite_modal_detail))
 
     # Clear selection
     page.keyboard.press("Escape")
@@ -1085,7 +1202,7 @@ with sync_playwright() as p:
         }""")
         record("toolbar_not_clipped_after_scroll_into_view", tb_rect["top"] >= 0 and tb_rect["docScrollTop"] == 0, json.dumps(tb_rect))
 
-    # ---- 3b. Project Files Explorer (Categories | Folders + Hidden drawer)
+    # ---- 3b. Project Files Explorer (Categories | Folders + Hidden drawer + Outline tab)
     if overflow_btn.count() > 0:
         overflow_btn.click()
         page.wait_for_timeout(120)
@@ -1139,10 +1256,386 @@ with sync_playwright() as p:
                 and not bool(folders_info.get("overflow")),
                 json.dumps({"categories": cat_info, "folders": folders_info})
             )
-            close_files = page.locator(".lt-file-sidebar .lt-file-sidebar-header .lt-icon-btn").last
+            # Files | Outline sidebar tab switch
+            outline_tab_btn = page.locator(".lt-file-sidebar .lt-sidebar-primary-tab", has_text="Outline")
+            files_tab_btn = page.locator(".lt-file-sidebar .lt-sidebar-primary-tab", has_text="Files")
+            outline_tab_ok = False
+            if outline_tab_btn.count() > 0:
+                outline_tab_btn.first.click()
+                page.wait_for_timeout(150)
+                outline_info = page.evaluate("""() => {
+                  const list = document.querySelector('.lt-sidebar-outline-list');
+                  const items = list ? list.querySelectorAll('button, .lt-sidebar-heatmap-item').length : 0;
+                  return { visible: Boolean(list && list.offsetParent !== null), items };
+                }""")
+                outline_tab_ok = bool(outline_info.get("visible")) and int(outline_info.get("items", 0)) > 0
+                if files_tab_btn.count() > 0:
+                    files_tab_btn.first.click()
+                    page.wait_for_timeout(100)
+            record("files_outline_sidebar_tabs", outline_tab_ok, json.dumps({"outline_tab_ok": outline_tab_ok}))
+            close_files = page.locator(".lt-file-sidebar .lt-sidebar-header .lt-icon-btn").last
             if close_files.count() > 0:
                 close_files.click()
                 page.wait_for_timeout(120)
+
+    # ---- 3c. Milestone 4 UI assertions: 900px toolbar, 340px narrow PDF header, 2-Up & Fit Page, spellcheck & word stats, modal Tab trap & Escape
+    page.set_viewport_size({"width": 900, "height": 700})
+    page.wait_for_timeout(150)
+    tb_900 = page.evaluate("""() => {
+      const tb = document.querySelector('.lt-toolbar');
+      const more = document.querySelector('.lt-more-btn');
+      return {
+        tbOverflow: tb ? tb.scrollWidth > tb.clientWidth + 2 : true,
+        moreVisible: Boolean(more && more.offsetParent !== null)
+      };
+    }""")
+    record("responsive_toolbar_900px", (not tb_900["tbOverflow"]) and tb_900["moreVisible"], json.dumps(tb_900))
+
+    # Word stats & spellcheck toggle
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.wait_for_timeout(150)
+    ws_text = page.evaluate("() => document.querySelector('.lt-word-stats-pill')?.textContent?.trim() || ''")
+    spell_ok = False
+    if overflow_btn.count() > 0:
+        overflow_btn.click()
+        page.wait_for_timeout(120)
+        sp_item = page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='spellcheck']")
+        if sp_item.count() > 0:
+            before_sp = sp_item.first.get_attribute("aria-checked")
+            sp_item.first.click()
+            page.wait_for_timeout(120)
+            after_sp = sp_item.first.get_attribute("aria-checked")
+            spell_ok = (before_sp != after_sp)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(80)
+    record("spellcheck_and_word_stats_controls", bool(ws_text) and spell_ok, json.dumps({"wordStats": ws_text, "spellToggled": spell_ok}))
+
+    # PDF 2-Up & Fit Page
+    fit_btn = page.locator(".lt-pdf-header button[title*='Fit page'], .lt-pdf-header button[aria-label*='Fit page']")
+    two_up_btn = page.locator(".lt-pdf-header button[title*='2-up'], .lt-pdf-header button[aria-label*='2-up'], .lt-pdf-header button[title*='2-Up']")
+    pdf_controls_ok = False
+    if fit_btn.count() > 0 and two_up_btn.count() > 0:
+        fit_btn.first.click()
+        two_up_btn.first.click()
+        page.wait_for_timeout(180)
+        pdf_controls_ok = page.evaluate("""() => {
+          const twoUpPressed = document.querySelector(".lt-pdf-header button[aria-label*='2-up'], .lt-pdf-header button[title*='2-up'], .lt-pdf-header button[title*='2-Up']")?.getAttribute('aria-pressed') === 'true';
+          const fitPressed = document.querySelector(".lt-pdf-header button[aria-label*='Fit page'], .lt-pdf-header button[title*='Fit page']")?.getAttribute('aria-pressed') === 'true';
+          return twoUpPressed && fitPressed;
+        }""")
+        two_up_btn.first.click()
+        page.wait_for_timeout(100)
+    record("pdf_two_up_and_fit_page", pdf_controls_ok, json.dumps({"pdf_controls_ok": pdf_controls_ok}))
+
+    # Narrow PDF header (340px container width)
+    narrow_pdf_info = page.evaluate("""() => {
+      const pdf = document.querySelector('.lt-pdf-pane');
+      const hdr = document.querySelector('.lt-pdf-header');
+      if (!pdf || !hdr) return { ok: false };
+      const prevStyle = pdf.getAttribute('style') || '';
+      pdf.style.flex = '0 0 340px';
+      pdf.style.width = '340px';
+      const rect = hdr.getBoundingClientRect();
+      const more = hdr.querySelector('.lt-pdf-more-btn');
+      const moreVisible = Boolean(more && getComputedStyle(more).display !== 'none');
+      const overflow = hdr.scrollWidth > hdr.clientWidth + 2;
+      pdf.setAttribute('style', prevStyle);
+      return { ok: !overflow && moreVisible && rect.width <= 345, width: rect.width, overflow, moreVisible };
+    }""")
+    record("narrow_pdf_header_340px", bool(narrow_pdf_info.get("ok")), json.dumps(narrow_pdf_info))
+
+    # Modal Tab focus trap + Escape focus return
+    trap_ok = False
+    trap_detail = {}
+    if overflow_btn.count() > 0:
+        overflow_btn.first.focus()
+        overflow_btn.click()
+        page.wait_for_timeout(120)
+        tpl_item = page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='template']")
+        if tpl_item.count() > 0:
+            tpl_item.first.click()
+            page.wait_for_timeout(180)
+            inside_all = True
+            for _ in range(8):
+                page.keyboard.press("Tab")
+                in_dlg = page.evaluate("() => Boolean(document.activeElement && document.activeElement.closest('[role=\"dialog\"]'))")
+                if not in_dlg:
+                    inside_all = False
+                    break
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+            closed_after_esc = page.evaluate("() => { const d = document.querySelector('.lt-wizard-dialog[role=\"dialog\"]'); return !d || d.offsetParent === null; }")
+            trap_ok = inside_all and closed_after_esc
+            trap_detail = {"inside_all": inside_all, "closed_after_esc": closed_after_esc}
+    record("modal_tab_focus_trap_and_escape", trap_ok, json.dumps(trap_detail))
+
+    # ---- 3d. Cycle 3 integration checks: unclosed \begin{itemize}, secondary edit retention, SshSetupModal, page venue budget, zero {placeholder} leaks
+    # 1) Secondary file unsaved edit retention across file switch
+    sec_retain_ok = False
+    sec_retain_detail = {}
+    if overflow_btn.count() > 0:
+        overflow_btn.click()
+        page.wait_for_timeout(120)
+        fi = page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='files']")
+        if fi.count() > 0:
+            fi.first.click()
+            page.wait_for_timeout(180)
+
+    method_row = page.locator(".lt-file-sidebar .lt-file-row", has_text="method.tex")
+    main_row = page.locator(".lt-file-sidebar .lt-file-row", has_text="main.tex")
+    if method_row.count() > 0 and main_row.count() > 0:
+        method_row.first.click()
+        page.wait_for_timeout(220)
+        sec_banner_before = page.evaluate("() => document.querySelector('.lt-secondary-banner')?.textContent || ''")
+        page.locator(".cm-editor:visible .cm-content").first.click()
+        page.keyboard.type("UNSAVED_SECONDARY_MARKER ")
+        page.wait_for_timeout(120)
+        main_row.first.click()
+        page.wait_for_timeout(200)
+        method_row.first.click()
+        page.wait_for_timeout(200)
+        sec_text_after = page.evaluate("""() => {
+          const vis = Array.from(document.querySelectorAll('.cm-editor')).find(el => el.offsetParent !== null);
+          return vis ? vis.textContent || '' : '';
+        }""")
+        sec_retain_ok = ("sections/method.tex" in sec_banner_before) and ("UNSAVED_SECONDARY_MARKER" in sec_text_after)
+        sec_retain_detail = {"banner": sec_banner_before, "hasMarker": "UNSAVED_SECONDARY_MARKER" in sec_text_after}
+        main_row.first.click()
+        page.wait_for_timeout(200)
+    close_files2 = page.locator(".lt-file-sidebar .lt-sidebar-header .lt-icon-btn").last
+    if close_files2.count() > 0 and page.locator(".lt-file-sidebar:not([hidden])").count() > 0:
+        close_files2.click()
+        page.wait_for_timeout(100)
+    record("secondary_file_unsaved_edit_retention", sec_retain_ok, json.dumps(sec_retain_detail))
+
+    # 2) Unclosed \begin{itemize} does not freeze UI thread (folding loop guard)
+    page.locator(".cm-editor:visible .cm-content").first.click()
+    page.keyboard.press("Meta+Home")
+    page.keyboard.press("Control+Home")
+    page.keyboard.type("% !LUMEN budget = 8pages\n")
+    page.keyboard.press("End")
+    page.keyboard.type("\n\\begin{itemize}\n\\item live item")
+    page.wait_for_timeout(250)
+    fold_alive = page.evaluate("""() => {
+      const vis = Array.from(document.querySelectorAll('.cm-editor')).find(el => el.offsetParent !== null);
+      const txt = vis ? vis.textContent || '' : '';
+      return { lineCount: document.querySelectorAll('.cm-line').length, hasBegin: txt.includes('itemize') };
+    }""")
+    record("unclosed_begin_itemize_no_freeze", fold_alive["lineCount"] > 0 and fold_alive["hasBegin"], json.dumps(fold_alive))
+
+    # 3) Page-based Venue Budget gauge visibility (% !LUMEN budget = 8pages)
+    page.click(".lt-compile-btn")
+    page.wait_for_timeout(300)
+    venue_info = page.evaluate("""() => {
+      const wrap = document.querySelector('.lt-budget-wrap');
+      const gauge = document.querySelector('.lt-venue-gauge');
+      const label = document.querySelector('.lt-venue-label')?.textContent?.trim() || '';
+      return { visible: Boolean(wrap && !wrap.hidden && gauge && gauge.offsetParent !== null), label };
+    }""")
+    record("page_based_venue_budget_gauge_visible", venue_info["visible"] and "/ 8 pp" in venue_info["label"], json.dumps(venue_info))
+
+    # 4) SshSetupModal open/close via Diagnostics missing-tools CTA
+    page.evaluate("""() => {
+      window.__lumenHarness.missingTools = true;
+      window.__lumenHarness.emitPlugin('build.changed', {
+        version: 99,
+        root: '/tmp/lumen-harness/main.tex',
+        rootDir: '/tmp/lumen-harness',
+        projectDir: '/tmp/lumen-harness',
+        hostKey: 'local',
+        workspaceId: 'ws-harness',
+        name: 'main.tex',
+        engine: 'xelatex',
+        status: 'failed',
+        rev: 1,
+        pdfSize: 0,
+        chunks: 0,
+        outDir: '/tmp/lumen-harness/build',
+        isRemote: false,
+        upload: null,
+        result: {
+          ok: false,
+          produced: false,
+          durationMs: 25,
+          usedLatexmk: false,
+          issues: [],
+          requirements: [{ key: 'pdflatex', title: 'pdflatex not found', detail: 'Install TeX Live', install: ['brew install --cask mactex'] }],
+          logTail: ''
+        }
+      });
+    }""")
+    page.wait_for_timeout(200)
+    ssh_btn = page.locator(".lt-diagnostics-drawer button", has_text="Configure SSH compile")
+    ssh_modal_ok = False
+    ssh_modal_detail = {}
+    if ssh_btn.count() > 0:
+        ssh_btn.first.click()
+        page.wait_for_timeout(180)
+        ssh_open = page.evaluate("() => { const d = document.querySelector('.lt-ssh-modal[aria-modal=\"true\"]'); return Boolean(d && d.offsetParent !== null); }")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+        ssh_closed = page.evaluate("() => { const d = document.querySelector('.lt-ssh-modal'); return !d || d.offsetParent === null; }")
+        ssh_modal_ok = ssh_open and ssh_closed
+        ssh_modal_detail = {"opened": ssh_open, "closed": ssh_closed}
+    close_diag2 = page.locator(".lt-diagnostics-drawer .lt-icon-btn")
+    if close_diag2.count() > 0 and page.locator(".lt-diagnostics-drawer:not([hidden])").count() > 0:
+        close_diag2.first.click()
+        page.wait_for_timeout(100)
+    record("ssh_setup_modal_open_close", ssh_modal_ok, json.dumps(ssh_modal_detail))
+
+    # 5) CiteModal Crossref search (with DOI) + BibTeX persistence
+    cite_modal_ok = False
+    cite_modal_detail = {}
+    cite_btn = page.locator(".lt-cite-btn:visible")
+    if cite_btn.count() > 0:
+        cite_btn.first.click()
+    elif overflow_btn.count() > 0:
+        overflow_btn.click()
+        page.wait_for_timeout(100)
+        ov_cite = page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='cite']")
+        if ov_cite.count() > 0:
+            ov_cite.first.click()
+    page.wait_for_timeout(150)
+    cite_input = page.locator(".lt-cite-modal .lt-cite-search-input")
+    crossref_btn = page.locator(".lt-cite-modal .lt-cite-crossref-btn")
+    if cite_input.count() > 0 and crossref_btn.count() > 0:
+        cite_input.first.fill("Image is Worth 16x16")
+        crossref_btn.first.click()
+        page.wait_for_timeout(200)
+        add_btn = page.locator(".lt-cite-modal .lt-cite-online-item .lt-cite-add-btn")
+        if add_btn.count() > 0:
+            add_btn.first.click()
+            page.wait_for_timeout(200)
+        cite_modal_detail = page.evaluate("""() => {
+          const dlg = document.querySelector('.lt-cite-modal');
+          const closed = !dlg || dlg.offsetParent === null;
+          const bibText = (window.__lumenHarnessFiles || {})['references.bib'] || '';
+          const written = window.__lumenHarnessWrittenFiles || [];
+          const vis = Array.from(document.querySelectorAll('.cm-editor')).find(el => el.offsetParent !== null);
+          const edText = vis ? vis.textContent || '' : '';
+          return {
+            closed,
+            writtenCount: written.filter(r => r === 'references.bib').length,
+            bibUpdated: bibText.includes('dosovitskiy2021vit'),
+            editorUpdated: edText.includes('dosovitskiy2021vit')
+          };
+        }""")
+        cite_modal_ok = (
+            bool(cite_modal_detail.get("closed"))
+            and int(cite_modal_detail.get("writtenCount", 0)) >= 1
+            and bool(cite_modal_detail.get("bibUpdated"))
+            and bool(cite_modal_detail.get("editorUpdated"))
+        )
+        if not cite_modal_detail.get("closed"):
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(100)
+    record("cite_modal_crossref_search_and_insert", cite_modal_ok, json.dumps(cite_modal_detail))
+
+    # 5b) Direct DOI lookup via bib.resolve persists to references.bib
+    doi_resolve_ok = False
+    doi_resolve_detail = {}
+    if cite_btn.count() > 0:
+        cite_btn.first.click()
+    elif overflow_btn.count() > 0:
+        overflow_btn.click()
+        page.wait_for_timeout(100)
+        ov_cite2 = page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='cite']")
+        if ov_cite2.count() > 0:
+            ov_cite2.first.click()
+    page.wait_for_timeout(150)
+    cite_input2 = page.locator(".lt-cite-modal .lt-cite-search-input")
+    lookup_btn = page.locator(".lt-cite-modal .lt-cite-lookup-btn")
+    if cite_input2.count() > 0 and lookup_btn.count() > 0:
+        cite_input2.first.fill("10.1145/3442188.3445922")
+        lookup_btn.first.click()
+        page.wait_for_timeout(200)
+        doi_resolve_detail = page.evaluate("""() => {
+          const dlg = document.querySelector('.lt-cite-modal');
+          const closed = !dlg || dlg.offsetParent === null;
+          const bibText = (window.__lumenHarnessFiles || {})['references.bib'] || '';
+          const written = window.__lumenHarnessWrittenFiles || [];
+          const vis = Array.from(document.querySelectorAll('.cm-editor')).find(el => el.offsetParent !== null);
+          const edText = vis ? vis.textContent || '' : '';
+          return {
+            closed,
+            writtenCount: written.filter(r => r === 'references.bib').length,
+            bibUpdated: bibText.includes('vaswani2017attention'),
+            editorUpdated: edText.includes('vaswani2017attention')
+          };
+        }""")
+        doi_resolve_ok = (
+            bool(doi_resolve_detail.get("closed"))
+            and int(doi_resolve_detail.get("writtenCount", 0)) >= 2
+            and bool(doi_resolve_detail.get("bibUpdated"))
+            and bool(doi_resolve_detail.get("editorUpdated"))
+        )
+        if not doi_resolve_detail.get("closed"):
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(100)
+    record("cite_modal_doi_resolve_persists_bib", doi_resolve_ok, json.dumps(doi_resolve_detail))
+
+    # 6) TemplateModal Multi-File Paper Project scaffold creation
+    scaffold_ok = False
+    scaffold_detail = {}
+    if overflow_btn.count() > 0:
+        overflow_btn.click()
+        page.wait_for_timeout(120)
+        tpl_item2 = page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='template']")
+        if tpl_item2.count() > 0:
+            tpl_item2.first.click()
+            page.wait_for_timeout(180)
+            mf_card = page.locator(".lt-template-dialog .lt-template-card[data-template-id='multi-file-paper']")
+            if mf_card.count() > 0:
+                mf_card.first.click()
+                page.wait_for_timeout(100)
+                create_btn = page.locator(".lt-template-dialog .lt-primary-btn")
+                if create_btn.count() > 0:
+                    create_btn.first.click()
+                    page.wait_for_timeout(250)
+            scaffold_detail = page.evaluate("""() => {
+              const dlg = document.querySelector('.lt-template-dialog');
+              const closed = !dlg || dlg.offsetParent === null;
+              const created = window.__lumenHarnessCreatedFiles || [];
+              const files = window.__lumenHarnessFiles || {};
+              return {
+                closed,
+                created,
+                hasIntro: typeof files['sections/intro.tex'] === 'string' && files['sections/intro.tex'].includes('\\\\section{Introduction}'),
+                hasBib: typeof files['references.bib'] === 'string' && files['references.bib'].includes('@article{example2025'),
+                hasMain: typeof files['main.tex'] === 'string' && files['main.tex'].includes('\\\\input{sections/intro}')
+              };
+            }""")
+            scaffold_ok = (
+                bool(scaffold_detail.get("closed"))
+                and bool(scaffold_detail.get("hasIntro"))
+                and bool(scaffold_detail.get("hasBib"))
+                and bool(scaffold_detail.get("hasMain"))
+            )
+            if not scaffold_detail.get("closed"):
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(100)
+    record("template_modal_multi_file_scaffold", scaffold_ok, json.dumps(scaffold_detail))
+
+    # 7) Zero raw {placeholder} leaks in rendered UI chrome
+    placeholder_leaks = page.evaluate("""() => {
+      const re = /\\{(?:keys|path|fileCount|filename|ext|severity|location|message|name|count|n|page|total|host|used|limit|unit|state|file|line|pkg|cmd|author|time|m|start|end|label|agent|branch|base|target|id|ahead|behind|minutes|seconds|number|login|ratio|rows|cols)\\}/g;
+      const selectors = ['.lt-toolbar', '.lt-editor-bar', '.lt-file-sidebar', '.lt-pdf-pane', '.lt-review-rail', '.lt-diagnostics-drawer', '.lt-toast-host', '.lt-focus-pill'];
+      const leaks = [];
+      for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (!el) continue;
+        const txt = el.textContent || '';
+        const matches = txt.match(re);
+        if (matches) leaks.push({ sel, matches });
+        for (const titled of el.querySelectorAll('[title], [aria-label]')) {
+          const t = (titled.getAttribute('title') || '') + ' ' + (titled.getAttribute('aria-label') || '');
+          const tm = t.match(re);
+          if (tm) leaks.push({ sel: sel + ' attr', matches: tm, t: t.slice(0, 80) });
+        }
+      }
+      return leaks;
+    }""")
+    record("zero_raw_placeholder_leaks_in_dom", len(placeholder_leaks) == 0, json.dumps(placeholder_leaks))
 
     # ---- 4. prefers-reduced-motion honored
     page.emulate_media(reduced_motion="reduce")

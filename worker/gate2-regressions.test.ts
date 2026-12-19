@@ -148,20 +148,21 @@ test('Regression #3: remote-helper.py validate_git_rev rejects ".." path travers
   execFileSync('git', ['-C', repoDir, 'commit', '-m', 'init'], { stdio: 'ignore' })
 
   const helperPath = path.resolve('worker/transport/remote-helper.py')
-  const diffProc = spawnSync('python3', [helperPath], {
+  const diffProc = spawnSync('python3', ['-B', helperPath], {
     input: JSON.stringify({
       op: 'git_diff',
       workspaceRoot: repoDir,
       baseRev: '../etc/passwd',
       targetRev: 'WORKTREE'
     }),
-    encoding: 'utf8'
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
   })
   assert.equal(diffProc.status, 0)
   const diffOut = JSON.parse(diffProc.stdout.trim()) as { ok: boolean; error?: string }
   assert.equal(diffOut.ok, false, 'remote-helper.py git_diff must reject "../etc/passwd" as git rev')
 
-  const latexdiffProc = spawnSync('python3', [helperPath], {
+  const latexdiffProc = spawnSync('python3', ['-B', helperPath], {
     input: JSON.stringify({
       op: 'git_latexdiff',
       workspaceRoot: repoDir,
@@ -169,7 +170,8 @@ test('Regression #3: remote-helper.py validate_git_rev rejects ".." path travers
       baseRev: '../etc/passwd',
       targetRev: 'WORKTREE'
     }),
-    encoding: 'utf8'
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
   })
   assert.equal(latexdiffProc.status, 0)
   const latexdiffOut = JSON.parse(latexdiffProc.stdout.trim()) as { ok: boolean; error?: string }
@@ -186,9 +188,10 @@ test('remote-helper.py blocks symlinked .env aliases on read_file/write_file and
 
   const helperPath = path.resolve('worker/transport/remote-helper.py')
   const runHelper = (req: Record<string, unknown>) => {
-    const proc = spawnSync('python3', [helperPath], {
+    const proc = spawnSync('python3', ['-B', helperPath], {
       input: JSON.stringify(req),
-      encoding: 'utf8'
+      encoding: 'utf8',
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
     })
     assert.equal(proc.status, 0, `stderr=${proc.stderr}`)
     return JSON.parse(proc.stdout.trim()) as Record<string, unknown>
@@ -294,7 +297,7 @@ test('remote-helper.py op_compile materializes .bib overlays without mutating sy
   const overlayBib = '@article{overlaidEntry,title={Overlaid},year={2026}}\n'
   const env = { ...process.env, HOME: fakeHome, PATH: `${fakeBin}:${process.env.PATH ?? ''}` }
 
-  const compileProc = spawnSync('python3', [helperPath], {
+  const compileProc = spawnSync('python3', ['-B', helperPath], {
     input: JSON.stringify({
       op: 'compile',
       workspaceRoot: ws,
@@ -332,7 +335,7 @@ test('remote-helper.py op_compile materializes .bib overlays without mutating sy
   assert.equal(compileOut.buildHash, expectedBuildHash)
 
   // Passing matching knownPdfSha256 skips base64 PDF transfer cleanly
-  const compileProc2 = spawnSync('python3', [helperPath], {
+  const compileProc2 = spawnSync('python3', ['-B', helperPath], {
     input: JSON.stringify({
       op: 'compile',
       workspaceRoot: ws,
@@ -362,7 +365,7 @@ test('remote-helper.py op_compile materializes .bib overlays without mutating sy
   assert.equal(compileOut2.pdfB64, null)
 
   // op_scan_project Figure Peek metadata parity
-  const scanProc = spawnSync('python3', [helperPath], {
+  const scanProc = spawnSync('python3', ['-B', helperPath], {
     input: JSON.stringify({ op: 'scan_project', workspaceRoot: ws, mainTexRel: 'main.tex' }),
     encoding: 'utf8',
     env
@@ -556,7 +559,7 @@ test('remote-helper.py STDIN_WATCH EOF kills active op_compile child and grandch
     `src=open(${JSON.stringify(helperPath)},'rb').read();` +
     "exec(compile(src,'remote-helper.py','exec'),{'__name__':'__main__','REQ':req,'STDIN_WATCH':True})"
 
-  const child = spawn('python3', ['-c', boot], { env, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn('python3', ['-B', '-c', boot], { env: { ...env, PYTHONDONTWRITEBYTECODE: '1' }, stdio: ['pipe', 'pipe', 'pipe'] })
   child.stdin.write(`${reqB64}\n`)
 
   const deadline = Date.now() + 5000
@@ -603,7 +606,7 @@ test('remote-helper.py STDIN_WATCH EOF kills active op_compile child and grandch
   const concEnv = { ...process.env, HOME: fakeHome, PATH: `${concBin}${path.delimiter}${process.env.PATH ?? ''}` }
   const runAsyncCompile = (tag: string) =>
     new Promise<string>((resolve, reject) => {
-      const proc = spawn('python3', [helperPath], { env: concEnv, stdio: ['pipe', 'pipe', 'pipe'] })
+      const proc = spawn('python3', ['-B', helperPath], { env: { ...concEnv, PYTHONDONTWRITEBYTECODE: '1' }, stdio: ['pipe', 'pipe', 'pipe'] })
       let stdout = ''
       let stderr = ''
       proc.stdout.on('data', (c) => { stdout += c.toString('utf8') })
@@ -684,9 +687,10 @@ test('SshTransport persists failed preamble state via op_invalidate_preamble and
           } as unknown as T
         }
         if (op === 'invalidate_preamble') {
-          const proc = spawnSync('python3', [path.resolve('worker/transport/remote-helper.py')], {
+          const proc = spawnSync('python3', ['-B', path.resolve('worker/transport/remote-helper.py')], {
             input: JSON.stringify({ op: 'invalidate_preamble', ...req }),
-            encoding: 'utf8'
+            encoding: 'utf8',
+            env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
           })
           return JSON.parse(proc.stdout.trim()) as T
         }

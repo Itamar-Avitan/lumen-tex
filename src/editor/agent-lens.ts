@@ -596,7 +596,7 @@ class ConflictWidget extends WidgetType {
     outsidePane.className = 'lt-conflict-pane lt-conflict-pane-outside'
     const outsideLbl = document.createElement('div')
     outsideLbl.className = 'lt-conflict-pane-label'
-    outsideLbl.textContent = 'Outside'
+    outsideLbl.textContent = uiText('agentLensOutsideLabel')
     const outsidePre = document.createElement('pre')
     outsidePre.className = 'lt-conflict-code'
     outsidePre.textContent = this.block.outsideText || '(empty)'
@@ -606,7 +606,7 @@ class ConflictWidget extends WidgetType {
     minePane.className = 'lt-conflict-pane lt-conflict-pane-mine'
     const mineLbl = document.createElement('div')
     mineLbl.className = 'lt-conflict-pane-label'
-    mineLbl.textContent = 'Mine'
+    mineLbl.textContent = uiText('agentLensMineLabel')
     const minePre = document.createElement('pre')
     minePre.className = 'lt-conflict-code'
     minePre.textContent = this.block.mineText || '(empty)'

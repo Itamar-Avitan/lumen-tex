@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto'
 import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { isCameraReadyDocument } from '../../src/latex/venues'
 import { CONFLICT_MINE, CONFLICT_OUTSIDE } from '../../src/merge'
 import type { CitationEntry, Issue, PreflightItem, PreflightReport, ProjectData } from '../../src/protocol'
 import { stripComments } from './project'
@@ -83,10 +84,20 @@ function normalizeDoi(doi: string): string {
     .toLowerCase()
 }
 
-function resolveDefaultBlindMode(scan: ProjectData, blind?: boolean): 'blind' | 'camera-ready' {
+function resolveDefaultBlindMode(
+  scan: ProjectData,
+  blind?: boolean,
+  preambleText?: string
+): 'blind' | 'camera-ready' {
   if (typeof blind === 'boolean') return blind ? 'blind' : 'camera-ready'
-  const opts = (scan.documentClassOptions ?? []).map((o) => o.trim().toLowerCase())
-  if (opts.some((o) => CAMERA_READY_OPTIONS.has(o))) return 'camera-ready'
+  if (
+    isCameraReadyDocument({
+      documentClassOptions: scan.documentClassOptions,
+      preambleText
+    })
+  ) {
+    return 'camera-ready'
+  }
   return 'blind'
 }
 
@@ -179,7 +190,6 @@ async function mapWithConcurrency<T, R>(
 
 export async function runPreflight(input: PreflightInput): Promise<PreflightReport> {
   const { projectDir, readFile, readFiles, listFiles, scan, issues = [], reviewAuthor, gitUserName } = input
-  const mode = resolveDefaultBlindMode(scan, input.blind)
   const venue = scan.venueBudget?.venue ?? scan.documentClass ?? null
 
   const blockers: PreflightItem[] = []
@@ -259,6 +269,14 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightRepo
     })
   }
 
+  const preambleText = [...texTexts.values()]
+    .map(({ raw }) => {
+      const idx = raw.indexOf('\\begin{document}')
+      return idx >= 0 ? raw.slice(0, idx) : raw
+    })
+    .join('\n')
+  const mode = resolveDefaultBlindMode(scan, input.blind, preambleText)
+
   // Gather graphics paths and known labels / citations
   const graphicsPaths: string[] = []
   const definedLabels = new Set((scan.labels ?? []).map((l) => l.name))
@@ -318,7 +336,7 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightRepo
       if (cmd === 'defcitealias' || cmd === 'newcites') continue
       const idx = m.index ?? 0
       const line = lineNumberAt(stripped, idx)
-      if (cmd === 'nocite' && m[2].trim() === '*') {
+      if (cmd === 'nocite' && m[2].split(',').some((s) => s.trim() === '*')) {
         hasNociteAll = true
         continue
       }

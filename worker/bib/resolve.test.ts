@@ -8,7 +8,8 @@ import {
   parseIdentifier,
   registerBibHandlers,
   resolveAndAddBib,
-  resolveBibIdentifier
+  resolveBibIdentifier,
+  searchCrossrefBibliography
 } from './resolve'
 import {
   DEFAULT_ZOTERO_ENDPOINT,
@@ -564,4 +565,126 @@ test('bib/zotero.ts enforces strict numeric loopback confinement and redirect/si
   )
   assert.equal(oversizedSync.ok, false)
   assert.match(oversizedSync.message ?? '', /4 MB/i)
+})
+
+test('Cycle 4: searchCrossrefBibliography and bib.search RPC search Crossref, format BibTeX, and deduplicate keys', async () => {
+  const seenUrls: string[] = []
+  const fakeSearchFetch = (async (url: string | URL | Request) => {
+    const u = String(url)
+    seenUrls.push(u)
+    return new Response(
+      JSON.stringify({
+        message: {
+          items: [
+            {
+              DOI: '10.1038/s41586-021-03819-2',
+              type: 'journal-article',
+              title: ['Highly accurate protein structure prediction with AlphaFold'],
+              author: [
+                { given: 'John', family: 'Jumper' },
+                { given: 'Demis', family: 'Hassabis' }
+              ],
+              'container-title': ['Nature'],
+              published: { 'date-parts': [[2021, 7, 15]] },
+              volume: '596',
+              issue: '7873',
+              page: '583-589'
+            },
+            {
+              DOI: '10.5555/second-alphafold',
+              type: 'proceedings-article',
+              title: ['Highly accurate protein structure prediction'],
+              author: [{ given: 'John', family: 'Jumper' }],
+              'container-title': ['NeurIPS'],
+              issued: { 'date-parts': [[2021]] }
+            }
+          ]
+        }
+      }),
+      { status: 200 }
+    )
+  }) as typeof fetch
+
+  const res = await searchCrossrefBibliography('AlphaFold protein structure Jumper', {
+    existingCitations: [
+      {
+        key: 'jumper2021highly',
+        type: 'article',
+        title: 'Existing',
+        author: 'John Jumper',
+        year: '2021',
+        venue: 'Nature'
+      }
+    ],
+    fetchImpl: fakeSearchFetch
+  })
+  assert.equal(res.ok, true)
+  assert.equal(seenUrls.length, 1)
+  assert.match(seenUrls[0], /^https:\/\/api\.crossref\.org\/works\?query\.bibliographic=AlphaFold.*&rows=5$/)
+  assert.equal(res.results.length, 2)
+  assert.equal(res.results[0].doi, '10.1038/s41586-021-03819-2')
+  assert.equal(res.results[0].authors, 'John Jumper and Demis Hassabis')
+  assert.equal(res.results[0].year, '2021')
+  assert.equal(res.results[0].venue, 'Nature')
+  assert.equal(res.results[0].key, 'jumper2021highlyb')
+  assert.equal(res.results[1].key, 'jumper2021highlyc')
+  assert.match(res.results[0].bibtex ?? '', /^@article\{jumper2021highlyb,/)
+  assert.match(res.results[1].bibtex ?? '', /^@inproceedings\{jumper2021highlyc,/)
+
+  // Crafted item.DOI with braces/control chars/newlines cannot inject BibTeX fields or control chars
+  const craftedFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        message: {
+          items: [
+            {
+              DOI: '10.1000/abc}\r\n@misc{injected,note={evil}\x00',
+              type: 'journal-article',
+              title: ['Crafted DOI Test'],
+              author: [{ given: 'Alice', family: 'Smith' }],
+              issued: { 'date-parts': [[2025]] }
+            }
+          ]
+        }
+      }),
+      { status: 200 }
+    )) as typeof fetch
+  const craftedRes = await searchCrossrefBibliography('Crafted DOI Test', { fetchImpl: craftedFetch })
+  assert.equal(craftedRes.ok, true)
+  assert.equal(craftedRes.results.length, 1)
+  const craftedDoi = craftedRes.results[0].doi ?? ''
+  assert.equal(/[\x00-\x1f\x7f{}]/.test(craftedDoi), false)
+  const craftedBib = craftedRes.results[0].bibtex ?? ''
+  assert.equal(craftedBib.includes('@misc{injected'), false)
+  assert.match(craftedBib, /doi = \{10\.1000\/abc@miscinjected,note=evil\}/)
+
+  // Empty query fails cleanly
+  const emptyRes = await searchCrossrefBibliography('   ', { fetchImpl: fakeSearchFetch })
+  assert.equal(emptyRes.ok, false)
+  assert.deepEqual(emptyRes.results, [])
+
+  // bib.search RPC wiring
+  const host = mockHost()
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        registerBibHandlers(orca, {
+          resolveTarget: async () => null,
+          fetchImpl: fakeSearchFetch
+        })
+      }
+    },
+    { host }
+  )
+  try {
+    const rpcRes = (await worker.request('bib.search', { query: 'AlphaFold' })) as {
+      ok: boolean
+      results: Array<{ title: string; key?: string }>
+    }
+    assert.equal(rpcRes.ok, true)
+    assert.equal(rpcRes.results.length, 2)
+    assert.equal(rpcRes.results[0].key, 'jumper2021highly')
+  } finally {
+    await worker.deactivate()
+  }
 })

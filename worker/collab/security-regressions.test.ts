@@ -24,7 +24,9 @@ function runHelperAsync(
   env?: NodeJS.ProcessEnv
 ): Promise<{ status: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', [helperPath], { env: env ?? process.env })
+    const child = spawn('python3', ['-B', helperPath], {
+      env: { ...(env ?? process.env), PYTHONDONTWRITEBYTECODE: '1' }
+    })
     let stdout = ''
     let stderr = ''
     child.stdout?.on('data', (d) => (stdout += d.toString('utf8')))
@@ -36,10 +38,10 @@ function runHelperAsync(
 }
 
 function runHelperSync<T = Record<string, unknown>>(req: Record<string, unknown>, env?: NodeJS.ProcessEnv): T {
-  const proc = spawnSync('python3', [helperPath], {
+  const proc = spawnSync('python3', ['-B', helperPath], {
     input: JSON.stringify(req),
     encoding: 'utf8',
-    env: env ?? process.env
+    env: { ...(env ?? process.env), PYTHONDONTWRITEBYTECODE: '1' }
   })
   assert.equal(proc.status, 0, proc.stderr)
   return JSON.parse(proc.stdout.trim()) as T
@@ -482,4 +484,78 @@ test('Adversarial markup.ts probes: nested braces, \\iffalse, verbatim blocks, a
     { id: 's_sec', reason: 'section_title' },
     { id: 't_sec', reason: 'section_title' }
   ])
+})
+
+test('Milestone 1 Security: gitIgnoreWrite local rejects symlinks & writes atomically, gitResolveMerge rejects symlinked ancestors, collab.addRemote blocks injection', async () => {
+  const repo = path.join(tmp, 'sec-m1-repo')
+  const outside = path.join(tmp, 'sec-m1-outside')
+  await fs.mkdir(repo, { recursive: true })
+  await fs.mkdir(outside, { recursive: true })
+  await fs.writeFile(path.join(outside, 'target.txt'), 'untouched\n')
+  execFileSync('git', ['init', repo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'a@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Alice'])
+  await fs.writeFile(path.join(repo, 'main.tex'), 'hi\n')
+  execFileSync('git', ['-C', repo, 'add', 'main.tex'])
+  execFileSync('git', ['-C', repo, 'commit', '-m', 'init'])
+
+  // 1. gitIgnoreWrite local refuses symlinked .git/info/exclude
+  const infoDir = path.join(repo, '.git', 'info')
+  await fs.mkdir(infoDir, { recursive: true })
+  const exclPath = path.join(infoDir, 'exclude')
+  await fs.rm(exclPath, { force: true }).catch(() => {})
+  await fs.symlink(path.join(outside, 'target.txt'), exclPath)
+  const backend = new LocalCollabBackend(repo)
+  const ignRes = await backend.gitIgnoreWrite({ scope: 'local', text: '*.aux\n' })
+  assert.equal(ignRes.ok, false)
+  assert.equal(await fs.readFile(path.join(outside, 'target.txt'), 'utf8'), 'untouched\n')
+
+  // 2. gitResolveMerge refuses symlinked ancestor directory
+  await fs.symlink(outside, path.join(repo, 'symdir'))
+  await assert.rejects(
+    () =>
+      backend.gitResolveMerge({
+        action: 'complete',
+        resolutions: [{ rel: 'symdir/sub/pwn.tex', text: 'evil' }]
+      }),
+    /not_permitted/
+  )
+  assert.equal(await fs.stat(path.join(outside, 'sub', 'pwn.tex')).then(() => true, () => false), false)
+
+  // 3. collab.addRemote rejects -- option injection and userinfo @
+  const host = mockHost({
+    capabilities: ['storage:own', 'settings:own', 'secrets:own'],
+    results: { 'secrets.protection': { status: 'os-keyring' } }
+  })
+  const worker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        registerCollabHandlers(orca, {
+          resolveTarget: async () => ({
+            projectDir: repo,
+            rootDir: repo,
+            workspace: null,
+            transport: new LocalTransport()
+          })
+        })
+      }
+    },
+    { host }
+  )
+  try {
+    await assert.rejects(
+      () => worker.request('collab.addRemote', { name: '--upload-pack=evil', urlOrId: 'https://github.com/a/b.git' }),
+      /invalid_params/
+    )
+    await assert.rejects(
+      () => worker.request('collab.addRemote', { name: 'origin', urlOrId: 'https://user:tok@github.com/a/b.git' }),
+      /invalid_params/
+    )
+    await assert.rejects(
+      () => worker.request('collab.addRemote', { name: 'origin', urlOrId: 'ext::sh -c id' }),
+      /invalid_params/
+    )
+  } finally {
+    await worker.deactivate()
+  }
 })

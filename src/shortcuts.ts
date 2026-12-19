@@ -19,6 +19,8 @@ export type ShortcutId =
   | 'add-suggestion'
   | 'next-review-item'
   | 'prev-review-item'
+  | 'next-issue'
+  | 'prev-issue'
   | 'ask-agent'
   | 'insert-inline-math'
   | 'insert-display-math'
@@ -178,15 +180,15 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   },
   {
     id: 'next-review-item',
-    binding: 'F8',
-    cmKey: 'F8',
+    binding: 'Alt-F8',
+    cmKey: 'Alt-F8',
     group: 'Review',
     title: 'Next review item'
   },
   {
     id: 'prev-review-item',
-    binding: 'Shift-F8',
-    cmKey: 'Shift-F8',
+    binding: 'Shift-Alt-F8',
+    cmKey: 'Shift-Alt-F8',
     group: 'Review',
     title: 'Previous review item'
   },
@@ -219,6 +221,20 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     cmKey: 'Mod-Shift-j',
     group: 'Build',
     title: 'SyncTeX forward to PDF'
+  },
+  {
+    id: 'next-issue',
+    binding: 'F8',
+    cmKey: 'F8',
+    group: 'Build',
+    title: 'Next error or warning'
+  },
+  {
+    id: 'prev-issue',
+    binding: 'Shift-F8',
+    cmKey: 'Shift-F8',
+    group: 'Build',
+    title: 'Previous error or warning'
   },
 
   // Agents

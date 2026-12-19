@@ -17,9 +17,10 @@ import {
 } from '../src/protocol'
 import { fail, type ResolvedTarget } from './files'
 import { cacheFolder, JobQueue, keyOf, PictureCache, type Picture } from './tex/picture/cache'
-import { compilePicture, literalFolder, type CompileResult } from './tex/picture/compile'
+import { compilePicture, type CompileResult } from './tex/picture/compile'
 import { chooseEngine, documentClass, magicEngine, type EngineChoice } from './tex/picture/engine'
 import { findLatexmkrc, type RootFinder } from './tex/picture/root'
+import { sanitizeSvg } from './tex/picture/svg'
 import { pdfConverter } from './tex/picture/toolchain'
 import type { ToolchainCache } from './tex/picture/tools'
 
@@ -163,7 +164,7 @@ export function registerPictures(orca: OrcaWorkerApi, deps: PicturesDeps): void 
       allowLua?: unknown
     }
     if (location && (typeof location.file !== 'string' || !/^[^/\\\0]+$/.test(location.file) || location.file === '..')) {
-      fail('invalid_location', 'file must be a file name')
+      fail('invalid_params', 'file must be a file name')
     }
     if (!MODES.includes(mode as SnippetMode)) fail('invalid_params', `mode must be one of ${MODES.join(', ')}`)
     if (!Array.isArray(graphicsPath)) fail('invalid_params', 'graphicsPath must be a list')
@@ -219,7 +220,23 @@ export function registerPictures(orca: OrcaWorkerApi, deps: PicturesDeps): void 
         { signal: context?.signal, timeoutMs: JOB_DEADLINE_MS }
       )
       if (remoteRes.status === 'drawn') {
-        const svg = remoteRes.svgFull ?? remoteRes.svg ?? ''
+        const rawSvg = remoteRes.svgFull ?? remoteRes.svg ?? ''
+        const svg = rawSvg ? sanitizeSvg(rawSvg) : ''
+        if (!svg || !/<svg\b/i.test(svg)) {
+          return {
+            status: 'failed',
+            key: remoteKey,
+            reason: 'error',
+            message: 'Remote picture returned invalid or unsafe SVG',
+            where: 'other',
+            line: null,
+            file: null,
+            context: '',
+            label: remoteRes.label ?? 'remote',
+            notes: remoteRes.notes ?? [],
+            wantsLua: Boolean(remoteRes.wantsLua)
+          }
+        }
         const pic: Picture = {
           key: remoteKey,
           svg,
@@ -271,7 +288,7 @@ export function registerPictures(orca: OrcaWorkerApi, deps: PicturesDeps): void 
       }
     }
 
-    for (let i = texInputs.length - 1; i >= 0; i--) if (!literalFolder(texInputs[i])) texInputs.splice(i, 1)
+    for (let i = texInputs.length - 1; i >= 0; i--) if (!texInputs[i] || texInputs[i].includes('\0')) texInputs.splice(i, 1)
     const tools = await toolchain()
     let engine: EngineChoice = chooseEngine({ text: engineText, preamble, latexmkrc })
     const wantsLua = engine.engine === 'lualatex' && allowLua !== true

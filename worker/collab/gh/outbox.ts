@@ -333,8 +333,13 @@ export async function publishItemsToPr({
     const cleanPrefix = projectRelToTop.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
     const repoPath = cleanPrefix ? `${cleanPrefix}/${anchor.file}` : anchor.file
 
+    const spanText = item.suggestion ? (anchor.originalText || anchor.anchorText || '') : ''
+    const spanLineCount =
+      item.suggestion && spanText ? Math.max(1, spanText.replace(/\r\n/g, '\n').split('\n').length) : 1
+
     // Reverse line map from worktree -> headOid
     let targetLine = anchor.line
+    let targetEndLine = anchor.line + spanLineCount - 1
     let needsPush = false
     if (headOid && /^[0-9a-f]{40}$/.test(headOid)) {
       try {
@@ -347,11 +352,13 @@ export async function publishItemsToPr({
         const headers = (diffStat.hunks?.[0]?.hunks ?? []).map((h) => h.header).join('\n')
         if (headers) {
           const lm = buildLineMapFromDiffU0(headers)
-          const mapped = lm.mapNewToOld(anchor.line)
-          if (mapped === null) {
+          const mappedStart = lm.mapNewToOld(anchor.line)
+          const mappedEnd = spanLineCount > 1 ? lm.mapNewToOld(anchor.line + spanLineCount - 1) : mappedStart
+          if (mappedStart === null || mappedEnd === null || mappedEnd < mappedStart) {
             needsPush = true
           } else {
-            targetLine = mapped
+            targetLine = mappedStart
+            targetEndLine = mappedEnd
           }
         }
       } catch {
@@ -380,7 +387,7 @@ export async function publishItemsToPr({
     }
 
     const marker = `<!-- lumen-tex:item=${id} op=${opId} -->`
-    const fidelity = selectPublishFidelity(repoPath, targetLine, targetLine, commentableByFile, filesInPr)
+    const fidelity = selectPublishFidelity(repoPath, targetLine, targetEndLine, commentableByFile, filesInPr)
 
     if (fidelity !== 'line' && !allowDowngrade) {
       results.push({ itemId: id, fidelity: 'failed', message: 'Target lines are not part of the PR diff' })
@@ -391,11 +398,14 @@ export async function publishItemsToPr({
     if (item.suggestion) {
       const shown = headOid ? await backend.gitShowFile({ rev: headOid, rel: anchor.file }).catch(() => null) : null
       const headLines = shown?.found ? shown.text.replace(/\r\n/g, '\n').split('\n') : []
-      const targetLineText = headLines[targetLine - 1] ?? anchor.originalText ?? anchor.anchorText
+      const baseSlice =
+        headLines.length >= targetEndLine && targetLine >= 1
+          ? headLines.slice(targetLine - 1, targetEndLine)
+          : (anchor.originalText || anchor.anchorText || '').replace(/\r\n/g, '\n').split('\n')
       if (fidelity === 'line') {
         body = buildSuggestionBody(
           item.suggestion.rationale ?? '',
-          [targetLineText],
+          baseSlice,
           anchor.startCol,
           anchor.endCol,
           item.suggestion.proposedText,
@@ -424,7 +434,7 @@ export async function publishItemsToPr({
       fidelity,
       repoPath,
       startLine: targetLine,
-      endLine: targetLine,
+      endLine: targetEndLine,
       body,
       quotedExcerpt: anchor.anchorText.slice(0, 120)
     }
@@ -444,7 +454,9 @@ export async function publishItemsToPr({
         const chunk = preparedReviewComments.slice(offset, offset + MAX_DIRECT_REVIEW_BATCH)
         const commentsPayload = chunk.map((c) =>
           c.fidelity === 'line'
-            ? { path: c.repoPath, line: c.endLine, side: 'RIGHT', body: c.body }
+            ? c.startLine < c.endLine
+              ? { path: c.repoPath, start_line: c.startLine, start_side: 'RIGHT', line: c.endLine, side: 'RIGHT', body: c.body }
+              : { path: c.repoPath, line: c.endLine, side: 'RIGHT', body: c.body }
             : { path: c.repoPath, subject_type: 'file', body: c.body }
         )
         const res = await runGh<{ html_url?: string; id?: number }>(`repos/${o}/${r}/pulls/${n}/reviews`, {
@@ -500,11 +512,30 @@ export async function publishItemsToPr({
               })
             }
           } else {
+            if (enqueueOnFailure) {
+              await enqueueOutboxItems(
+                orca,
+                safeHost,
+                o,
+                r,
+                n,
+                chunk.map((c) => ({
+                  opId: c.opId,
+                  kind: 'publish' as const,
+                  state: retryRes.networkError || retryRes.retryAfterSec ? ('pending' as const) : ('failed' as const),
+                  itemId: c.itemId,
+                  summary: `Publish ${c.itemId}`,
+                  lastError: redact(retryRes.error || `HTTP ${retryRes.status}`),
+                  downgraded: true,
+                  payload: { comment: c, headOid }
+                }))
+              )
+            }
             for (const c of chunk) {
               results.push({
                 itemId: c.itemId,
                 fidelity: 'failed',
-                message: retryRes.error || 'Publish failed',
+                message: redact(retryRes.error || `HTTP ${retryRes.status}`),
                 status: retryRes.status,
                 retryAfterSec: retryRes.retryAfterSec
               })
@@ -547,7 +578,17 @@ export async function publishItemsToPr({
         if (i > 0) await new Promise((r) => setTimeout(r, 1000))
         const payload =
           c.fidelity === 'line'
-            ? { commit_id: headOid, path: c.repoPath, line: c.endLine, side: 'RIGHT', body: c.body }
+            ? c.startLine < c.endLine
+              ? {
+                  commit_id: headOid,
+                  path: c.repoPath,
+                  start_line: c.startLine,
+                  start_side: 'RIGHT',
+                  line: c.endLine,
+                  side: 'RIGHT',
+                  body: c.body
+                }
+              : { commit_id: headOid, path: c.repoPath, line: c.endLine, side: 'RIGHT', body: c.body }
             : { commit_id: headOid, path: c.repoPath, subject_type: 'file', body: c.body }
         const res = await runGh<{ html_url?: string; id?: number }>(`repos/${o}/${r}/pulls/${n}/comments`, {
           host: safeHost,
@@ -572,6 +613,17 @@ export async function publishItemsToPr({
             }
           })
         } else {
+          if (enqueueOnFailure) {
+            await enqueueOutboxItem(orca, safeHost, o, r, n, {
+              opId: c.opId,
+              kind: 'publish',
+              state: res.networkError || res.retryAfterSec ? 'pending' : 'failed',
+              itemId: c.itemId,
+              summary: `Publish ${c.itemId}`,
+              lastError: redact(res.error || `HTTP ${res.status}`),
+              payload: { comment: c, headOid }
+            })
+          }
           results.push({
             itemId: c.itemId,
             fidelity: 'failed',
@@ -602,6 +654,17 @@ export async function publishItemsToPr({
         linkedHome: { kind: 'github', host: safeHost, owner: o, repo: r, pr: n }
       })
     } else {
+      if (enqueueOnFailure) {
+        await enqueueOutboxItem(orca, safeHost, o, r, n, {
+          opId: c.opId,
+          kind: 'publish',
+          state: res.networkError || res.retryAfterSec ? 'pending' : 'failed',
+          itemId: c.itemId,
+          summary: `Publish ${c.itemId}`,
+          lastError: redact(res.error || `HTTP ${res.status}`),
+          payload: { comment: c, headOid }
+        })
+      }
       results.push({
         itemId: c.itemId,
         fidelity: 'failed',
@@ -838,7 +901,9 @@ export async function flushOutbox({
             const body = useFileLevel && c.fidelity === 'line' ? `> L${c.endLine}: ${c.quotedExcerpt}\n\n${c.body}` : c.body
             return useFileLevel
               ? { path: c.repoPath, subject_type: 'file', body }
-              : { path: c.repoPath, line: c.endLine, side: 'RIGHT', body }
+              : c.startLine < c.endLine
+                ? { path: c.repoPath, start_line: c.startLine, start_side: 'RIGHT', line: c.endLine, side: 'RIGHT', body }
+                : { path: c.repoPath, line: c.endLine, side: 'RIGHT', body }
           })
 
         let res = await runGh(`repos/${o}/${r}/pulls/${n}/reviews`, {

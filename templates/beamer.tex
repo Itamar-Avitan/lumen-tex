@@ -1,0 +1,51 @@
+% !TEX program = pdflatex
+% SPDX-License-Identifier: CC0-1.0
+% Public Domain (CC0 1.0): you may use, modify, and publish documents based on this template without attribution.
+
+\documentclass{beamer}
+\usetheme{default}
+\usecolortheme{default}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+
+\title{Presentation Title}
+\subtitle{Subtitle or Venue}
+\author{Your Name}
+\institute{Your Institution}
+\date{\today}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+  \note{Welcome everyone. Introduce the motivation and core question in one minute.}
+\end{frame}
+
+\begin{frame}{Motivation}
+  \begin{itemize}
+    \item Key challenge and why existing approaches fall short.
+    \item Core insight:
+      \begin{equation}
+        \mathcal{L}(\theta) = \mathbb{E}_{x}\bigl[\ell(f_\theta(x), y)\bigr].
+      \end{equation}
+    \item Main takeaway for the audience.
+  \end{itemize}
+  \note{Emphasize why the objective simplifies the problem and transition to results.}
+\end{frame}
+
+\begin{frame}{Results Summary}
+  \begin{table}
+    \centering
+    \begin{tabular}{@{}lcc@{}}
+      \toprule
+      Model & Accuracy (\%) & Latency (ms) \\
+      \midrule
+      Baseline & 84.2 & 18.5 \\
+      Ours & \textbf{91.7} & \textbf{11.2} \\
+      \bottomrule
+    \end{tabular}
+  \end{table}
+  \note{Point out both the accuracy gain and the lower latency.}
+\end{frame}
+
+\end{document}

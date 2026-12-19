@@ -98,7 +98,7 @@ export async function saveReviewState({
   baseIds?: string[]
   author?: string
 }): Promise<{ ok: true; mtimeMs: number }> {
-  if (!projectDir) throw new Error('invalid_location: project directory is required')
+  if (!projectDir) throw Object.assign(new Error('invalid_params: project directory is required'), { code: 'invalid_params' })
   const normalized = normalizeReviewState(state)
   const existing = await loadReviewTreeDetailed({ projectDir, transport, workspace })
 

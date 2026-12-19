@@ -2,7 +2,7 @@
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
@@ -55,8 +55,11 @@ export interface CompileOptions {
   searchDirs: string[]
   useLatexmk: boolean
   outDir: string
+  projectDir?: string
   overlayDir?: string
+  overlayBaseDir?: string
   workDir?: string
+  workBaseDir?: string
   overlayFiles?: string[]
   shellEscape: boolean
   trustProjectLatexmkrc?: boolean
@@ -237,19 +240,22 @@ async function hashOptionalAbsFile(filePath: string, requireReadableIfSet = fals
   return createHash('sha256').update(buf).digest('hex')
 }
 
-async function auxTreeHasBibdata(outDir: string, base: string): Promise<boolean> {
+async function findBibtexAuxTargets(outDir: string, base: string, logText: string): Promise<string[]> {
   const outDirResolved = path.resolve(outDir)
   const outDirReal = await realpath(outDirResolved).catch(() => outDirResolved)
   const visited = new Set<string>()
   const queue: Array<{ rel: string; depth: number }> = [{ rel: `${base}.aux`, depth: 0 }]
+  let mainHasDirectBibdata = false
+  const childrenWithBibdata: string[] = []
+
   while (queue.length > 0) {
     const { rel, depth } = queue.shift()!
-    if (depth > MAX_AUX_DEPTH) return false
+    if (depth > MAX_AUX_DEPTH) break
     const segs = relativeSegments(rel)
     if (!segs || segs.length === 0) continue
     const cleanRel = segs.join('/')
     if (visited.has(cleanRel)) continue
-    if (visited.size >= MAX_AUX_FILES) return false
+    if (visited.size >= MAX_AUX_FILES) break
     visited.add(cleanRel)
     const abs = path.resolve(outDirResolved, cleanRel)
     if (!isInside(outDirResolved, abs)) continue
@@ -257,13 +263,40 @@ async function auxTreeHasBibdata(outDir: string, base: string): Promise<boolean>
     if (!absReal || !isInside(outDirReal, absReal)) continue
     const text = await readFile(absReal, 'utf8').catch(() => null)
     if (text === null) continue
-    if (/\\bibdata\{/.test(text)) return true
+    const hasBibdata = /\\bibdata\{/.test(text)
+    if (cleanRel === `${base}.aux`) {
+      mainHasDirectBibdata = hasBibdata
+    } else if (hasBibdata) {
+      childrenWithBibdata.push(cleanRel.replace(/\.aux$/i, ''))
+    }
     for (const m of text.matchAll(/\\@input\{([^}]+)\}/g)) {
       const childRel = m[1].trim()
       if (childRel) queue.push({ rel: childRel, depth: depth + 1 })
     }
   }
-  return false
+
+  const targets: string[] = []
+  const isChapterbib = !mainHasDirectBibdata && (/\bchapterbib\b/i.test(logText) || childrenWithBibdata.length > 1)
+  if (isChapterbib) {
+    targets.push(...childrenWithBibdata)
+  } else if (mainHasDirectBibdata || childrenWithBibdata.length > 0) {
+    targets.push(base)
+  }
+
+  // Scan top-level outDir for unvisited bibunits secondary .aux files (bu1.aux, bu2.aux, ...)
+  const topEntries = await readdir(outDirReal, { withFileTypes: true }).catch(() => [])
+  topEntries.sort((a, b) => a.name.localeCompare(b.name))
+  for (const entry of topEntries) {
+    if (entry.isSymbolicLink() || !entry.isFile()) continue
+    if (!/^bu\d+\.aux$/i.test(entry.name) || visited.has(entry.name)) continue
+    const full = path.join(outDirReal, entry.name)
+    const text = await readFile(full, 'utf8').catch(() => null)
+    if (text && /\\bibdata\{/.test(text)) {
+      targets.push(entry.name.replace(/\.aux$/i, ''))
+    }
+  }
+
+  return [...new Set(targets)]
 }
 
 async function computeBibFingerprint({
@@ -497,6 +530,80 @@ async function computeBibFingerprint({
   return hash.digest('hex')
 }
 
+interface PdfBaseline {
+  beforeExists: boolean
+  beforeMtimeNs: bigint
+  beforeSha256: string | null
+}
+
+interface SafeTexEnvContext {
+  aliasMap: Map<string, string>
+  cleanupDirs: string[]
+  warnings: string[]
+}
+
+const isKpathseaSafe = (dir: string): boolean =>
+  !/[:;${}]/.test(process.platform === 'win32' ? dir.slice(2) : dir) && !dir.includes('\0')
+
+async function prepareSafeTexInputs(options: CompileOptions, dir: string): Promise<SafeTexEnvContext> {
+  const candidates = [options.workDir, options.overlayDir, options.outDir, dir].filter((entry): entry is string =>
+    Boolean(entry)
+  )
+  const unsafe = [...new Set(candidates.filter((d) => !isKpathseaSafe(d)))]
+  const aliasMap = new Map<string, string>()
+  const cleanupDirs: string[] = []
+  const warnings: string[] = []
+  if (unsafe.length === 0) return { aliasMap, cleanupDirs, warnings }
+
+  const key = createHash('sha256').update(options.root).digest('hex').slice(0, 12)
+  const aliasParent =
+    options.workDir && isKpathseaSafe(options.workDir)
+      ? path.join(options.workDir, '.lumen-texinputs')
+      : options.outDir && isKpathseaSafe(options.outDir)
+        ? path.join(options.outDir, '.lumen-texinputs')
+        : path.join(os.tmpdir(), `lumen-texinputs-${key}`)
+
+  if (!isKpathseaSafe(aliasParent)) {
+    for (const orig of unsafe) {
+      warnings.push(`Path contains TeX-unsafe characters (:, ;, $, {, }): ${orig}`)
+    }
+    return { aliasMap, cleanupDirs, warnings }
+  }
+
+  try {
+    await rm(aliasParent, { recursive: true, force: true }).catch(() => {})
+    await mkdir(aliasParent, { recursive: true })
+    cleanupDirs.push(aliasParent)
+    let idx = 0
+    for (const orig of unsafe) {
+      const linkPath = path.join(aliasParent, `in-${idx++}`)
+      try {
+        await symlink(orig, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+        aliasMap.set(orig, linkPath)
+      } catch {
+        warnings.push(`Could not symlink TeX-unsafe directory (${orig}) into build alias.`)
+      }
+    }
+  } catch {
+    for (const orig of unsafe) {
+      warnings.push(`Could not create TeX-safe directory aliases for ${orig}.`)
+    }
+  }
+  return { aliasMap, cleanupDirs, warnings }
+}
+
+async function snapshotPdfBaseline(pdfPath: string): Promise<PdfBaseline> {
+  const beforeStat = await stat(pdfPath, { bigint: true }).catch(() => null)
+  const beforeExists = Boolean(beforeStat?.isFile())
+  const beforeMtimeNs = beforeExists ? beforeStat!.mtimeNs : 0n
+  const beforeSha256 = beforeExists
+    ? createHash('sha256')
+        .update(await readFile(pdfPath).catch(() => Buffer.alloc(0)))
+        .digest('hex')
+    : null
+  return { beforeExists, beforeMtimeNs, beforeSha256 }
+}
+
 export async function compileDocument(options: CompileOptions): Promise<LocalCompileOutput> {
   const started = Date.now()
   if (options.signal?.aborted) {
@@ -521,53 +628,76 @@ export async function compileDocument(options: CompileOptions): Promise<LocalCom
     }
   }
 
-  let format: PreparedFormat | null = null
-  if (options.preambleCache) {
-    const dir = path.dirname(options.root)
-    const overlayRoot = options.overlayDir ? path.join(options.overlayDir, path.basename(options.root)) : null
-    const text = (overlayRoot && (await readIfExists(overlayRoot))) || (await readIfExists(options.root))
-    try {
-      await mkdir(options.outDir, { recursive: true })
-      format = await options.preambleCache.prepare({
-        root: options.root,
-        engine: options.engine,
-        tools: options.tools,
-        env: buildEnv(options, dir),
-        dir,
-        outDir: options.outDir,
-        overlayDir: options.overlayDir,
-        text,
-        shellEscape: options.shellEscape,
-        signal: options.signal
-      })
-    } catch {
-      format = null
+  const dir = path.dirname(options.root)
+  const base = path.basename(options.root).replace(/\.[^.]+$/, '')
+  const pdfPath = path.join(options.outDir, `${base}.pdf`)
+  const safeCtx = await prepareSafeTexInputs(options, dir)
+  try {
+    const baseline = await snapshotPdfBaseline(pdfPath)
+    let format: PreparedFormat | null = null
+    if (options.preambleCache) {
+      const overlayRoot = options.overlayDir ? path.join(options.overlayDir, path.basename(options.root)) : null
+      const text = (overlayRoot && (await readIfExists(overlayRoot))) || (await readIfExists(options.root))
+      try {
+        await mkdir(options.outDir, { recursive: true })
+        format = await options.preambleCache.prepare({
+          root: options.root,
+          engine: options.engine,
+          tools: options.tools,
+          env: buildEnv(options, dir, safeCtx.aliasMap),
+          dir,
+          outDir: options.outDir,
+          overlayDir: options.overlayDir,
+          text,
+          shellEscape: options.shellEscape,
+          signal: options.signal
+        })
+      } catch {
+        format = null
+      }
+    }
+    const result = await compileOnce(options, format, baseline, safeCtx)
+    if (format && format.entry.state === 'ready' && !options.signal?.aborted) {
+      const errors = result.issues.filter((issue) => issue.severity === 'error').length
+      if (errors === 0) options.preambleCache?.trust(format.entry)
+      else {
+        const plain = await compileOnce(options, null, baseline, safeCtx)
+        const plainErrors = plain.issues.filter((issue) => issue.severity === 'error').length
+        if (plainErrors < errors) {
+          options.preambleCache?.reject(options.root)
+          return { ...plain, durationMs: Date.now() - started }
+        }
+        options.preambleCache?.trust(format.entry)
+        return { ...result, durationMs: Date.now() - started }
+      }
+    }
+    return { ...result, durationMs: Date.now() - started }
+  } finally {
+    for (const d of safeCtx.cleanupDirs) {
+      await rm(d, { recursive: true, force: true }).catch(() => {})
     }
   }
-  const result = await compileOnce(options, format)
-  if (format && format.entry.state === 'ready' && !options.signal?.aborted) {
-    const errors = result.issues.filter((issue) => issue.severity === 'error').length
-    if (errors === 0) options.preambleCache?.trust(format.entry)
-    else {
-      const plain = await compileOnce(options, null)
-      const plainErrors = plain.issues.filter((issue) => issue.severity === 'error').length
-      if (plainErrors < errors) options.preambleCache?.reject(options.root)
-      else options.preambleCache?.trust(format.entry)
-      return { ...plain, durationMs: Date.now() - started }
-    }
-  }
-  return { ...result, durationMs: Date.now() - started }
 }
 
-function buildEnv(options: CompileOptions, dir: string): NodeJS.ProcessEnv {
-  const texInputs = [
-    ...new Set([options.workDir, options.overlayDir, options.outDir, dir].filter((entry): entry is string => Boolean(entry))),
-    ''
-  ]
-  const bibInputs = [
-    ...new Set([options.workDir, options.overlayDir, dir].filter((entry): entry is string => Boolean(entry))),
-    ''
-  ]
+function mapTexSearchDirs(dirs: Array<string | undefined>, aliasMap: Map<string, string>): string[] {
+  const mapped: string[] = []
+  const seen = new Set<string>()
+  for (const entry of dirs) {
+    if (!entry) continue
+    const resolved = aliasMap.get(entry) ?? entry
+    if (!isKpathseaSafe(resolved)) continue
+    if (seen.has(resolved)) continue
+    seen.add(resolved)
+    mapped.push(resolved)
+  }
+  mapped.push('')
+  return mapped
+}
+
+function buildEnv(options: CompileOptions, dir: string, aliasMap: Map<string, string> = new Map()): NodeJS.ProcessEnv {
+  const texInputs = mapTexSearchDirs([options.workDir, options.overlayDir, options.outDir, dir], aliasMap)
+  const bibInputs = mapTexSearchDirs([options.workDir, options.overlayDir, dir], aliasMap)
+  const texFormats = mapTexSearchDirs([options.outDir], aliasMap)
   return {
     ...process.env,
     PATH: [...options.searchDirs, process.env.PATH ?? ''].join(path.delimiter),
@@ -577,11 +707,16 @@ function buildEnv(options: CompileOptions, dir: string): NodeJS.ProcessEnv {
     TEXINPUTS: texInputs.join(path.delimiter),
     BIBINPUTS: bibInputs.join(path.delimiter),
     BSTINPUTS: bibInputs.join(path.delimiter),
-    TEXFORMATS: [options.outDir, ''].join(path.delimiter)
+    TEXFORMATS: texFormats.join(path.delimiter)
   }
 }
 
-async function compileOnce(options: CompileOptions, format: PreparedFormat | null): Promise<LocalCompileOutput> {
+async function compileOnce(
+  options: CompileOptions,
+  format: PreparedFormat | null,
+  baseline?: PdfBaseline,
+  safeCtx?: SafeTexEnvContext
+): Promise<LocalCompileOutput> {
   const started = Date.now()
   const dir = path.dirname(options.root)
   const cwdDir = options.workDir || dir
@@ -592,18 +727,11 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
   const logPath = path.join(outDir, `${base}.log`)
   await mkdir(outDir, { recursive: true })
 
-  const env = buildEnv(options, dir)
+  const env = buildEnv(options, dir, safeCtx?.aliasMap)
   const common = ['-interaction=nonstopmode', '-file-line-error', '-synctex=1', '-recorder', options.shellEscape ? '-shell-escape' : '-no-shell-escape']
   if (outDir !== cwdDir) common.push(`-output-directory=${outDir}`)
 
-  const beforeStat = await stat(pdfPath, { bigint: true }).catch(() => null)
-  const beforeExists = Boolean(beforeStat?.isFile())
-  const beforeMtimeNs = beforeExists ? beforeStat!.mtimeNs : 0n
-  const beforeSha256 = beforeExists
-    ? createHash('sha256')
-        .update(await readFile(pdfPath).catch(() => Buffer.alloc(0)))
-        .digest('hex')
-    : null
+  const { beforeExists, beforeMtimeNs, beforeSha256 } = baseline ?? (await snapshotPdfBaseline(pdfPath))
   const steps: BuildStep[] = []
   let toolError: string | null = null
 
@@ -661,7 +789,7 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
       timeoutMs: STEP_TIMEOUT_MS,
       maxOutputBytes: 4 * LOG_TAIL_BYTES
     })
-    steps.push({ tool: 'latexmk', code: result.code, timedOut: result.timedOut })
+    steps.push({ tool: 'latexmk', code: result.code, timedOut: result.timedOut, output: result.output.slice(-4000) })
     if (!result.aborted && !result.timedOut && result.code === 0) {
       await writeFile(metaPath, JSON.stringify({ key: metaKey })).catch(() => {})
     }
@@ -702,16 +830,9 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
       if (!bibDone) {
         bibDone = true
         const bcf = path.join(outDir, `${base}.bcf`)
-        let bibTool: 'biber' | 'bibtex' | null = null
-        let bibArgs: string[] = []
         if (await exists(bcf)) {
-          bibTool = 'biber'
-          bibArgs = [`--input-directory=${cwdDir}`, `--output-directory=${outDir}`, '--', base]
-        } else if (await auxTreeHasBibdata(outDir, base)) {
-          bibTool = 'bibtex'
-          bibArgs = [safeTexInputArg(base)]
-        }
-        if (bibTool) {
+          const bibTool = 'biber' as const
+          const bibArgs = [`--input-directory=${cwdDir}`, `--output-directory=${outDir}`, '--', base]
           if (!options.tools[bibTool]) {
             steps.push({ tool: bibTool, code: -1, missing: true })
           } else {
@@ -752,6 +873,62 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
               }
             }
           }
+        } else {
+          const bibTargets = await findBibtexAuxTargets(outDir, base, log)
+          if (bibTargets.length > 0) {
+            const bibTool = 'bibtex' as const
+            if (!options.tools[bibTool]) {
+              steps.push({ tool: bibTool, code: -1, missing: true })
+            } else {
+              let ranAnyBib = false
+              let anyAborted = false
+              for (const auxTarget of bibTargets) {
+                const targetHash =
+                  auxTarget === base ? baseHash : createHash('sha256').update(auxTarget).digest('hex').slice(0, 12)
+                const bblExists = await exists(path.join(outDir, `${auxTarget}.bbl`))
+                const bibMetaPath = path.join(outDir, `.lumen-bib-meta-${targetHash}.json`)
+                const bibFingerprint = await computeBibFingerprint({
+                  bibTool,
+                  bibToolCmd: options.tools[bibTool] ?? null,
+                  kpsewhichCmd: options.tools.kpsewhich ?? null,
+                  env,
+                  dir,
+                  outDir,
+                  overlayDir: options.overlayDir,
+                  workDir: options.workDir,
+                  base: auxTarget
+                })
+                const prevBibMeta = bblExists
+                  ? await readFile(bibMetaPath, 'utf8')
+                      .then((s) => JSON.parse(s) as { key?: string })
+                      .catch(() => null)
+                  : null
+                if (!bblExists || !bibFingerprint || prevBibMeta?.key !== bibFingerprint) {
+                  const bib = await runProcessWithGroupKill(options.tools[bibTool]!, [safeTexInputArg(auxTarget)], {
+                    cwd: outDir,
+                    env,
+                    signal: options.signal,
+                    timeoutMs: STEP_TIMEOUT_MS,
+                    maxOutputBytes: 4 * LOG_TAIL_BYTES
+                  })
+                  steps.push({ tool: bibTool, code: bib.code, output: bib.output.slice(-2000) })
+                  ranAnyBib = true
+                  if (bib.aborted) {
+                    anyAborted = true
+                    break
+                  }
+                  if (bibFingerprint !== null && bib.code === 0) {
+                    await writeFile(bibMetaPath, JSON.stringify({ key: bibFingerprint })).catch(() => {})
+                  }
+                }
+              }
+              if (ranAnyBib && runs < MAX_ENGINE_RUNS && !anyAborted) {
+                const auxBuf = await readFile(auxPath).catch(() => null)
+                postBibAuxSha = auxBuf ? createHash('sha256').update(auxBuf).digest('hex') : ''
+                continue
+              }
+            }
+          }
         }
       } else if (postBibAuxSha !== null) {
         const prevSha = postBibAuxSha
@@ -772,6 +949,11 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
   const workReal = workResolved ? await realpath(workResolved).catch(() => workResolved) : null
   const overlayResolved = options.overlayDir ? path.resolve(options.overlayDir) : null
   const overlayReal = overlayResolved ? await realpath(overlayResolved).catch(() => overlayResolved) : null
+  const workBaseResolved = options.workBaseDir ? path.resolve(options.workBaseDir) : null
+  const workBaseReal = workBaseResolved ? await realpath(workBaseResolved).catch(() => workBaseResolved) : null
+  const overlayBaseResolved = options.overlayBaseDir ? path.resolve(options.overlayBaseDir) : null
+  const overlayBaseReal = overlayBaseResolved ? await realpath(overlayBaseResolved).catch(() => overlayBaseResolved) : null
+  const projResolved = options.projectDir ? path.resolve(options.projectDir) : null
   const outResolved = path.resolve(outDir)
   const outReal = await realpath(outResolved).catch(() => outResolved)
 
@@ -794,10 +976,24 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
           return { ...issue, file: (inWork || path.basename(rawAbs)).split(path.sep).join('/') }
         }
       }
+      if (workBaseResolved && workBaseReal && projResolved) {
+        const inWorkBase = relIfInside(rawAbs, absReal, workBaseResolved, workBaseReal)
+        if (inWorkBase !== null) {
+          const mappedAbs = path.resolve(projResolved, inWorkBase)
+          return { ...issue, file: path.relative(dirResolved, mappedAbs).split(path.sep).join('/') }
+        }
+      }
       if (overlayResolved && overlayReal) {
         const inOverlay = relIfInside(rawAbs, absReal, overlayResolved, overlayReal)
         if (inOverlay !== null) {
           return { ...issue, file: (inOverlay || path.basename(rawAbs)).split(path.sep).join('/') }
+        }
+      }
+      if (overlayBaseResolved && overlayBaseReal && projResolved) {
+        const inOverlayBase = relIfInside(rawAbs, absReal, overlayBaseResolved, overlayBaseReal)
+        if (inOverlayBase !== null) {
+          const mappedAbs = path.resolve(projResolved, inOverlayBase)
+          return { ...issue, file: path.relative(dirResolved, mappedAbs).split(path.sep).join('/') }
         }
       }
       const inDir = relIfInside(rawAbs, absReal, dirResolved, dirReal)
@@ -811,12 +1007,51 @@ async function compileOnce(options: CompileOptions, format: PreparedFormat | nul
       return { ...issue, file: rawAbs }
     })
   )
+  const blgPath = path.join(outDir, `${base}.blg`)
+  const extractBibFailure = async (rawOutput: string): Promise<string> => {
+    const outLines = rawOutput
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && /error|ERROR|FATAL|failed|I couldn't|I found no|unable|cannot|not found|died|lipo|Bibtex errors|bibliography files/i.test(line))
+    if (outLines.length > 0) return outLines.slice(0, 5).join(' ')
+    const blg = await readIfExists(blgPath)
+    const blgLines = blg
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && /ERROR|FATAL|I couldn't|I found no|doesn't match/i.test(line))
+    if (blgLines.length > 0) return blgLines.slice(0, 5).join(' ')
+    return rawOutput.trim().split(/\r?\n/).filter(Boolean).slice(-3).join(' ').slice(0, 300)
+  }
   for (const step of steps) {
     if (step.missing) continue
-    else if ((step.tool === 'bibtex' || step.tool === 'biber') && step.code !== 0) {
-      const detail = (step.output ?? '').split('\n').filter((line) => /error|ERROR|I couldn't|I found no/.test(line)).slice(0, 5).join(' ')
-      issues.unshift({ severity: 'warning', file: null, line: null, message: `${step.tool} failed${detail ? `: ${detail}` : '.'}` })
+    if ((step.tool === 'bibtex' || step.tool === 'biber') && step.code !== 0) {
+      const detail = await extractBibFailure(step.output ?? '')
+      issues.unshift({
+        severity: 'error',
+        file: null,
+        line: null,
+        message: `${step.tool} failed (exit ${step.code})${detail ? `: ${detail}` : '.'}`
+      })
+    } else if (step.tool === 'latexmk' && step.code !== 0 && !step.timedOut) {
+      const out = step.output ?? ''
+      const bibMatch =
+        /\b(biber|bibtex)\b[^\n]*(?:error|failed|could not|unable|not found|died|lipo)|Collected error summary[\s\S]*?\b(biber|bibtex)\b|Failed to find one or more bibliography files/i.exec(
+          out
+        )
+      if (bibMatch) {
+        const bibToolName = (bibMatch[1] ?? bibMatch[2] ?? 'bibliography').toLowerCase()
+        const detail = await extractBibFailure(out)
+        issues.unshift({
+          severity: 'error',
+          file: null,
+          line: null,
+          message: `${bibToolName} failed${detail ? `: ${detail}` : '.'}`
+        })
+      }
     }
+  }
+  for (const warn of safeCtx?.warnings ?? []) {
+    issues.push({ severity: 'warning', file: null, line: null, message: warn })
   }
   if (toolError && !missingEngine) issues.unshift({ severity: 'error', file: null, line: null, message: toolError })
   const requirements = await findRequirements({ log, steps, missingEngine, tools: options.tools, tex: options.tex, engine: options.engine, shellEscape: options.shellEscape })

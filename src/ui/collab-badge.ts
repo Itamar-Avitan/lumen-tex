@@ -1,6 +1,7 @@
 import { uiText } from '../i18n/index'
 import type { CollabStatus, CollabTierOverride, GhOutboxEntry, ReviewSharing } from '../protocol'
 import { createIcon } from './icons'
+import { getPortalRoot, positionAnchoredPopup } from './portal'
 
 export interface CollabBadgeOptions {
   onSetOverride: (override: CollabTierOverride) => Promise<void> | void
@@ -25,6 +26,7 @@ export interface CollabBadgeController {
   setStatus(status: CollabStatus | null): void
   setOutboxEntries(entries: GhOutboxEntry[]): void
   closePopover(): void
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -131,6 +133,7 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
     popoverOpen = false
     popover.hidden = true
     pill.setAttribute('aria-expanded', 'false')
+    if (popover.parentElement !== root) root.append(popover)
   }
 
   function renderPopover(): void {
@@ -223,7 +226,7 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
         const ignoreBtn = document.createElement('button')
         ignoreBtn.type = 'button'
         ignoreBtn.className = 'lt-btn lt-btn-sm'
-        ignoreBtn.textContent = 'Ignore rules…'
+        ignoreBtn.textContent = uiText('reviewIgnoreRulesEllipsis')
         ignoreBtn.addEventListener('click', () => {
           closePopover()
           void Promise.resolve(
@@ -464,28 +467,9 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
 
   function positionPopover(): void {
     if (!popoverOpen) return
-    const rect = pill.getBoundingClientRect()
-    const vw = window.innerWidth || document.documentElement.clientWidth || 1024
-    const vh = window.innerHeight || document.documentElement.clientHeight || 768
-    const popRect = popover.getBoundingClientRect()
-    const popW = popRect.width || Math.min(340, vw * 0.92)
-    const popH = popRect.height || 0
-    const margin = 8
-
-    let left = rect.left
-    if (left + popW > vw - margin) {
-      left = Math.max(margin, rect.right - popW)
-    }
-    left = Math.max(margin, Math.min(left, vw - popW - margin))
-
-    let top = rect.bottom + 6
-    if (popH > 0 && top + popH > vh - margin && rect.top - popH - 6 >= margin) {
-      top = rect.top - popH - 6
-    }
-    top = Math.max(margin, Math.min(top, Math.max(margin, vh - margin - 40)))
-
-    popover.style.left = `${Math.round(left)}px`
-    popover.style.top = `${Math.round(top)}px`
+    const portal = getPortalRoot(root)
+    if (popover.parentElement !== portal) portal.append(popover)
+    positionAnchoredPopup(popover, pill, { align: 'left', gap: 6, margin: 8 })
   }
 
   function setStatus(status: CollabStatus | null): void {
@@ -531,7 +515,7 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
   const onDocClick = (e: MouseEvent) => {
     if (!popoverOpen) return
     const target = e.target as Node | null
-    if (target && !root.contains(target)) {
+    if (target && !root.contains(target) && !popover.contains(target)) {
       closePopover()
     }
   }
@@ -560,10 +544,15 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       }
     },
     closePopover,
+    refreshLocale() {
+      popover.setAttribute('aria-label', uiText('collabModeOverride'))
+      setStatus(currentStatus)
+    },
     destroy() {
       document.removeEventListener('mousedown', onDocClick)
       document.removeEventListener('keydown', onDocKeyDown)
       window.removeEventListener('resize', onWindowResize)
+      popover.remove()
       root.remove()
     }
   }

@@ -18,7 +18,8 @@ import {
 } from '@codemirror/view'
 import { uiText } from '../i18n/index'
 import type { MacroMap } from '../latex/macros'
-import type { Issue, LiveResultsData } from '../protocol'
+import { inferIssueQuickFixes } from '../latex/quick-fixes'
+import type { Issue, IssueQuickFix, LiveResultsData } from '../protocol'
 import { analysisField } from './analysis'
 import { projectMetadataField } from './completions'
 import type { LoadedImage } from './image-loader'
@@ -49,6 +50,7 @@ export interface DiagnosticsExtensionOptions {
   loadImage?: (ref: string, baseFile?: string) => Promise<LoadedImage | null>
   jumpToLocation?: (file: string, line: number) => void
   onAskAgentForIssue?: (issue: Issue) => void
+  onQuickFix?: (issue: Issue, fix: IssueQuickFix) => void
 }
 
 export const diagnosticsHostFacet = Facet.define<DiagnosticsExtensionOptions, DiagnosticsExtensionOptions>({
@@ -230,6 +232,81 @@ const diagGutter = gutter({
   }
 })
 
+export function quickFixLabel(fix: IssueQuickFix): string {
+  if (fix.label) return fix.label
+  switch (fix.kind) {
+    case 'usepackage':
+      return uiText('quickFixAddPkg', { pkg: fix.value })
+    case 'shell-escape':
+      return uiText('quickFixEnableShellEscape')
+    case 'cite-resolve':
+      return uiText('quickFixResolveCite', { key: fix.value })
+    case 'tlmgr':
+      return uiText('quickFixRunTlmgr', { pkg: fix.value })
+  }
+}
+
+export function buildDiagnosticsTooltipDOM(
+  list: readonly Issue[],
+  host: DiagnosticsExtensionOptions
+): HTMLElement {
+  const dom = document.createElement('div')
+  dom.className = 'cm-lt-diag-tooltip cm-latex-hover'
+  for (const issue of list) {
+    const row = document.createElement('div')
+    row.className = `cm-lt-diag-tooltip-row cm-lt-diag-${issue.severity}`
+    const badge = document.createElement('span')
+    badge.className = 'cm-lt-diag-badge'
+    badge.textContent = issue.severity === 'error' ? '●' : '▲'
+    const text = document.createElement('span')
+    text.className = 'cm-lt-diag-msg'
+    text.textContent = issue.message
+    row.append(badge, text)
+    if (issue.requirement) {
+      const req = document.createElement('span')
+      req.className = 'cm-lt-diag-req'
+      req.textContent = ` [${issue.requirement}]`
+      row.append(req)
+    }
+    const fixes = inferIssueQuickFixes(issue)
+    if ((fixes.length > 0 && host.onQuickFix) || host.onAskAgentForIssue) {
+      const actions = document.createElement('div')
+      actions.className = 'cm-lt-diag-actions'
+      if (host.onQuickFix) {
+        for (const fix of fixes) {
+          const fixBtn = document.createElement('button')
+          fixBtn.type = 'button'
+          fixBtn.className = 'lt-btn lt-btn-sm cm-lt-diag-fix-btn'
+          fixBtn.dataset.fixKind = fix.kind
+          fixBtn.dataset.fixValue = fix.value
+          fixBtn.textContent = quickFixLabel(fix)
+          fixBtn.addEventListener('click', (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            host.onQuickFix?.(issue, fix)
+          })
+          actions.append(fixBtn)
+        }
+      }
+      if (host.onAskAgentForIssue) {
+        const askBtn = document.createElement('button')
+        askBtn.type = 'button'
+        askBtn.className = 'lt-btn lt-btn-sm cm-lt-diag-ask-btn'
+        askBtn.textContent = uiText('askAgentToFix')
+        askBtn.addEventListener('click', (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          host.onAskAgentForIssue?.(issue)
+        })
+        actions.append(askBtn)
+      }
+      row.append(actions)
+    }
+    dom.append(row)
+  }
+  return dom
+}
+
 const diagHoverTooltip = hoverTooltip(
   (view, pos) => {
     const diag = view.state.field(diagnosticsField, false)
@@ -243,39 +320,7 @@ const diagHoverTooltip = hoverTooltip(
       above: true,
       create: () => {
         const host = view.state.facet(diagnosticsHostFacet)
-        const dom = document.createElement('div')
-        dom.className = 'cm-lt-diag-tooltip cm-latex-hover'
-        for (const issue of list) {
-          const row = document.createElement('div')
-          row.className = `cm-lt-diag-tooltip-row cm-lt-diag-${issue.severity}`
-          const badge = document.createElement('span')
-          badge.className = 'cm-lt-diag-badge'
-          badge.textContent = issue.severity === 'error' ? '●' : '▲'
-          const text = document.createElement('span')
-          text.className = 'cm-lt-diag-msg'
-          text.textContent = issue.message
-          row.append(badge, text)
-          if (issue.requirement) {
-            const req = document.createElement('span')
-            req.className = 'cm-lt-diag-req'
-            req.textContent = ` [${issue.requirement}]`
-            row.append(req)
-          }
-          if (host.onAskAgentForIssue) {
-            const askBtn = document.createElement('button')
-            askBtn.type = 'button'
-            askBtn.className = 'lt-btn lt-btn-sm cm-lt-diag-ask-btn'
-            askBtn.textContent = uiText('askAgentToFix')
-            askBtn.addEventListener('click', (e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              host.onAskAgentForIssue?.(issue)
-            })
-            row.append(askBtn)
-          }
-          dom.append(row)
-        }
-        return { dom }
+        return { dom: buildDiagnosticsTooltipDOM(list, host) }
       }
     }
   },
@@ -472,7 +517,7 @@ const refCiteHoverTooltip = hoverTooltip(
                   headBtn.type = 'button'
                   headBtn.className = 'cm-lt-hover-title cm-lt-hover-jump'
                   headBtn.textContent = titleText
-                  headBtn.title = `Jump to ${loc}:${projLabel.line}`
+                  headBtn.title = uiText('diagnosticsJumpTo', { target: `${loc}:${projLabel.line}` })
                   headBtn.addEventListener('click', (e) => {
                     e.preventDefault()
                     e.stopPropagation()
@@ -509,7 +554,7 @@ const refCiteHoverTooltip = hoverTooltip(
                   peekBox.textContent = uiText('pdfPeekLoading')
                   if (host.jumpToLocation && loc) {
                     peekBox.classList.add('is-clickable')
-                    peekBox.title = `Jump to ${loc}:${projLabel.line}`
+                    peekBox.title = uiText('diagnosticsJumpTo', { target: `${loc}:${projLabel.line}` })
                     peekBox.addEventListener('click', (e) => {
                       e.preventDefault()
                       e.stopPropagation()
@@ -749,12 +794,12 @@ export const resultsVisualDecosField = StateField.define<DecorationSet>({
 
 function formatRelativeAge(ts: number, now = Date.now()): string {
   const sec = Math.max(0, Math.floor((now - ts) / 1000))
-  if (sec < 30) return 'updated just now'
-  if (sec < 60) return `updated ${sec}s ago`
+  if (sec < 30) return uiText('ageJustNow')
+  if (sec < 60) return uiText('ageSecondsAgo', { n: sec })
   const min = Math.floor(sec / 60)
-  if (min < 60) return `updated ${min} min ago`
+  if (min < 60) return uiText('ageMinutesAgo', { n: min })
   const hr = Math.floor(min / 60)
-  return `updated ${hr}h ago`
+  return uiText('ageHoursAgo', { n: hr })
 }
 
 const resultsHoverTooltip = hoverTooltip(

@@ -2,9 +2,9 @@
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import * as path from 'node:path'
-import { isInside, relativeSegments } from './paths'
+import { isInside } from './paths'
 
 const DUMP_TIMEOUT_MS = 120_000
 const MAX_CAPTURE_BYTES = 24 * 1024
@@ -179,11 +179,30 @@ export function runProcessWithGroupKill(
   })
 }
 
+function stripTexComments(text: string): string {
+  return text
+    .split(/(\r\n|\n|\r)/)
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part
+      for (let i = 0; i < part.length; i += 1) {
+        if (part[i] === '\\') {
+          i += 1
+          continue
+        }
+        if (part[i] === '%') {
+          return part.slice(0, i)
+        }
+      }
+      return part
+    })
+    .join('')
+}
+
 export function preambleOf(text: string): string | null {
   const start = text.indexOf('\\begin{document}')
   if (start < 0) return null
   const preamble = text.slice(0, start)
-  const code = preamble.replace(/(^|[^\\])%.*$/gm, '$1')
+  const code = stripTexComments(preamble)
   if (!/\\documentclass/.test(code) || UNSAFE.test(code) || /\\endofdump/.test(code)) return null
   return preamble
 }
@@ -208,6 +227,8 @@ export interface PreambleCache {
     dir: string
     outDir: string
     overlayDir?: string
+    workDir?: string
+    projectDir?: string
     text: string
     shellEscape?: boolean
     signal?: AbortSignal
@@ -217,20 +238,80 @@ export interface PreambleCache {
   forget(root: string): void
 }
 
+interface SearchRootSpec {
+  root: string
+  bound: string
+  allowSymlinkInside?: string[]
+  maxUpIfUnbounded?: number
+}
+
+const SENSITIVE_DEP_NAME_RE = /^(?:\.env(?:\..*)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|id_ecdsa(?:\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.pfx|\.npmrc|\.netrc)$/i
+const PROTECTED_DEP_SEGMENTS = new Set(['.git', '.ssh', '.orca', '.lumen', '.lumen-review'])
+
+function isSafeTexIncludeCandidate(candidate: string): string | null {
+  if (typeof candidate !== 'string' || !candidate || candidate.includes('\0')) return null
+  if (/^[\\/]|^[A-Za-z]:|^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) return null
+  const norm = path.posix.normalize(candidate.replace(/\\/g, '/'))
+  if (!norm || norm === '.' || norm === '..' || norm.startsWith('/')) return null
+  const parts = norm.split('/').filter(Boolean)
+  if (parts.some((p) => p !== '..' && (PROTECTED_DEP_SEGMENTS.has(p) || SENSITIVE_DEP_NAME_RE.test(p)))) return null
+  const base = parts[parts.length - 1] ?? ''
+  if (base === '..' || SENSITIVE_DEP_NAME_RE.test(base)) return null
+  return norm
+}
+
+function leadingParentCount(normRel: string): number {
+  const parts = normRel.split('/')
+  let count = 0
+  for (const p of parts) {
+    if (p === '..') count += 1
+    else break
+  }
+  return count
+}
+
 async function resolveLocalDep(
   candidate: string,
-  roots: string[]
+  roots: SearchRootSpec[]
 ): Promise<{ keyPath: string; content: Buffer } | null> {
-  const segs = relativeSegments(candidate)
-  if (!segs || segs.length === 0) return null
-  const cleanRel = segs.join('/')
-  for (const root of roots) {
-    const abs = path.resolve(root, cleanRel)
-    if (!isInside(path.resolve(root), abs)) continue
+  const cleanRel = isSafeTexIncludeCandidate(candidate)
+  if (!cleanRel) return null
+  const hasParentTraversal = cleanRel === '..' || cleanRel.startsWith('../') || cleanRel.includes('/../')
+  const upCount = leadingParentCount(cleanRel)
+
+  for (const spec of roots) {
+    const resolvedRoot = await realpath(spec.root).catch(() => path.resolve(spec.root))
+    let lexBound = resolvedRoot
+    if (hasParentTraversal) {
+      if (spec.maxUpIfUnbounded !== undefined) {
+        if (upCount > spec.maxUpIfUnbounded) continue
+        lexBound = path.resolve(resolvedRoot, ...Array(upCount).fill('..'))
+      } else {
+        lexBound = await realpath(spec.bound).catch(() => path.resolve(spec.bound))
+      }
+    }
+    const abs = path.resolve(resolvedRoot, cleanRel)
+    if (!isInside(lexBound, abs)) continue
+
+    const realAbs = await realpath(abs).catch(() => null)
+    if (!realAbs) continue
+    const realBound = await realpath(lexBound).catch(() => lexBound)
+    let contained = isInside(realBound, realAbs)
+    if (!contained && spec.allowSymlinkInside) {
+      for (const extra of spec.allowSymlinkInside) {
+        const realExtra = await realpath(extra).catch(() => extra)
+        if (isInside(realExtra, realAbs)) {
+          contained = true
+          break
+        }
+      }
+    }
+    if (!contained) continue
+
     try {
-      const info = await stat(abs)
+      const info = await stat(realAbs)
       if (!info.isFile() || info.size > MAX_DEP_READ_BYTES) continue
-      const content = await readFile(abs)
+      const content = await readFile(realAbs)
       return { keyPath: cleanRel, content }
     } catch {
       // Not in this search root
@@ -241,7 +322,7 @@ async function resolveLocalDep(
 
 function extractInputTokens(texText: string): string[] {
   const tokens: string[] = []
-  const stripped = texText.replace(/(^|[^\\])%.*$/gm, '$1')
+  const stripped = stripTexComments(texText)
   for (const match of stripped.matchAll(LOCAL_INPUT)) {
     for (const raw of match[1].split(',')) {
       const base = raw.trim()
@@ -273,23 +354,106 @@ export function createPreambleCache(): PreambleCache {
     return value
   }
 
+  async function resolveActiveContext({
+    root,
+    dir,
+    outDir,
+    overlayDir,
+    workDir,
+    projectDir,
+    env
+  }: {
+    root: string
+    dir: string
+    outDir: string
+    overlayDir?: string
+    workDir?: string
+    projectDir?: string
+    env: NodeJS.ProcessEnv
+  }): Promise<{ activeWorkDir?: string; searchRoots: SearchRootSpec[] }> {
+    const realDir = await realpath(dir).catch(() => path.resolve(dir))
+    const realOut = await realpath(outDir).catch(() => path.resolve(outDir))
+    const realOverlay = overlayDir ? await realpath(overlayDir).catch(() => path.resolve(overlayDir)) : null
+
+    let activeWorkDir = workDir
+    if (!activeWorkDir && env.TEXINPUTS) {
+      const mainBase = path.basename(root)
+      const firstDir = env.TEXINPUTS.split(path.delimiter).find((d) => Boolean(d))
+      if (firstDir) {
+        const realFirst = await realpath(firstDir).catch(() => path.resolve(firstDir))
+        if (realFirst !== realDir && realFirst !== realOut && realFirst !== realOverlay) {
+          const st = await stat(path.join(firstDir, mainBase)).catch(() => null)
+          if (st?.isFile()) {
+            activeWorkDir = firstDir
+          }
+        }
+      }
+    }
+
+    let workBaseDir: string | undefined
+    let relSubdir = ''
+    if (activeWorkDir) {
+      const realWork = await realpath(activeWorkDir).catch(() => path.resolve(activeWorkDir))
+      let cur = realWork
+      for (let depth = 0; depth < 12; depth += 1) {
+        if (path.basename(cur).endsWith('-work')) {
+          workBaseDir = cur
+          relSubdir = path.relative(cur, realWork)
+          break
+        }
+        const parent = path.dirname(cur)
+        if (!parent || parent === cur) break
+        cur = parent
+      }
+    }
+
+    const upDepth = relSubdir && !relSubdir.startsWith('..') && !path.isAbsolute(relSubdir)
+      ? relSubdir.split(path.sep).filter(Boolean).length
+      : 0
+    const effectiveProjectDir =
+      projectDir ?? (upDepth > 0 ? path.resolve(dir, ...Array(upDepth).fill('..')) : undefined)
+    const effectiveOverlayBase =
+      overlayDir && upDepth > 0 ? path.resolve(overlayDir, ...Array(upDepth).fill('..')) : overlayDir
+
+    const searchRoots: SearchRootSpec[] = []
+    if (activeWorkDir) {
+      searchRoots.push({
+        root: activeWorkDir,
+        bound: workBaseDir ?? activeWorkDir,
+        allowSymlinkInside: effectiveProjectDir ? [effectiveProjectDir] : [path.resolve(dir, '..', '..', '..', '..')],
+        maxUpIfUnbounded: workBaseDir ? undefined : 4
+      })
+    }
+    if (overlayDir) {
+      searchRoots.push({
+        root: overlayDir,
+        bound: effectiveOverlayBase ?? overlayDir
+      })
+    }
+    searchRoots.push({
+      root: dir,
+      bound: effectiveProjectDir ?? dir,
+      maxUpIfUnbounded: effectiveProjectDir ? undefined : 4
+    })
+
+    return { activeWorkDir, searchRoots }
+  }
+
   async function keyFor({
     engine,
     engineBin,
     preamble,
     shellEscape,
-    dir,
+    searchRoots,
     outDir,
-    overlayDir,
     texInputs
   }: {
     engine: string
     engineBin: string
     preamble: string
     shellEscape: boolean
-    dir: string
+    searchRoots: SearchRootSpec[]
     outDir: string
-    overlayDir?: string
     texInputs: string
   }): Promise<string> {
     const normalizedPreamble = preamble.replace(/\r\n/g, '\n')
@@ -312,7 +476,6 @@ export function createPreambleCache(): PreambleCache {
       hash.update(`bin:${binInfo.size}:${binInfo.mtimeMs}\0`)
     }
 
-    const searchRoots = [overlayDir, dir].filter((x): x is string => Boolean(x))
     const seenDeps = new Set<string>()
     const queue: Array<{ text: string; depth: number }> = [{ text: preamble, depth: 0 }]
 
@@ -340,12 +503,14 @@ export function createPreambleCache(): PreambleCache {
   }
 
   return {
-    async prepare({ root, engine, tools, env, dir, outDir, overlayDir, text, shellEscape = false, signal }) {
+    async prepare({ root, engine, tools, env, dir, outDir, overlayDir, workDir, projectDir, text, shellEscape = false, signal }) {
       if (signal?.aborted) return null
       if (engine !== 'pdflatex' || !tools.pdflatex) return null
       const preamble = preambleOf(text)
       if (!preamble) return null
-      if (!(await hasPackage(tools.kpsewhich, env, dir, signal))) return null
+      const ctx = await resolveActiveContext({ root, dir, outDir, overlayDir, workDir, projectDir, env })
+      const runCwd = ctx.activeWorkDir ?? dir
+      if (!(await hasPackage(tools.kpsewhich, env, runCwd, signal))) return null
       if (signal?.aborted) return null
 
       const key = await keyFor({
@@ -353,9 +518,8 @@ export function createPreambleCache(): PreambleCache {
         engineBin: tools.pdflatex,
         preamble,
         shellEscape,
-        dir,
+        searchRoots: ctx.searchRoots,
         outDir,
-        overlayDir,
         texInputs: env.TEXINPUTS ?? ''
       })
       if (signal?.aborted) return null
@@ -386,7 +550,7 @@ export function createPreambleCache(): PreambleCache {
           'mylatexformat.ltx',
           file
         ],
-        { cwd: dir, env, signal, timeoutMs: DUMP_TIMEOUT_MS, maxOutputBytes: MAX_CAPTURE_BYTES }
+        { cwd: runCwd, env, signal, timeoutMs: DUMP_TIMEOUT_MS, maxOutputBytes: MAX_CAPTURE_BYTES }
       )
       if (dumped.aborted || signal?.aborted) return null
 

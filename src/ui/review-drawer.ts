@@ -14,6 +14,7 @@ import type {
   ReviewSuggestion,
   ReviewThread
 } from '../protocol'
+import { mountDialogFocusTrap } from './dialog-trap'
 import { createIcon } from './icons'
 
 export type ReviewTab = 'diff' | 'github' | 'overleaf' | 'comments' | 'git'
@@ -118,6 +119,7 @@ export interface ReviewDrawerController {
   setOverleafStatus(status: OverleafStatusInfo | null): void
   setOverleafMessage(message: string | null, isError?: boolean): void
   setGithubSyncConfig?(opts: { enabled: boolean; pollSeconds: number }): void
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -164,14 +166,18 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     btn.setAttribute('role', 'tab')
     btn.setAttribute('aria-selected', 'false')
     btn.dataset.tab = id
-    btn.append(createIcon(iconName), document.createTextNode(label))
+    const labelText = document.createTextNode(label)
+    btn.append(createIcon(iconName), labelText)
     btn.addEventListener('click', () => setTab(id))
-    return btn
+    return { btn, labelText }
   }
 
-  const diffTabBtn = makeTab('diff', uiText('diffTabLabel'), 'diff')
-  const githubTabBtn = makeTab('github', uiText('githubTabLabel'), 'github')
-  const overleafTabBtn = makeTab('overleaf', uiText('overleafTabLabel'), 'overleaf')
+  const diffTab = makeTab('diff', uiText('diffTabLabel'), 'diff')
+  const githubTab = makeTab('github', uiText('githubTabLabel'), 'github')
+  const overleafTab = makeTab('overleaf', uiText('overleafTabLabel'), 'overleaf')
+  const diffTabBtn = diffTab.btn
+  const githubTabBtn = githubTab.btn
+  const overleafTabBtn = overleafTab.btn
   tabBar.append(diffTabBtn, githubTabBtn, overleafTabBtn)
 
   const body = document.createElement('div')
@@ -193,7 +199,8 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   const gitRefreshBtn = document.createElement('button')
   gitRefreshBtn.type = 'button'
   gitRefreshBtn.className = 'lt-btn lt-btn-sm'
-  gitRefreshBtn.append(createIcon('refresh'), document.createTextNode(uiText('refreshLog')))
+  const gitRefreshText = document.createTextNode(uiText('refreshLog'))
+  gitRefreshBtn.append(createIcon('refresh'), gitRefreshText)
   gitRefreshBtn.addEventListener('click', () => void options.onRefreshGitLog())
   gitHeaderRow.append(gitRepoLabel, gitRefreshBtn)
 
@@ -202,19 +209,19 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
 
   const baseLabel = document.createElement('label')
   baseLabel.className = 'lt-field-label'
-  baseLabel.textContent = uiText('baseRev')
+  const baseLabelText = document.createTextNode(uiText('baseRev'))
   const baseSelect = document.createElement('select')
   baseSelect.className = 'lt-select'
   baseSelect.setAttribute('aria-label', uiText('baseRev'))
-  baseLabel.append(baseSelect)
+  baseLabel.append(baseLabelText, baseSelect)
 
   const targetLabel = document.createElement('label')
   targetLabel.className = 'lt-field-label'
-  targetLabel.textContent = uiText('targetRev')
+  const targetLabelText = document.createTextNode(uiText('targetRev'))
   const targetSelect = document.createElement('select')
   targetSelect.className = 'lt-select'
   targetSelect.setAttribute('aria-label', uiText('targetRev'))
-  targetLabel.append(targetSelect)
+  targetLabel.append(targetLabelText, targetSelect)
   revGrid.append(baseLabel, targetLabel)
 
   const gitBtns = document.createElement('div')
@@ -230,7 +237,8 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   const visualDiffBtn = document.createElement('button')
   visualDiffBtn.type = 'button'
   visualDiffBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
-  visualDiffBtn.append(createIcon('diff'), document.createTextNode(uiText('generateVisualDiffBtn')))
+  const visualDiffText = document.createTextNode(uiText('generateVisualDiffBtn'))
+  visualDiffBtn.append(createIcon('diff'), visualDiffText)
   visualDiffBtn.addEventListener('click', () => {
     void options.onGenerateVisualDiffPdf(baseSelect.value || 'HEAD~1', targetSelect.value || 'WORKTREE')
   })
@@ -262,7 +270,8 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   const ghListBtn = document.createElement('button')
   ghListBtn.type = 'button'
   ghListBtn.className = 'lt-btn lt-btn-sm'
-  ghListBtn.append(createIcon('refresh'), document.createTextNode(uiText('ghListPrs')))
+  const ghListText = document.createTextNode(uiText('ghListPrs'))
+  ghListBtn.append(createIcon('refresh'), ghListText)
   ghHead.append(ghTitle, ghListBtn)
 
   const ghStatusBox = document.createElement('div')
@@ -306,7 +315,8 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   ghOpenUrlBtn.type = 'button'
   ghOpenUrlBtn.className = 'lt-btn lt-btn-sm'
   ghOpenUrlBtn.hidden = true
-  ghOpenUrlBtn.append(createIcon('external'), document.createTextNode(uiText('ghOpenOnGithub')))
+  const ghOpenUrlText = document.createTextNode(uiText('ghOpenOnGithub'))
+  ghOpenUrlBtn.append(createIcon('external'), ghOpenUrlText)
 
   ghActionRow.append(ghSyncBtn, ghOpenPublishBtn, ghOpenUrlBtn, ghUnlinkBtn)
 
@@ -317,13 +327,13 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   ghCreateBox.className = 'lt-gh-create-box'
   const ghCreateTitleLbl = document.createElement('label')
   ghCreateTitleLbl.className = 'lt-field-label'
-  ghCreateTitleLbl.textContent = uiText('ghCreateReviewPr')
+  const ghCreateTitleText = document.createTextNode(uiText('ghCreateReviewPr'))
   const ghCreateTitleInput = document.createElement('input')
   ghCreateTitleInput.type = 'text'
   ghCreateTitleInput.className = 'lt-input'
   ghCreateTitleInput.placeholder = uiText('ghReviewPrTitlePlaceholder')
   ghCreateTitleInput.setAttribute('aria-label', uiText('ghCreateReviewPr'))
-  ghCreateTitleLbl.append(ghCreateTitleInput)
+  ghCreateTitleLbl.append(ghCreateTitleText, ghCreateTitleInput)
 
   const ghCreateOptsRow = document.createElement('div')
   ghCreateOptsRow.className = 'lt-row-gap'
@@ -349,7 +359,8 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   const ghDraftCheckbox = document.createElement('input')
   ghDraftCheckbox.type = 'checkbox'
   ghDraftCheckbox.checked = true
-  ghDraftLabel.append(ghDraftCheckbox, document.createTextNode(uiText('ghDraftLabel')))
+  const ghDraftText = document.createTextNode(uiText('ghDraftLabel'))
+  ghDraftLabel.append(ghDraftCheckbox, ghDraftText)
 
   const ghCreateBtn = document.createElement('button')
   ghCreateBtn.type = 'button'
@@ -390,26 +401,29 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   olTitle.textContent = uiText('overleafBridgeTitle')
   const olHeadBtns = document.createElement('div')
   olHeadBtns.className = 'lt-row-gap'
+  let olSetupBtn: HTMLButtonElement | null = null
   if (options.onOpenCollabWizard) {
-    const olSetupBtn = document.createElement('button')
+    olSetupBtn = document.createElement('button')
     olSetupBtn.type = 'button'
     olSetupBtn.className = 'lt-btn lt-btn-sm'
     olSetupBtn.textContent = uiText('collabSetup')
     olSetupBtn.addEventListener('click', () => options.onOpenCollabWizard?.())
     olHeadBtns.append(olSetupBtn)
   }
+  let olIgnoreBtn: HTMLButtonElement | null = null
   if (options.onOpenIgnoreManager) {
-    const olIgnoreBtn = document.createElement('button')
+    olIgnoreBtn = document.createElement('button')
     olIgnoreBtn.type = 'button'
     olIgnoreBtn.className = 'lt-btn lt-btn-sm'
-    olIgnoreBtn.textContent = 'Ignore rules…'
+    olIgnoreBtn.textContent = uiText('reviewIgnoreRulesEllipsis')
     olIgnoreBtn.addEventListener('click', () => void options.onOpenIgnoreManager?.({ initialScope: 'overleaf' }))
     olHeadBtns.append(olIgnoreBtn)
   }
   const olRefreshBtn = document.createElement('button')
   olRefreshBtn.type = 'button'
   olRefreshBtn.className = 'lt-btn lt-btn-sm'
-  olRefreshBtn.append(createIcon('refresh'), document.createTextNode(uiText('overleafCheckStatus')))
+  const olRefreshText = document.createTextNode(uiText('overleafCheckStatus'))
+  olRefreshBtn.append(createIcon('refresh'), olRefreshText)
   olRefreshBtn.addEventListener('click', () => void options.onRefreshOverleafStatus())
   olHeadBtns.append(olRefreshBtn)
   olHead.append(olTitle, olHeadBtns)
@@ -514,6 +528,11 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   let currentPrs: GithubPrRef[] = []
   let ghSyncEnabled = true
   let ghPollSeconds = 60
+  let lastGitLog: { isGitRepo: boolean; branch: string | null; head: string | null; commits: GitCommitInfo[] } | null = null
+  let lastGitDiff: { isGitRepo: boolean; baseRev: string; targetRev: string; files: GitDiffFile[] } | null = null
+  let lastVisualDiffStatus: { state: 'idle' | 'running' | 'ready' | 'failed'; message?: string } | null = null
+  let lastOverleafStatus: OverleafStatusInfo | null | undefined = undefined
+  let dialogFocusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
 
   function setOpen(next: boolean) {
     open = next
@@ -536,6 +555,8 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   setTab('diff')
 
   function closeDialog() {
+    dialogFocusTrap?.destroy()
+    dialogFocusTrap = null
     dialogHost.hidden = true
     dialogHost.replaceChildren()
   }
@@ -738,7 +759,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
             resultBox.append(line)
           }
         } else {
-          resultBox.textContent = 'Published.'
+          resultBox.textContent = uiText('reviewPublished')
         }
       } catch (err) {
         resultBox.hidden = false
@@ -751,6 +772,9 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     btnRow.append(cancelBtn, publishBtn)
     dialog.append(dHead, list, modeRow, resultBox, btnRow)
     dialogHost.append(dialog)
+    dialogFocusTrap?.destroy()
+    dialogFocusTrap = mountDialogFocusTrap(dialog, { onClose: closeDialog })
+    requestAnimationFrame(() => dialogFocusTrap?.focusInitial())
   }
 
   ghOpenPublishBtn.addEventListener('click', () => openGithubPublishDialog())
@@ -797,7 +821,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
         const editExclBtn = document.createElement('button')
         editExclBtn.type = 'button'
         editExclBtn.className = 'lt-btn lt-btn-sm'
-        editExclBtn.textContent = 'Edit…'
+        editExclBtn.textContent = uiText('reviewEditEllipsis')
         editExclBtn.addEventListener('click', () => {
           closeDialog()
           void options.onOpenIgnoreManager?.({ initialScope: 'overleaf' })
@@ -833,7 +857,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
         const ignAllBtn = document.createElement('button')
         ignAllBtn.type = 'button'
         ignAllBtn.className = 'lt-btn lt-btn-sm'
-        ignAllBtn.textContent = 'Ignore rules…'
+        ignAllBtn.textContent = uiText('reviewIgnoreRulesEllipsis')
         ignAllBtn.addEventListener('click', () => {
           closeDialog()
           void options.onOpenIgnoreManager?.({ initialScope: isOverleafTarget ? 'overleaf' : 'gitignore' })
@@ -845,7 +869,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       const uncNote = document.createElement('div')
       uncNote.className = 'lt-muted'
       uncNote.style.fontSize = '11.5px'
-      uncNote.textContent = 'Git only pushes committed snapshots. Check the files you want to commit and push now:'
+      uncNote.textContent = uiText('reviewUncommittedNote')
       uncBox.append(uncNote)
 
       const uncList = document.createElement('div')
@@ -894,7 +918,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
           const ignBtn = document.createElement('button')
           ignBtn.type = 'button'
           ignBtn.className = 'lt-btn lt-btn-sm'
-          ignBtn.textContent = 'Ignore'
+          ignBtn.textContent = uiText('reviewIgnoreBtn')
           ignBtn.title = `Add ${entry.rel} to ignore rules`
           ignBtn.addEventListener('click', () => {
             closeDialog()
@@ -912,8 +936,8 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       msgInput = document.createElement('input')
       msgInput.type = 'text'
       msgInput.className = 'lt-input'
-      msgInput.placeholder = 'Commit message…'
-      msgInput.setAttribute('aria-label', 'Commit message')
+      msgInput.placeholder = uiText('reviewCommitMsgPlaceholder')
+      msgInput.setAttribute('aria-label', uiText('reviewCommitMsgPlaceholder'))
       msgInput.value = buildDefaultCommitMessage([...selectedPaths])
       msgInput.addEventListener('input', () => {
         userEditedMsg = true
@@ -1005,12 +1029,12 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       commitOnlyBtn = document.createElement('button')
       commitOnlyBtn.type = 'button'
       commitOnlyBtn.className = 'lt-btn lt-btn-sm'
-      commitOnlyBtn.textContent = 'Commit only'
+      commitOnlyBtn.textContent = uiText('reviewCommitOnlyBtn')
 
       commitAndPushBtn = document.createElement('button')
       commitAndPushBtn.type = 'button'
       commitAndPushBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
-      commitAndPushBtn.textContent = 'Commit & Push'
+      commitAndPushBtn.textContent = uiText('reviewCommitAndPushBtn')
 
       const runCommit = async (pushAfter: boolean) => {
         if (actionBusy || selectedPaths.size === 0) return
@@ -1084,6 +1108,9 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     if (commitAndPushBtn) actions.append(commitAndPushBtn)
     dialog.append(actionStatus, actions)
     dialogHost.append(dialog)
+    dialogFocusTrap?.destroy()
+    dialogFocusTrap = mountDialogFocusTrap(dialog, { onClose: closeDialog })
+    requestAnimationFrame(() => dialogFocusTrap?.focusInitial())
   }
 
   function populateRevOptions(commits: GitCommitInfo[]) {
@@ -1165,31 +1192,36 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     openPushPreflightDialog,
 
     setGitLog(data) {
+      lastGitLog = data
       if (!data.isGitRepo) {
-        gitRepoLabel.textContent = 'Not a Git repository'
+        gitRepoLabel.textContent = uiText('notGitRepo')
         sourceDiffBtn.disabled = true
         visualDiffBtn.disabled = true
         populateRevOptions([])
         gitDiffContainer.replaceChildren()
         const note = document.createElement('div')
         note.className = 'lt-muted lt-empty-note'
-        note.textContent = 'Initialize a Git repository to compare commits and generate git-latexdiff visual PDFs.'
+        note.textContent = uiText('reviewGitInitNote')
         gitDiffContainer.append(note)
         return
       }
       sourceDiffBtn.disabled = false
       visualDiffBtn.disabled = false
-      gitRepoLabel.textContent = `Branch: ${data.branch ?? 'detached'} (${data.commits.length} commits)`
+      gitRepoLabel.textContent = uiText('reviewBranchSummary', {
+        branch: data.branch ?? uiText('reviewBranchDetached'),
+        count: data.commits.length
+      })
       populateRevOptions(data.commits)
     },
 
     setGitDiff(data) {
+      lastGitDiff = data
       gitDiffContainer.replaceChildren()
       if (!data.isGitRepo) return
       if (data.files.length === 0) {
         const empty = document.createElement('div')
         empty.className = 'lt-muted lt-empty-note'
-        empty.textContent = `No differences between ${data.baseRev} and ${data.targetRev}.`
+        empty.textContent = uiText('reviewNoDiffBetween', { base: data.baseRev, target: data.targetRev })
         gitDiffContainer.append(empty)
         return
       }
@@ -1231,6 +1263,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     },
 
     setVisualDiffStatus({ state, message }) {
+      lastVisualDiffStatus = { state, message }
       if (state === 'idle') {
         visualDiffBanner.hidden = true
         visualDiffBtn.disabled = false
@@ -1242,15 +1275,16 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       visualDiffBanner.textContent =
         message ??
         (state === 'running'
-          ? 'Generating Visual Diff PDF via git-latexdiff…'
+          ? uiText('reviewVisualDiffRunning')
           : state === 'ready'
-            ? 'Visual Diff PDF loaded in preview pane.'
-            : 'Visual Diff generation failed.')
+            ? uiText('reviewVisualDiffReady')
+            : uiText('reviewVisualDiffFailed'))
     },
 
     setOverleafStatus(status) {
+      lastOverleafStatus = status
       if (!status) {
-        olStatusBox.textContent = 'Checking Overleaf configuration…'
+        olStatusBox.textContent = uiText('reviewOverleafChecking')
         return
       }
       const secretsDisabled = status.protection === 'unavailable'
@@ -1260,11 +1294,13 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
 
       const lines: string[] = []
       if (status.configured) {
-        lines.push(`Project ID: ${status.projectId ?? 'unknown'}${status.remoteName ? ` (remote: ${status.remoteName})` : ''}`)
+        lines.push(
+          uiText('reviewOverleafProjectLine', { id: status.projectId ?? '?' }) +
+            (status.remoteName ? ` (${status.remoteName})` : '')
+        )
         if (status.hasToken && status.remoteName) {
-          lines.push(`Git Bridge: ${status.ahead} ahead, ${status.behind} behind`)
+          lines.push(uiText('reviewOverleafSyncLine', { ahead: status.ahead, behind: status.behind }))
         }
-        lines.push(`Git token: ${status.hasToken ? 'saved' : 'not set'}`)
       } else {
         lines.push(uiText('overleafNotConfigured'))
       }
@@ -1288,7 +1324,71 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       renderGithubCard()
     },
 
+    refreshLocale() {
+      const dTitle = uiText('diffAndSync')
+      root.setAttribute('aria-label', dTitle)
+      title.textContent = dTitle
+      closeBtn.title = uiText('closeNamed', { name: dTitle })
+      closeBtn.setAttribute('aria-label', uiText('closeNamed', { name: dTitle }))
+      tabBar.setAttribute('aria-label', dTitle)
+      diffTab.labelText.textContent = uiText('diffTabLabel')
+      githubTab.labelText.textContent = uiText('githubTabLabel')
+      overleafTab.labelText.textContent = uiText('overleafTabLabel')
+
+      gitRefreshText.textContent = uiText('refreshLog')
+      baseLabelText.textContent = uiText('baseRev')
+      baseSelect.setAttribute('aria-label', uiText('baseRev'))
+      targetLabelText.textContent = uiText('targetRev')
+      targetSelect.setAttribute('aria-label', uiText('targetRev'))
+      sourceDiffBtn.textContent = uiText('showSourceDiff')
+      visualDiffText.textContent = uiText('generateVisualDiffBtn')
+
+      ghTitle.textContent = uiText('ghCardTitle')
+      ghListText.textContent = uiText('ghListPrs')
+      ghSyncTurnOffBtn.textContent = uiText('ghTurnOffSync')
+      ghSyncBtn.textContent = uiText('ghSyncNow')
+      ghOpenPublishBtn.textContent = uiText('ghPublishToPr')
+      ghUnlinkBtn.textContent = uiText('ghUnlink')
+      ghOpenUrlText.textContent = uiText('ghOpenOnGithub')
+      ghCreateTitleText.textContent = uiText('ghCreateReviewPr')
+      ghCreateTitleInput.placeholder = uiText('ghReviewPrTitlePlaceholder')
+      ghCreateTitleInput.setAttribute('aria-label', uiText('ghCreateReviewPr'))
+      ghCreateModeSelect.setAttribute('aria-label', uiText('ghReviewPrModeAria'))
+      optChanges.textContent = uiText('ghChangesSinceBase')
+      optWhole.textContent = uiText('ghCreateWholeDocPr')
+      ghCreateBaseInput.placeholder = uiText('ghBaseBranchPlaceholder')
+      ghCreateBaseInput.setAttribute('aria-label', uiText('ghBaseBranchPlaceholder'))
+      ghDraftText.textContent = uiText('ghDraftLabel')
+      ghCreateBtn.textContent = uiText('ghCreatePrBtn')
+
+      olTitle.textContent = uiText('overleafBridgeTitle')
+      if (olSetupBtn) olSetupBtn.textContent = uiText('collabSetup')
+      if (olIgnoreBtn) olIgnoreBtn.textContent = uiText('reviewIgnoreRulesEllipsis')
+      olRefreshText.textContent = uiText('overleafCheckStatus')
+      olFetchBtn.textContent = uiText('collabFetch')
+      olPullBtn.textContent = uiText('collabPull')
+      olMergeBtn.textContent = uiText('collabPullMerge')
+      olPushBtn.textContent = uiText('collabPush')
+      olTokenSummary.textContent = uiText('overleafTokenLabel')
+      olTokenInput.placeholder = uiText('overleafTokenPlaceholder')
+      olTokenInput.setAttribute('aria-label', uiText('overleafSetToken'))
+      olTokenSave.textContent = uiText('overleafSaveBtn')
+      olTokenClear.textContent = uiText('overleafSaveClear')
+      olBridgeNote.textContent = uiText('overleafBridgeNote')
+
+      renderGithubCard()
+      renderPrPicker()
+      if (lastGitLog) this.setGitLog(lastGitLog)
+      else gitRepoLabel.textContent = uiText('gitRepoLabel')
+      if (lastGitDiff) this.setGitDiff(lastGitDiff)
+      if (lastVisualDiffStatus) this.setVisualDiffStatus(lastVisualDiffStatus)
+      if (lastOverleafStatus !== undefined) this.setOverleafStatus(lastOverleafStatus)
+      else olStatusBox.textContent = uiText('overleafStatusHint')
+    },
+
     destroy() {
+      dialogFocusTrap?.destroy()
+      dialogFocusTrap = null
       root.remove()
     }
   }

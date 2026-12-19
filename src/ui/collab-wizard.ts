@@ -1,6 +1,7 @@
 import { copyTextToClipboard } from '../clipboard'
 import { uiText } from '../i18n/index'
 import type { CollabStatus, GithubPrRef, Loc, ReviewSharing } from '../protocol'
+import { mountDialogFocusTrap } from './dialog-trap'
 import { createIcon } from './icons'
 
 export interface CollabWizardSecrets {
@@ -22,10 +23,18 @@ export interface CollabWizardController {
   update(status: CollabStatus): void
   close(): void
   isOpen(): boolean
+  refreshLocale?(): void
   destroy(): void
 }
 
 const OVERLEAF_SETTINGS_URL = 'https://www.overleaf.com/user/settings'
+const OVERLEAF_HEX24_RE = /^[0-9a-f]{24}$/i
+const OVERLEAF_URL_RE = /^https:\/\/(?:www\.overleaf\.com\/project\/|git\.overleaf\.com\/)([0-9a-f]{24})(?:[/?#].*)?$/i
+
+function isValidOverleafUrlOrId(raw: string): boolean {
+  const trimmed = raw.trim()
+  return OVERLEAF_HEX24_RE.test(trimmed) || OVERLEAF_URL_RE.test(trimmed)
+}
 
 export function createCollabWizard(options: CollabWizardOptions): CollabWizardController {
   const secretsApi = (): CollabWizardSecrets | undefined =>
@@ -79,16 +88,29 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
   let openState = false
   let currentStatus: CollabStatus | null = null
   let prList: GithubPrRef[] = []
+  let focusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
 
-  function showMessage(text: string | null, tone: 'idle' | 'running' | 'ready' | 'failed' = 'idle'): void {
+  function showMessage(
+    text: string | null,
+    tone: 'idle' | 'running' | 'ready' | 'failed' = 'idle',
+    onRetry?: () => void
+  ): void {
     if (!text) {
       statusLine.hidden = true
-      statusLine.textContent = ''
+      statusLine.replaceChildren()
       return
     }
     statusLine.hidden = false
     statusLine.className = `lt-inline-status is-${tone}`
-    statusLine.textContent = text
+    statusLine.replaceChildren(document.createTextNode(text))
+    if (tone === 'failed' && onRetry) {
+      const retryBtn = document.createElement('button')
+      retryBtn.type = 'button'
+      retryBtn.className = 'lt-btn lt-btn-sm lt-inline-retry-btn'
+      retryBtn.textContent = uiText('collabOutboxRetry')
+      retryBtn.addEventListener('click', () => onRetry())
+      statusLine.append(' ', retryBtn)
+    }
   }
 
   function makeStep(num: number, heading: string, done?: boolean): HTMLDivElement {
@@ -120,7 +142,7 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
     copyBtn.append(createIcon('copy'), document.createTextNode(uiText('collabCopyCommand')))
     copyBtn.addEventListener('click', () => {
       void copyTextToClipboard(cmd).then((copied) => {
-        if (copied) showMessage('Copied command to clipboard.', 'ready')
+        if (copied) showMessage(uiText('copiedCommandToast'), 'ready')
       })
     })
     row.append(code, copyBtn)
@@ -136,7 +158,7 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
       render()
       showMessage(null)
     } catch (err) {
-      showMessage(err instanceof Error ? err.message : String(err), 'failed')
+      showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void recheck())
     }
   }
 
@@ -149,6 +171,139 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
         : uiText('overleafNotConfigured'),
       Boolean(ol?.projectId)
     )
+    if (!st.isGitRepo || !ol?.projectId) {
+      const remoteRow = document.createElement('div')
+      remoteRow.className = 'lt-row-gap'
+      const remoteInput = document.createElement('input')
+      remoteInput.type = 'text'
+      remoteInput.className = 'lt-input'
+      remoteInput.placeholder = uiText('overleafUrlOrIdPlaceholder')
+      remoteInput.setAttribute('aria-label', uiText('overleafUrlOrIdPlaceholder'))
+      remoteInput.spellcheck = false
+
+      const linkRemoteBtn = document.createElement('button')
+      linkRemoteBtn.type = 'button'
+      linkRemoteBtn.className = 'lt-btn lt-btn-sm lt-primary-btn lt-wizard-connect-btn'
+      linkRemoteBtn.textContent = !st.isGitRepo
+        ? uiText('collabInitAndConnectBtn')
+        : uiText('overleafLinkRemoteBtn')
+
+      let inlineTokenInput: HTMLInputElement | null = null
+      let inlineSaveTokenBtn: HTMLButtonElement | null = null
+
+      const submitRemote = async () => {
+        const val = remoteInput.value.trim()
+        if (!isValidOverleafUrlOrId(val)) {
+          showMessage(uiText('overleafInvalidUrlOrId'), 'failed')
+          remoteInput.focus()
+          return
+        }
+        linkRemoteBtn.disabled = true
+        remoteInput.disabled = true
+        if (inlineTokenInput) inlineTokenInput.disabled = true
+        if (inlineSaveTokenBtn) inlineSaveTokenBtn.disabled = true
+        showMessage(uiText('collabCheckingStatus'), 'running')
+        try {
+          const pendingToken = inlineTokenInput?.value.trim() ?? ''
+          const sec = secretsApi()
+          if (pendingToken && sec && ol?.protection !== 'unavailable') {
+            await sec.set('overleaf_git_token', pendingToken)
+            if (inlineTokenInput) inlineTokenInput.value = ''
+          }
+          const res = await requestApi()('collab.addRemote', {
+            ...options.getLoc(),
+            name: 'overleaf',
+            urlOrId: val,
+            ...(!st.isGitRepo ? { initGit: true } : {})
+          })
+          if (!res.ok) {
+            showMessage(res.message || uiText('collabVerifyFailed'), 'failed', () => void submitRemote())
+          } else {
+            currentStatus = res.status
+            options.onStatusUpdated?.(res.status)
+            showMessage(null)
+            render()
+          }
+        } catch (err) {
+          showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void submitRemote())
+        } finally {
+          linkRemoteBtn.disabled = false
+          remoteInput.disabled = false
+          if (inlineTokenInput) inlineTokenInput.disabled = false
+          if (inlineSaveTokenBtn) inlineSaveTokenBtn.disabled = false
+        }
+      }
+
+      linkRemoteBtn.addEventListener('click', () => void submitRemote())
+      remoteInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          void submitRemote()
+        }
+      })
+      remoteRow.append(remoteInput, linkRemoteBtn)
+      step1.append(remoteRow)
+
+      if (ol?.protection !== 'unavailable') {
+        const tokenBox = document.createElement('div')
+        tokenBox.className = 'lt-wizard-token-box'
+        const tokenLbl = document.createElement('label')
+        tokenLbl.className = 'lt-field-label'
+        tokenLbl.textContent = uiText('collabOverleafTokenLabel')
+
+        const inlineTokenRow = document.createElement('div')
+        inlineTokenRow.className = 'lt-wizard-token-row'
+        const tokInput = document.createElement('input')
+        tokInput.type = 'password'
+        tokInput.className = 'lt-input lt-wizard-inline-token-input'
+        tokInput.autocomplete = 'off'
+        tokInput.placeholder = ol?.hasToken
+          ? uiText('overleafTokenSavedPlaceholder')
+          : uiText('collabOverleafTokenPlaceholder')
+        tokInput.setAttribute('aria-label', uiText('collabOverleafTokenLabel'))
+
+        const tokSaveBtn = document.createElement('button')
+        tokSaveBtn.type = 'button'
+        tokSaveBtn.className = 'lt-btn lt-btn-sm lt-wizard-inline-token-btn'
+        tokSaveBtn.textContent = uiText('collabSaveTokenBtn')
+
+        inlineTokenInput = tokInput
+        inlineSaveTokenBtn = tokSaveBtn
+
+        tokSaveBtn.addEventListener('click', async () => {
+          const tok = tokInput.value.trim()
+          const sec = secretsApi()
+          if (!tok || !sec) return
+          tokSaveBtn.disabled = true
+          try {
+            await sec.set('overleaf_git_token', tok)
+            tokInput.value = ''
+            tokInput.placeholder = uiText('overleafTokenSavedPlaceholder')
+            showMessage(uiText('collabTokenVerified'), 'ready')
+            if (currentStatus) {
+              currentStatus = {
+                ...currentStatus,
+                overleaf: {
+                  projectId: currentStatus.overleaf?.projectId ?? null,
+                  remoteName: currentStatus.overleaf?.remoteName ?? null,
+                  hasToken: true,
+                  protection: currentStatus.overleaf?.protection ?? 'os-keyring'
+                }
+              }
+              options.onStatusUpdated?.(currentStatus)
+            }
+          } catch (err) {
+            showMessage(err instanceof Error ? err.message : String(err), 'failed')
+          } finally {
+            tokSaveBtn.disabled = false
+          }
+        })
+
+        inlineTokenRow.append(tokInput, tokSaveBtn)
+        tokenBox.append(tokenLbl, inlineTokenRow)
+        step1.append(tokenBox)
+      }
+    }
     if (ol?.protection === 'unavailable') {
       const warn = document.createElement('div')
       warn.className = 'lt-drift-warning'
@@ -183,7 +338,7 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
     saveTokenBtn.type = 'button'
     saveTokenBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
     saveTokenBtn.textContent = uiText('overleafSaveVerifyBtn')
-    saveTokenBtn.addEventListener('click', async () => {
+    const runSaveToken = async () => {
       const val = tokenInput.value.trim()
       const sec = secretsApi()
       if (!val || !sec) return
@@ -191,6 +346,8 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
         showMessage(uiText('overleafSecretUnavailable'), 'failed')
         return
       }
+      saveTokenBtn.disabled = true
+      clearTokenBtn.disabled = true
       showMessage(uiText('collabSavingToken'), 'running')
       try {
         // S4: Write directly to orca.secrets in frame; NEVER send secret over plugin.request
@@ -204,9 +361,13 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
         }
         await recheck()
       } catch (err) {
-        showMessage(err instanceof Error ? err.message : String(err), 'failed')
+        showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void runSaveToken())
+      } finally {
+        saveTokenBtn.disabled = false
+        clearTokenBtn.disabled = false
       }
-    })
+    }
+    saveTokenBtn.addEventListener('click', () => void runSaveToken())
 
     const clearTokenBtn = document.createElement('button')
     clearTokenBtn.type = 'button'
@@ -214,8 +375,17 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
     clearTokenBtn.textContent = uiText('overleafSaveClear')
     clearTokenBtn.hidden = !ol?.hasToken
     clearTokenBtn.addEventListener('click', async () => {
-      await secretsApi()?.delete('overleaf_git_token').catch(() => undefined)
-      await recheck()
+      clearTokenBtn.disabled = true
+      saveTokenBtn.disabled = true
+      try {
+        await secretsApi()?.delete('overleaf_git_token')
+        await recheck()
+      } catch (err) {
+        showMessage(err instanceof Error ? err.message : String(err), 'failed')
+      } finally {
+        clearTokenBtn.disabled = false
+        saveTokenBtn.disabled = false
+      }
     })
 
     tokenRow.append(tokenInput, saveTokenBtn, clearTokenBtn)
@@ -234,10 +404,18 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
       b.className = st.review.sharing === mode ? 'lt-seg-btn is-active' : 'lt-seg-btn'
       b.setAttribute('aria-pressed', String(st.review.sharing === mode))
       b.textContent = label
-      b.addEventListener('click', async () => {
-        await requestApi()('review.setSharing', { ...options.getLoc(), sharing: mode })
-        await recheck()
-      })
+      const runShare = async () => {
+        b.disabled = true
+        try {
+          await requestApi()('review.setSharing', { ...options.getLoc(), sharing: mode })
+          await recheck()
+        } catch (err) {
+          showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void runShare())
+        } finally {
+          b.disabled = false
+        }
+      }
+      b.addEventListener('click', () => void runShare())
       return b
     }
     shareRow.append(
@@ -296,12 +474,20 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
       unlinkBtn.type = 'button'
       unlinkBtn.className = 'lt-btn lt-btn-sm'
       unlinkBtn.textContent = uiText('ghUnlink')
-      unlinkBtn.addEventListener('click', async () => {
-        const next = await requestApi()('gh.linkPr', { ...options.getLoc(), number: null })
-        currentStatus = next
-        options.onStatusUpdated?.(next)
-        render()
-      })
+      const runUnlink = async () => {
+        unlinkBtn.disabled = true
+        try {
+          const next = await requestApi()('gh.linkPr', { ...options.getLoc(), number: null })
+          currentStatus = next
+          options.onStatusUpdated?.(next)
+          render()
+        } catch (err) {
+          showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void runUnlink())
+        } finally {
+          unlinkBtn.disabled = false
+        }
+      }
+      unlinkBtn.addEventListener('click', () => void runUnlink())
       curPr.append(prTitle, unlinkBtn)
       step3.append(curPr)
     }
@@ -330,7 +516,8 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
       loadPrsBtn.type = 'button'
       loadPrsBtn.className = 'lt-btn lt-btn-sm'
       loadPrsBtn.textContent = uiText('ghListPrs')
-      loadPrsBtn.addEventListener('click', async () => {
+      const runLoadPrs = async () => {
+        loadPrsBtn.disabled = true
         showMessage(uiText('collabGhLoadingPrs'), 'running')
         try {
           const res = await requestApi()('gh.listPrs', { ...options.getLoc(), state: 'open' })
@@ -338,23 +525,34 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
           render()
           showMessage(prList.length === 0 ? uiText('collabGhNoOpenPrs') : null)
         } catch (err) {
-          showMessage(err instanceof Error ? err.message : String(err), 'failed')
+          showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void runLoadPrs())
+        } finally {
+          loadPrsBtn.disabled = false
         }
-      })
+      }
+      loadPrsBtn.addEventListener('click', () => void runLoadPrs())
 
       const linkBtn = document.createElement('button')
       linkBtn.type = 'button'
       linkBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
       linkBtn.textContent = uiText('ghLinkPr')
       linkBtn.disabled = prList.length === 0
-      linkBtn.addEventListener('click', async () => {
+      const runLinkPr = async () => {
         const num = Number(prSelect.value)
         if (!Number.isSafeInteger(num) || num <= 0) return
-        const next = await requestApi()('gh.linkPr', { ...options.getLoc(), number: num })
-        currentStatus = next
-        options.onStatusUpdated?.(next)
-        render()
-      })
+        linkBtn.disabled = true
+        try {
+          const next = await requestApi()('gh.linkPr', { ...options.getLoc(), number: num })
+          currentStatus = next
+          options.onStatusUpdated?.(next)
+          render()
+        } catch (err) {
+          showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void runLinkPr())
+        } finally {
+          linkBtn.disabled = prList.length === 0
+        }
+      }
+      linkBtn.addEventListener('click', () => void runLinkPr())
       prPickerRow.append(prSelect, loadPrsBtn, linkBtn)
       step3.append(prPickerRow)
 
@@ -378,9 +576,10 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
       createBtn.type = 'button'
       createBtn.className = 'lt-btn lt-btn-sm'
       createBtn.textContent = uiText('ghCreateReviewPr')
-      createBtn.addEventListener('click', async () => {
+      const runCreatePr = async () => {
         const prTitleVal = prTitleInput.value.trim()
         if (!prTitleVal) return
+        createBtn.disabled = true
         showMessage(uiText('collabGhCreatingPr'), 'running')
         try {
           const res = await requestApi()('gh.createPr', {
@@ -390,15 +589,18 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
             mode: wholeDocCheck.checked ? 'whole-document' : 'changes'
           })
           if (!res.ok) {
-            showMessage(res.message || uiText('collabGhCreatePrFailed'), 'failed')
+            showMessage(res.message || uiText('collabGhCreatePrFailed'), 'failed', () => void runCreatePr())
           } else {
             showMessage(uiText('collabGhCreatedPr', { number: res.pr?.number ?? '' }), 'ready')
             await recheck()
           }
         } catch (err) {
-          showMessage(err instanceof Error ? err.message : String(err), 'failed')
+          showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void runCreatePr())
+        } finally {
+          createBtn.disabled = false
         }
-      })
+      }
+      createBtn.addEventListener('click', () => void runCreatePr())
 
       createBox.append(prTitleInput, wholeDocLabel, createBtn)
       step3.append(createBox)
@@ -421,23 +623,44 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
     shareBtn.className = st.review.sharing === 'shared' ? 'lt-btn lt-btn-sm is-active' : 'lt-btn lt-btn-sm lt-primary-btn'
     shareBtn.setAttribute('aria-pressed', String(st.review.sharing === 'shared'))
     shareBtn.textContent = uiText('collabRecommended', { label: uiText('collabSharingShared') })
-    shareBtn.addEventListener('click', async () => {
-      await requestApi()('review.setSharing', {
-        ...options.getLoc(),
-        sharing: 'shared',
-        gitattributes: attrCheck.checked
-      })
-      await recheck()
-    })
+    const runShareShared = async () => {
+      shareBtn.disabled = true
+      privBtn.disabled = true
+      try {
+        await requestApi()('review.setSharing', {
+          ...options.getLoc(),
+          sharing: 'shared',
+          gitattributes: attrCheck.checked
+        })
+        await recheck()
+      } catch (err) {
+        showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void runShareShared())
+      } finally {
+        shareBtn.disabled = false
+        privBtn.disabled = false
+      }
+    }
+    shareBtn.addEventListener('click', () => void runShareShared())
+
     const privBtn = document.createElement('button')
     privBtn.type = 'button'
     privBtn.className = st.review.sharing === 'private' ? 'lt-btn lt-btn-sm is-active' : 'lt-btn lt-btn-sm'
     privBtn.setAttribute('aria-pressed', String(st.review.sharing === 'private'))
     privBtn.textContent = uiText('collabSharingPrivate')
-    privBtn.addEventListener('click', async () => {
-      await requestApi()('review.setSharing', { ...options.getLoc(), sharing: 'private' })
-      await recheck()
-    })
+    const runSharePrivate = async () => {
+      shareBtn.disabled = true
+      privBtn.disabled = true
+      try {
+        await requestApi()('review.setSharing', { ...options.getLoc(), sharing: 'private' })
+        await recheck()
+      } catch (err) {
+        showMessage(err instanceof Error ? err.message : String(err), 'failed', () => void runSharePrivate())
+      } finally {
+        shareBtn.disabled = false
+        privBtn.disabled = false
+      }
+    }
+    privBtn.addEventListener('click', () => void runSharePrivate())
     shareRow.append(shareBtn, privBtn)
     step4.append(shareRow, attrCheckLabel)
     body.append(step4)
@@ -446,7 +669,11 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
   function render(): void {
     body.textContent = ''
     if (!currentStatus) return
-    if (currentStatus.effective === 'overleaf' || currentStatus.capabilities.includes('overleaf-bridge')) {
+    if (
+      currentStatus.effective === 'overleaf' ||
+      currentStatus.capabilities.includes('overleaf-bridge') ||
+      !currentStatus.isGitRepo
+    ) {
       renderOverleafFlow(currentStatus)
     } else if (currentStatus.provider === 'github' || currentStatus.provider === 'ghe') {
       renderGithubFlow(currentStatus)
@@ -467,25 +694,23 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
     backdrop.hidden = false
     showMessage(null)
     render()
+    focusTrap?.destroy()
+    focusTrap = mountDialogFocusTrap(dialog, { onClose: close })
+    requestAnimationFrame(() => focusTrap?.focusInitial())
   }
 
   function close(): void {
     if (!openState) return
     openState = false
     backdrop.hidden = true
+    focusTrap?.destroy()
+    focusTrap = null
     options.onClose?.()
   }
 
   backdrop.addEventListener('mousedown', (e) => {
     if (e.target === backdrop) close()
   })
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (openState && e.key === 'Escape') {
-      e.preventDefault()
-      close()
-    }
-  }
-  document.addEventListener('keydown', onKeyDown)
 
   return {
     open,
@@ -495,8 +720,17 @@ export function createCollabWizard(options: CollabWizardOptions): CollabWizardCo
     },
     close,
     isOpen: () => openState,
+    refreshLocale() {
+      const wizardTitle = uiText('collabWizardTitle')
+      dialog.setAttribute('aria-label', wizardTitle)
+      title.textContent = wizardTitle
+      closeBtn.setAttribute('aria-label', uiText('closeNamed', { name: wizardTitle }))
+      closeBtn.title = uiText('closeLabel')
+      if (openState && currentStatus) render()
+    },
     destroy() {
-      document.removeEventListener('keydown', onKeyDown)
+      focusTrap?.destroy()
+      focusTrap = null
       backdrop.remove()
     }
   }

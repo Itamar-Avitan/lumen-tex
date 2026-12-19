@@ -1,12 +1,20 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { after, test } from 'node:test'
 import { gzipSync } from 'node:zlib'
+import { mockHost, mountWorker } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { registerPictures } from '../pictures'
 import { LocalTransport } from '../transport/local'
 import { buildLatexmkArgs, compileDocument } from './compile'
-import { resolveRoot } from './discover'
+import { chooseEngine, resolveRoot } from './discover'
+import { compilePicture } from './picture/compile'
+import { PdfDrawings } from './picture/pdf'
+import { RootFinder } from './picture/root'
+import { ToolchainCache } from './picture/tools'
 import {
   buildLatexmkEngineArg,
   createPreambleCache,
@@ -15,7 +23,8 @@ import {
   runProcessWithGroupKill,
   safeTexInputArg
 } from './preamble'
-import { createSynctexFromBuffer, syncForwardBufferBatch } from './synctex'
+import { createSynctex, createSynctexFromBuffer, inverseOnParsed, parseSynctex, syncForwardBufferBatch } from './synctex'
+import { detectTools } from './tools'
 
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-sec-compile-test-'))
 after(() => fs.rm(tmp, { recursive: true, force: true }))
@@ -1318,4 +1327,775 @@ test('Round 5 regressions: unconditional -norc guards overlay-only latexmkrc, sy
   assert.equal(rExtAnc.ok, false)
   assert.equal(rExtAnc.produced, false)
   assert.ok(rExtAnc.issues.some((i) => i.severity === 'error' && /external or broken symlink directory/i.test(i.message)))
+})
+
+test('Milestone 2: preamble baseline preservation, biber/bibtex error propagation, and secondary .aux scan', async () => {
+  const binDir = path.join(tmp, 'm2-comp-bin')
+  await fs.mkdir(binDir, { recursive: true })
+
+  // 1. Preamble format fallback preserves pre-build PDF baseline and returns result when plainErrors >= errors
+  const fbProj = path.join(tmp, 'm2-fb-proj')
+  const fbOut = path.join(tmp, 'm2-fb-out')
+  await fs.mkdir(fbProj, { recursive: true })
+  await fs.mkdir(fbOut, { recursive: true })
+  const fbMain = path.join(fbProj, 'main.tex')
+  await fs.writeFile(fbMain, '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+  const prePdf = Buffer.from('%PDF-1.4\nPRE_BUILD\n')
+  await fs.writeFile(path.join(fbOut, 'main.pdf'), prePdf)
+  const preSha = createHash('sha256').update(prePdf).digest('hex')
+
+  const fakeKpse = path.join(binDir, 'kpsewhich-m2')
+  await fs.writeFile(fakeKpse, '#!/bin/sh\necho /usr/share/texmf/mylatexformat.ltx\n', { mode: 0o755 })
+  const fbPdfBin = path.join(binDir, 'pdflatex-fb')
+  await fs.writeFile(
+    fbPdfBin,
+    [
+      '#!/bin/sh',
+      'is_ini=0; has_fmt=0; job=""; out=""',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -ini) is_ini=1 ;;',
+      '    -fmt=*) has_fmt=1 ;;',
+      '    -jobname=*) job="${a#-jobname=}" ;;',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '  esac',
+      'done',
+      'if [ "$is_ini" = "1" ]; then echo "fmt" > "${out}/${job}.fmt"; exit 0; fi',
+      `log=${JSON.stringify(path.join(fbOut, 'main.log'))}`,
+      `pdf=${JSON.stringify(path.join(fbOut, 'main.pdf'))}`,
+      'if [ "$has_fmt" = "1" ]; then',
+      // Format run emits a broken partial PDF and 1 error
+      '  printf "%%PDF-1.4\\nBROKEN_FMT\\n" > "$pdf"',
+      '  printf "./main.tex:3: Format error.\\nl.3 \\\\bad\\n" > "$log"',
+      '  exit 1',
+      'fi',
+      // Plain fallback succeeds and restores exact pre-build PDF bytes -> pdfUnchanged MUST be true against pre-build baseline!
+      'printf "%%PDF-1.4\\nPRE_BUILD\\n" > "$pdf"',
+      'echo "Output written on main.pdf." > "$log"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const fbRes = await compileDocument({
+    root: fbMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: fbPdfBin, kpsewhich: fakeKpse },
+    tex: { kind: 'system', bin: binDir },
+    searchDirs: [fbProj],
+    useLatexmk: false,
+    outDir: fbOut,
+    shellEscape: false,
+    knownPdfSha256: preSha,
+    preambleCache: createPreambleCache()
+  })
+  assert.equal(fbRes.ok, true)
+  assert.equal(fbRes.usedPreamble, false)
+  assert.equal(fbRes.pdfUnchanged, true, 'Fallback plain compile must compare against pre-build baseline, not failed format PDF')
+
+  // When plainErrors >= errors, compileDocument must return original format result
+  const bothFailProj = path.join(tmp, 'm2-bothfail-proj')
+  const bothFailOut = path.join(tmp, 'm2-bothfail-out')
+  await fs.mkdir(bothFailProj, { recursive: true })
+  await fs.mkdir(bothFailOut, { recursive: true })
+  const bothFailMain = path.join(bothFailProj, 'main.tex')
+  await fs.writeFile(bothFailMain, '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+  const bothFailBin = path.join(binDir, 'pdflatex-bothfail')
+  await fs.writeFile(
+    bothFailBin,
+    [
+      '#!/bin/sh',
+      'is_ini=0; has_fmt=0; job=""; out=""',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -ini) is_ini=1 ;;',
+      '    -fmt=*) has_fmt=1 ;;',
+      '    -jobname=*) job="${a#-jobname=}" ;;',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '  esac',
+      'done',
+      'if [ "$is_ini" = "1" ]; then echo "fmt" > "${out}/${job}.fmt"; exit 0; fi',
+      `log=${JSON.stringify(path.join(bothFailOut, 'main.log'))}`,
+      'if [ "$has_fmt" = "1" ]; then',
+      '  printf "./main.tex:3: One err.\\nl.3 \\\\a\\n" > "$log"',
+      '  exit 1',
+      'fi',
+      'printf "./main.tex:3: One err.\\n./main.tex:4: Two err.\\n" > "$log"',
+      'exit 1'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const bfRes = await compileDocument({
+    root: bothFailMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: bothFailBin, kpsewhich: fakeKpse },
+    tex: { kind: 'system', bin: binDir },
+    searchDirs: [bothFailProj],
+    useLatexmk: false,
+    outDir: bothFailOut,
+    shellEscape: false,
+    preambleCache: createPreambleCache()
+  })
+  assert.equal(bfRes.ok, false)
+  assert.equal(bfRes.usedPreamble, true)
+
+  // 2. biber non-zero exit fails build with severity: 'error' in both direct and latexmk modes
+  const bibProj = path.join(tmp, 'm2-biber-proj')
+  const bibOut = path.join(tmp, 'm2-biber-out')
+  await fs.mkdir(bibProj, { recursive: true })
+  await fs.mkdir(bibOut, { recursive: true })
+  const bibMain = path.join(bibProj, 'main.tex')
+  await fs.writeFile(bibMain, '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+  await fs.writeFile(path.join(bibOut, 'main.bcf'), '<bcf:controlfile></bcf:controlfile>')
+
+  const okPdf = path.join(binDir, 'pdflatex-biber-err')
+  await fs.writeFile(
+    okPdf,
+    [
+      '#!/bin/sh',
+      `echo "Output written on main.pdf." > ${JSON.stringify(path.join(bibOut, 'main.log'))}`,
+      `printf "%%PDF-1.4\\n1\\n" > ${JSON.stringify(path.join(bibOut, 'main.pdf'))}`,
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const failBiber = path.join(binDir, 'biber-fail')
+  await fs.writeFile(
+    failBiber,
+    '#!/bin/sh\necho "biber: extracting arm64 binary with lipo failed (wstatus=256)" >&2\nexit 255\n',
+    { mode: 0o755 }
+  )
+  const directBiberRes = await compileDocument({
+    root: bibMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: okPdf, biber: failBiber },
+    tex: { kind: 'system', bin: binDir },
+    searchDirs: [bibProj],
+    useLatexmk: false,
+    outDir: bibOut,
+    shellEscape: false
+  })
+  assert.equal(directBiberRes.ok, false)
+  assert.ok(directBiberRes.issues.some((i) => i.severity === 'error' && /biber failed/i.test(i.message) && /lipo failed/i.test(i.message)))
+
+  const failLmk = path.join(binDir, 'latexmk-biber-fail')
+  await fs.writeFile(
+    failLmk,
+    [
+      '#!/bin/sh',
+      `echo "Output written on main.pdf." > ${JSON.stringify(path.join(bibOut, 'main.log'))}`,
+      `printf "%%PDF-1.4\\n1\\n" > ${JSON.stringify(path.join(bibOut, 'main.pdf'))}`,
+      'echo "biber: extracting arm64 binary with lipo failed" >&2',
+      'echo "Collected error summary (may duplicate other messages):"',
+      'echo "  biber out/main: Could not open biber log file"',
+      'exit 12'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const lmkBiberRes = await compileDocument({
+    root: bibMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: okPdf, latexmk: failLmk },
+    tex: { kind: 'system', bin: binDir },
+    searchDirs: [bibProj],
+    useLatexmk: true,
+    outDir: bibOut,
+    shellEscape: false
+  })
+  assert.equal(lmkBiberRes.ok, false)
+  assert.ok(lmkBiberRes.issues.some((i) => i.severity === 'error' && /biber/i.test(i.message)))
+
+  // 3. Secondary .aux scan for bibunits (bu1.aux, bu2.aux) in non-latexmk mode
+  const buProj = path.join(tmp, 'm2-bu-proj')
+  const buOut = path.join(tmp, 'm2-bu-out')
+  await fs.mkdir(buProj, { recursive: true })
+  await fs.mkdir(buOut, { recursive: true })
+  const buMain = path.join(buProj, 'main.tex')
+  await fs.writeFile(buMain, '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+  await fs.writeFile(path.join(buProj, 'refs.bib'), '@article{k1, title={One}}\n')
+  const buCallsLog = path.join(tmp, 'm2-bu-calls.log')
+  const buPdf = path.join(binDir, 'pdflatex-bu')
+  await fs.writeFile(
+    buPdf,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' '\\relax' > ${JSON.stringify(path.join(buOut, 'main.aux'))}`,
+      `printf '%s\\n' '\\bibdata{refs}' '\\citation{k1}' '\\bibstyle{plain}' > ${JSON.stringify(path.join(buOut, 'bu1.aux'))}`,
+      `printf '%s\\n' '\\bibdata{refs}' '\\citation{k1}' '\\bibstyle{plain}' > ${JSON.stringify(path.join(buOut, 'bu2.aux'))}`,
+      `echo "Output written on main.pdf." > ${JSON.stringify(path.join(buOut, 'main.log'))}`,
+      `printf "%%PDF-1.4\\n1\\n" > ${JSON.stringify(path.join(buOut, 'main.pdf'))}`,
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const buBib = path.join(binDir, 'bibtex-bu')
+  await fs.writeFile(
+    buBib,
+    `#!/bin/sh\necho "$1" >> ${JSON.stringify(buCallsLog)}\necho "bbl" > "$1.bbl"\nexit 0\n`,
+    { mode: 0o755 }
+  )
+  const buRes = await compileDocument({
+    root: buMain,
+    engine: 'pdflatex',
+    tools: { pdflatex: buPdf, bibtex: buBib },
+    tex: { kind: 'system', bin: binDir },
+    searchDirs: [buProj],
+    useLatexmk: false,
+    outDir: buOut,
+    shellEscape: false
+  })
+  assert.equal(buRes.ok, true)
+  const calledTargets = (await fs.readFile(buCallsLog, 'utf8')).trim().split('\n').sort()
+  assert.deepEqual(calledTargets, ['bu1', 'bu2'])
+})
+
+test('Milestone 2: discover.ts (luaotfload/directlua, hyphenated magic program, % !TEX root quotes/.tex/lexical preservation) & local.ts subfolder hierarchy', async () => {
+  const discDir = path.join(tmp, 'm2-discover')
+  await fs.mkdir(path.join(discDir, 'sections'), { recursive: true })
+
+  // 1. Engine detection: luaotfload, luacode, \directlua -> lualatex; hyphenated -dev magic programs
+  const luaPkgFile = path.join(discDir, 'lua1.tex')
+  await fs.writeFile(luaPkgFile, '\\documentclass{article}\n\\usepackage{luaotfload}\n\\begin{document}Hi\\end{document}\n')
+  assert.equal(await chooseEngine(luaPkgFile, 'auto'), 'lualatex')
+
+  const directLuaFile = path.join(discDir, 'lua2.tex')
+  await fs.writeFile(directLuaFile, '\\documentclass{article}\n\\begin{document}\\directlua{tex.print(1)}\\end{document}\n')
+  assert.equal(await chooseEngine(directLuaFile, 'auto'), 'lualatex')
+
+  const xeDevFile = path.join(discDir, 'xedev.tex')
+  await fs.writeFile(xeDevFile, '% !TEX program = xelatex-dev\n\\documentclass{article}\n\\begin{document}Hi\\end{document}\n')
+  assert.equal(await chooseEngine(xeDevFile, 'auto'), 'xelatex')
+
+  const luaDevFile = path.join(discDir, 'luadev.tex')
+  await fs.writeFile(luaDevFile, '% !TEX TS-program = lualatex-dev\n\\documentclass{article}\n\\begin{document}Hi\\end{document}\n')
+  assert.equal(await chooseEngine(luaDevFile, 'auto'), 'lualatex')
+
+  // 2. % !TEX root quote stripping + .tex fallback + symlinked workspace lexical path preservation
+  const realRootWs = path.join(tmp, 'm2-real-ws')
+  const symAliasWs = path.join(tmp, 'm2-symlink-ws')
+  await fs.mkdir(path.join(realRootWs, 'sections'), { recursive: true })
+  await fs.writeFile(path.join(realRootWs, 'main.tex'), '\\documentclass{article}\n\\begin{document}\\input{sections/sub}\\end{document}\n')
+  await fs.writeFile(path.join(realRootWs, 'sections', 'sub.tex'), '% !TEX root = "../main"\n\\section{Sub}\n')
+  await fs.symlink(realRootWs, symAliasWs)
+
+  const viaAlias = path.join(symAliasWs, 'sections', 'sub.tex')
+  // Standalone (stopAt undefined): MUST return lexical candidate under symAliasWs, NOT realRootWs
+  assert.equal(await resolveRoot(viaAlias), path.join(symAliasWs, 'main.tex'))
+  // With matching stopAt = symAliasWs: ALSO preserves lexical candidate
+  assert.equal(await resolveRoot(viaAlias, symAliasWs), path.join(symAliasWs, 'main.tex'))
+
+  // 3. LocalTransport subfolder root preserves projectDir hierarchy in workDir so \input{../shared/...} resolves live overlays
+  //    AND syncOverlayDir handles symlinked rootDir via realpath fallback
+  const subRepo = path.join(tmp, 'm2-subrepo')
+  const subPaper = path.join(subRepo, 'paper')
+  const subShared = path.join(subRepo, 'shared')
+  const subOut = path.join(tmp, 'm2-subrepo-out')
+  const subOv = path.join(tmp, 'm2-subrepo-ov')
+  await fs.mkdir(subPaper, { recursive: true })
+  await fs.mkdir(subShared, { recursive: true })
+  await fs.writeFile(path.join(subPaper, 'main.tex'), '\\documentclass{article}\n\\begin{document}\\input{../shared/macros}\\end{document}\n')
+  await fs.writeFile(path.join(subShared, 'macros.tex'), 'DISK_SHARED\n')
+
+  const subBin = path.join(tmp, 'm2-subrepo-bin')
+  await fs.mkdir(subBin, { recursive: true })
+  const fakePdf = path.join(subBin, 'pdflatex')
+  await fs.writeFile(fakePdf, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const fakeLmk = path.join(subBin, 'latexmk')
+  await fs.writeFile(
+    fakeLmk,
+    [
+      '#!/bin/sh',
+      'out="."',
+      'for a in "$@"; do case "$a" in -outdir=*) out="${a#-outdir=}" ;; esac; done',
+      'printf "%%PDF-1.4\\n%s\\n" "$(cat ../shared/macros.tex)" > "${out}/main.pdf"',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  const ltSub = new LocalTransport({
+    toolInfo: { tools: { pdflatex: fakePdf, latexmk: fakeLmk }, tex: { kind: 'system', bin: subBin }, dirs: [subBin] }
+  })
+  // Edit ONLY shared/macros.tex (even via symlinked path!) while rootDir is subRepo/paper
+  const symSharedAlias = path.join(tmp, 'm2-sym-subrepo')
+  await fs.symlink(subRepo, symSharedAlias)
+  const subRes = await ltSub.compileDocument({
+    ctx: {
+      workspace: null,
+      root: path.join(subPaper, 'main.tex'),
+      rootDir: subPaper,
+      projectDir: subRepo,
+      outDir: subOut,
+      overlayDir: subOv
+    },
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map([[path.join(symSharedAlias, 'shared', 'macros.tex'), 'LIVE_SHARED_OVERLAY\n']]),
+    outSetting: ''
+  })
+  assert.equal(subRes.ok, true)
+  assert.match(subRes.pdfBytes?.toString('utf8') ?? '', /LIVE_SHARED_OVERLAY/)
+})
+
+test('Milestone 2: Kpathsea-unsafe colon in texInputs, single-column SyncTeX tie-breaking, PdfDrawings failure eviction, and remote SVG sanitizeSvg', async () => {
+  // 1. Colon (:) in project dir path works in compileDocument & compilePicture via workDir/temp symlink alias
+  const colonDir = path.join(tmp, 'proj:with:colon')
+  const colonOut = path.join(tmp, 'colon-out')
+  const colonBin = path.join(tmp, 'colon-bin')
+  await fs.mkdir(colonDir, { recursive: true })
+  await fs.mkdir(colonOut, { recursive: true })
+  await fs.mkdir(colonBin, { recursive: true })
+  await fs.writeFile(path.join(colonDir, 'main.tex'), '\\documentclass{article}\n\\begin{document}Hi\\end{document}\n')
+  const envLog = path.join(tmp, 'colon-texinputs.txt')
+  const colonPdf = path.join(colonBin, 'pdflatex')
+  await fs.writeFile(
+    colonPdf,
+    [
+      '#!/bin/sh',
+      `printf '%s' "$TEXINPUTS" > ${JSON.stringify(envLog)}`,
+      `echo "Output written on main.pdf." > ${JSON.stringify(path.join(colonOut, 'main.log'))}`,
+      `printf "%%PDF-1.4\\n1\\n" > ${JSON.stringify(path.join(colonOut, 'main.pdf'))}`,
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+  const colonRes = await compileDocument({
+    root: path.join(colonDir, 'main.tex'),
+    engine: 'pdflatex',
+    tools: { pdflatex: colonPdf },
+    tex: { kind: 'system', bin: colonBin },
+    searchDirs: [colonDir],
+    useLatexmk: false,
+    outDir: colonOut,
+    shellEscape: false
+  })
+  assert.equal(colonRes.ok, true)
+  const usedTexInputs = await fs.readFile(envLog, 'utf8')
+  assert.equal(usedTexInputs.includes('proj:with:colon'), false, 'Raw colon directory must be aliased out of TEXINPUTS')
+  assert.ok(usedTexInputs.includes('.lumen-texinputs') || usedTexInputs.includes('lumen-texinputs-'))
+
+  // compilePicture also handles ':' in texInputs without crashing or stripping it
+  const picBin = path.join(tmp, 'pic-colon-bin')
+  await fs.mkdir(picBin, { recursive: true })
+  const picTexInputsLog = path.join(tmp, 'pic-texinputs.txt')
+  const picLatex = path.join(picBin, 'latex')
+  await fs.writeFile(
+    picLatex,
+    `#!/bin/sh\nprintf '%s' "$TEXINPUTS" > ${JSON.stringify(picTexInputsLog)}\nexit 1\n`,
+    { mode: 0o755 }
+  )
+  const picDvisvgm = path.join(picBin, 'dvisvgm')
+  await fs.writeFile(picDvisvgm, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  await compilePicture({
+    preamble: '\\documentclass{article}',
+    snippet: '\\begin{tikzpicture}\\end{tikzpicture}',
+    mode: 'block',
+    engine: { engine: 'pdflatex', reason: 'default' },
+    texInputs: [colonDir],
+    tools: { distribution: 'TeX Live 2025', postscript: true, bin: { latex: picLatex, dvisvgm: picDvisvgm } }
+  })
+  const picTexInputs = await fs.readFile(picTexInputsLog, 'utf8')
+  assert.ok(picTexInputs.includes('.lumen-in-0'), 'compilePicture must symlink-alias colon dir into TEXINPUTS')
+
+  // 2. Single-column SyncTeX inverse tie-breaking prefers inner x/g node from child \input over outer wide wrapper
+  const PT = 65781.76
+  const sp = (v: number) => Math.round(v * PT)
+  const stData = parseSynctex(
+    [
+      'SyncTeX Version:1',
+      'Input:1:/proj/main.tex',
+      'Input:2:/proj/sections/ch1.tex',
+      'Output:pdf',
+      'Magnification:1000',
+      'Unit:1',
+      'X Offset:0',
+      'Y Offset:0',
+      'Content:',
+      '{1',
+      // Outer full-width line hbox attributed to main.tex:6 (\end{document})
+      `(1,6:${sp(72)},${sp(150)}:${sp(400)},${sp(8)},${sp(2)}`,
+      // Inner x nodes from sections/ch1.tex:2 on the same line
+      `x2,2:${sp(180)},${sp(150)}`,
+      `x2,2:${sp(260)},${sp(150)}`,
+      `x2,2:${sp(320)},${sp(150)}`,
+      ')',
+      '}',
+      'Postamble:',
+      'Count:4',
+      ''
+    ].join('\n')
+  )
+  stData.files = new Map([
+    [1, '/proj/main.tex'],
+    [2, '/proj/sections/ch1.tex']
+  ])
+  const invHit = inverseOnParsed(stData, 1, 250, 148)
+  assert.equal(invHit?.file, '/proj/sections/ch1.tex')
+  assert.equal(invHit?.line, 2)
+
+  // 3. PdfDrawings.drawn evicts null / rejected entries so transient failures do not poison the cache
+  let calls = 0
+  const pdfDraw = new PdfDrawings(async () => ({
+    distribution: 'TeX Live',
+    postscript: true,
+    bin: {}
+  }))
+  // When no converter is available, returns null and evicts entry from drawn map
+  const nullRes = await pdfDraw.svg('/tmp/missing.pdf', { size: 100, mtimeMs: 1 })
+  assert.equal(nullRes, null)
+  assert.equal((pdfDraw as unknown as { drawn: Map<string, unknown> }).drawn.size, 0)
+
+  // Rejected promise is also evicted from drawn map
+  const failDraw = new PdfDrawings(async () => {
+    calls += 1
+    if (calls === 1) throw new Error('transient tool probe failure')
+    return { distribution: 'TeX Live', postscript: true, bin: {} }
+  })
+  await assert.rejects(() => failDraw.svg('/tmp/retry.pdf', { size: 100, mtimeMs: 2 }), /transient/)
+  assert.equal((failDraw as unknown as { drawn: Map<string, unknown> }).drawn.size, 0)
+  const retryRes = await failDraw.svg('/tmp/retry.pdf', { size: 100, mtimeMs: 2 })
+  assert.equal(retryRes, null)
+  assert.equal(calls, 2)
+
+  // 4. Remote SSH picture.render enforces sanitizeSvg() and rejects script-only payloads without caching
+  const host = mockHost()
+  let remoteSvgToReturn = '<svg viewBox="0 0 10 10" onload="alert(1)"><script>evil()</script><circle cx="5" cy="5" r="4"/></svg>'
+  const worker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        registerPictures(orca, {
+          resolveTarget: async () => ({
+            projectDir: '/remote/proj',
+            rootDir: '/remote/proj',
+            hostKey: 'ssh:box',
+            workspaceId: 'ws-pic',
+            workspace: { id: 'ws-pic', name: 'pic', path: '/remote/proj', hostId: 'ssh:box', branch: null },
+            transport: {
+              kind: 'ssh',
+              execHelper: async (op: string) => {
+                if (op === 'render_picture') {
+                  return {
+                    status: 'drawn',
+                    key: 'remote-k',
+                    svg: remoteSvgToReturn,
+                    svgFull: remoteSvgToReturn,
+                    length: remoteSvgToReturn.length,
+                    width: 10,
+                    height: 10,
+                    depth: 0,
+                    fontSize: 10,
+                    label: 'pdflatex',
+                    notes: [],
+                    wantsLua: false
+                  }
+                }
+                return { status: 'failed' }
+              }
+            } as unknown as LocalTransport
+          }),
+          roots: new RootFinder(),
+          toolchains: new ToolchainCache()
+        })
+      },
+      deactivate() {}
+    },
+    { host }
+  )
+  try {
+    const shaHex = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
+    const preamble = '\\documentclass{article}'
+    const snippet1 = '\\tikz\\draw (0,0) circle (1);'
+    const res1 = (await worker.request('picture.render', {
+      location: { root: '/remote/proj', dir: '', file: 'main.tex', workspaceId: 'ws-pic', hostId: 'ssh:box', isRemote: true },
+      preamble: { sha256: shaHex(preamble), text: preamble },
+      snippet: { sha256: shaHex(snippet1), text: snippet1 },
+      mode: 'block',
+      graphicsPath: [],
+      force: true
+    })) as { status: string; svg?: string }
+    assert.equal(res1.status, 'drawn')
+    assert.equal(res1.svg?.includes('<script'), false)
+    assert.equal(res1.svg?.includes('onload'), false)
+    assert.ok(res1.svg?.includes('<circle'))
+
+    // Script-only / non-SVG payload must fail cleanly instead of caching/returning unsafe markup
+    remoteSvgToReturn = '<script>alert(1)</script>'
+    const snippet2 = '\\tikz\\draw (0,0) -- (1,1);'
+    const res2 = (await worker.request('picture.render', {
+      location: { root: '/remote/proj', dir: '', file: 'main.tex', workspaceId: 'ws-pic', hostId: 'ssh:box', isRemote: true },
+      preamble: { sha256: shaHex(preamble), text: preamble },
+      snippet: { sha256: shaHex(snippet2), text: snippet2 },
+      mode: 'block',
+      graphicsPath: [],
+      force: true
+    })) as { status: string }
+    assert.equal(res2.status, 'failed')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('Cycle 2 fixes: precompilePreamble=true resolves ../shared overlays and SyncTeX inverse ignores outlier k kerns', async () => {
+  // 1. Subfolder root (paper/main.tex with \input{../shared/macros.tex}) + unsaved overlay on shared/macros.tex under precompilePreamble: true
+  const subRepo = path.join(tmp, 'c2-subrepo')
+  const subPaper = path.join(subRepo, 'paper')
+  const subShared = path.join(subRepo, 'shared')
+  const subOut = path.join(tmp, 'c2-subrepo-out')
+  const subOv = path.join(tmp, 'c2-subrepo-ov')
+  const subBin = path.join(tmp, 'c2-subrepo-bin')
+  await fs.mkdir(subPaper, { recursive: true })
+  await fs.mkdir(subShared, { recursive: true })
+  await fs.mkdir(subOut, { recursive: true })
+  await fs.mkdir(subBin, { recursive: true })
+
+  await fs.writeFile(path.join(subShared, 'macros.tex'), '\\newcommand{\\myMacro}{DISK_OK}\n')
+  await fs.writeFile(
+    path.join(subPaper, 'main.tex'),
+    '\\documentclass{article}\n\\input{../shared/macros.tex}\n\\begin{document}\n\\myMacro\n\\end{document}\n'
+  )
+
+  const fakeKpse = path.join(subBin, 'kpsewhich')
+  await fs.writeFile(fakeKpse, '#!/bin/sh\necho /usr/share/texmf/mylatexformat.ltx\n', { mode: 0o755 })
+  const fakePdf = path.join(subBin, 'pdflatex')
+  await fs.writeFile(
+    fakePdf,
+    [
+      '#!/bin/sh',
+      'ini=0; has_fmt=0; fmt=""; job=""; out="."',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -ini) ini=1 ;;',
+      '    -fmt=*) has_fmt=1; fmt="${a#-fmt=}" ;;',
+      '    -jobname=*) job="${a#-jobname=}" ;;',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '  esac',
+      'done',
+      'if [ "$ini" = "1" ]; then',
+      '  if grep -q "BROKEN_OVERLAY" ../shared/macros.tex 2>/dev/null; then',
+      '    echo "FMT_BROKEN" > "${out}/${job}.fmt"',
+      '  else',
+      '    echo "FMT_OK" > "${out}/${job}.fmt"',
+      '  fi',
+      '  exit 0',
+      'fi',
+      'if [ "$has_fmt" = "1" ] && grep -q "FMT_BROKEN" "${out}/${fmt}.fmt" 2>/dev/null; then',
+      '  printf "./main.tex:4: Undefined control sequence.\\nl.4 \\\\brokenSharedMacro\\n" > "${out}/main.log"',
+      '  exit 1',
+      'fi',
+      'if [ "$has_fmt" = "0" ] && grep -q "BROKEN_OVERLAY" ../shared/macros.tex 2>/dev/null; then',
+      '  printf "./main.tex:4: Undefined control sequence.\\nl.4 \\\\brokenSharedMacro\\n" > "${out}/main.log"',
+      '  exit 1',
+      'fi',
+      'printf "%%PDF-1.4\\n%s\\n" "$(cat ../shared/macros.tex)" > "${out}/main.pdf"',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  const lt = new LocalTransport({
+    toolInfo: { tools: { pdflatex: fakePdf, kpsewhich: fakeKpse }, tex: { kind: 'system', bin: subBin }, dirs: [subBin] }
+  })
+
+  // First compile with disk macros.tex -> ok, caches .fmt
+  const resDisk = await lt.compileDocument({
+    ctx: {
+      workspace: null,
+      root: path.join(subPaper, 'main.tex'),
+      rootDir: subPaper,
+      projectDir: subRepo,
+      outDir: subOut,
+      overlayDir: subOv
+    },
+    engine: 'pdflatex',
+    useLatexmk: false,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: true,
+    overlays: new Map(),
+    outSetting: ''
+  })
+  assert.equal(resDisk.ok, true)
+  assert.equal(resDisk.usedPreamble, true)
+
+  // Second compile with unsaved overlay on shared/macros.tex -> invalidates key and compiles live overlay via pdflatex -ini in workDir/paper
+  const resOv = await lt.compileDocument({
+    ctx: {
+      workspace: null,
+      root: path.join(subPaper, 'main.tex'),
+      rootDir: subPaper,
+      projectDir: subRepo,
+      outDir: subOut,
+      overlayDir: subOv
+    },
+    engine: 'pdflatex',
+    useLatexmk: false,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: true,
+    overlays: new Map([[path.join(subShared, 'macros.tex'), '\\newcommand{\\myMacro}{\\BROKEN_OVERLAY}\n']]),
+    outSetting: ''
+  })
+  assert.equal(resOv.ok, false)
+  assert.ok(resOv.issues.some((i) => i.severity === 'error' && /Undefined control sequence/.test(i.message)))
+
+  // Step 3 (3-step multi-edit regression): updating shared/macros.tex overlay again to valid definition MUST invalidate stale .fmt and succeed
+  const resFixed = await lt.compileDocument({
+    ctx: {
+      workspace: null,
+      root: path.join(subPaper, 'main.tex'),
+      rootDir: subPaper,
+      projectDir: subRepo,
+      outDir: subOut,
+      overlayDir: subOv
+    },
+    engine: 'pdflatex',
+    useLatexmk: false,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: true,
+    overlays: new Map([[path.join(subShared, 'macros.tex'), '\\newcommand{\\myMacro}{FIXED_OVERLAY_V3}\n']]),
+    outSetting: ''
+  })
+  assert.equal(resFixed.ok, true)
+  assert.equal(resFixed.usedPreamble, true)
+  assert.match(resFixed.pdfBytes?.toString('utf8') ?? '', /FIXED_OVERLAY_V3/)
+
+  // 2. Single-column SyncTeX inverse ignores outlier wide `k` kern (x + w = 727.1bp) when computing wideThreshold
+  const PT = 65781.76
+  const sp = (v: number) => Math.round(v * PT)
+  const stData = parseSynctex(
+    [
+      'SyncTeX Version:1',
+      'Input:1:/proj/main.tex',
+      'Input:2:/proj/sections/ch1.tex',
+      'Output:pdf',
+      'Magnification:1000',
+      'Unit:1',
+      'X Offset:0',
+      'Y Offset:0',
+      'Content:',
+      '{1',
+      // Wide `k` kern on section heading line: x + w = 727.1bp (must NOT inflate maxPageX!)
+      `k1,1:${sp(200)},${sp(110)}:${sp(527.1)},0,0`,
+      // Outer text-column line hbox (w = 343.7bp) attributed to main.tex:6 (\end{document})
+      `(1,6:${sp(134)},${sp(180)}:${sp(343.7)},${sp(8)},${sp(2)}`,
+      // Inner x nodes from sections/ch1.tex:2
+      `x2,2:${sp(180)},${sp(180)}`,
+      `x2,2:${sp(240)},${sp(180)}`,
+      ')',
+      '}',
+      'Postamble:',
+      'Count:4',
+      ''
+    ].join('\n')
+  )
+  stData.files = new Map([
+    [1, '/proj/main.tex'],
+    [2, '/proj/sections/ch1.tex']
+  ])
+  const invHit = inverseOnParsed(stData, 1, 190, 178)
+  assert.equal(invHit?.file, '/proj/sections/ch1.tex')
+  assert.equal(invHit?.line, 2)
+
+  // 3. Real pdflatex probe (when installed): sections/ch1.tex (no trailing blank line) + paper/main.tex \input{../shared/macros.tex}
+  const realTools = await detectTools()
+  if (realTools.tools.pdflatex && realTools.tools.kpsewhich) {
+    // 3a. Real SyncTeX probe: \section + \input{sections/ch1.tex} (no trailing blank line)
+    const stProj = path.join(tmp, 'c2-real-synctex')
+    const stOut = path.join(tmp, 'c2-real-synctex-out')
+    await fs.mkdir(path.join(stProj, 'sections'), { recursive: true })
+    await fs.mkdir(stOut, { recursive: true })
+    await fs.writeFile(path.join(stProj, 'sections', 'ch1.tex'), 'First chapter line.\nSecond chapter target line.')
+    await fs.writeFile(
+      path.join(stProj, 'main.tex'),
+      [
+        '\\documentclass{article}',
+        '\\begin{document}',
+        '\\section{Intro}',
+        '\\input{sections/ch1.tex}',
+        'Closing line in main.',
+        '\\end{document}'
+      ].join('\n')
+    )
+    const realCompile = await compileDocument({
+      root: path.join(stProj, 'main.tex'),
+      engine: 'pdflatex',
+      tools: realTools.tools,
+      tex: realTools.tex,
+      searchDirs: realTools.dirs,
+      useLatexmk: false,
+      outDir: stOut,
+      shellEscape: false,
+      preambleCache: createPreambleCache()
+    })
+    assert.equal(realCompile.ok, true)
+    const synctex = createSynctex({
+      synctexPath: path.join(stOut, 'main.synctex.gz'),
+      rootDir: stProj
+    })
+    const fwd = await synctex.forward(path.join(stProj, 'sections', 'ch1.tex'), 2)
+    assert.ok(fwd && fwd.boxes.length > 0, 'Expected forward SyncTeX hit on sections/ch1.tex:2')
+    const box = fwd.boxes[0]
+    const inv = await synctex.inverse(fwd.page, box.x + 10, box.y + box.h / 2)
+    assert.equal(inv?.file, path.join(stProj, 'sections', 'ch1.tex'))
+    assert.equal(inv?.line, 2)
+
+    // 3b. Real pdflatex + precompilePreamble: true with subfolder root and shared/macros.tex overlay
+    const realSub = path.join(tmp, 'c2-real-sub')
+    const realSubPaper = path.join(realSub, 'paper')
+    const realSubShared = path.join(realSub, 'shared')
+    const realSubOut = path.join(tmp, 'c2-real-sub-out')
+    const realSubOv = path.join(tmp, 'c2-real-sub-ov')
+    await fs.mkdir(realSubPaper, { recursive: true })
+    await fs.mkdir(realSubShared, { recursive: true })
+    await fs.mkdir(realSubOut, { recursive: true })
+    await fs.writeFile(path.join(realSubShared, 'macros.tex'), '\\newcommand{\\myMacro}{Hello}\n')
+    await fs.writeFile(
+      path.join(realSubPaper, 'main.tex'),
+      '\\documentclass{article}\n\\input{../shared/macros.tex}\n\\begin{document}\n\\myMacro\n\\end{document}\n'
+    )
+    const realLt = new LocalTransport({ toolInfo: realTools })
+    const rDisk = await realLt.compileDocument({
+      ctx: {
+        workspace: null,
+        root: path.join(realSubPaper, 'main.tex'),
+        rootDir: realSubPaper,
+        projectDir: realSub,
+        outDir: realSubOut,
+        overlayDir: realSubOv
+      },
+      engine: 'pdflatex',
+      useLatexmk: false,
+      shellEscape: false,
+      trustProjectLatexmkrc: false,
+      precompilePreamble: true,
+      overlays: new Map(),
+      outSetting: ''
+    })
+    assert.equal(rDisk.ok, true)
+
+    const rOvBroken = await realLt.compileDocument({
+      ctx: {
+        workspace: null,
+        root: path.join(realSubPaper, 'main.tex'),
+        rootDir: realSubPaper,
+        projectDir: realSub,
+        outDir: realSubOut,
+        overlayDir: realSubOv
+      },
+      engine: 'pdflatex',
+      useLatexmk: false,
+      shellEscape: false,
+      trustProjectLatexmkrc: false,
+      precompilePreamble: true,
+      overlays: new Map([[path.join(realSubShared, 'macros.tex'), '\\newcommand{\\myMacro}{\\brokenSharedMacro}\n']]),
+      outSetting: ''
+    })
+    assert.equal(rOvBroken.ok, false)
+    assert.ok(rOvBroken.issues.some((i) => i.severity === 'error' && /Undefined control sequence/i.test(i.message)))
+  }
 })

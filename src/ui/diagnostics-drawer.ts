@@ -2,8 +2,9 @@
 // displays missing TeX requirements with copyable commands, errors -> warnings -> badboxes,
 // clickable jump-to-source items, collapsible raw log tail,
 // and a Preflight tab (Blockers | Anonymity Leaks | Warnings) with Blind/Camera-Ready toggle and Ignore actions.
-import { uiText } from '../i18n/index'
-import type { BuildStatus, Issue, PreflightItem, PreflightReport, Requirement } from '../protocol'
+import { uiPlural, uiText } from '../i18n/index'
+import { inferIssueQuickFixes } from '../latex/quick-fixes'
+import type { BuildStatus, Issue, IssueQuickFix, PreflightItem, PreflightReport, Requirement } from '../protocol'
 import { createIcon } from './icons'
 
 export type DiagnosticsTab = 'issues' | 'preflight'
@@ -11,6 +12,9 @@ export type DiagnosticsTab = 'issues' | 'preflight'
 export interface DiagnosticsDrawerOptions {
   onJumpToIssue: (issue: Issue) => void
   onAskAgentForIssue?: (issue: Issue) => void
+  onQuickFix?: (issue: Issue, fix: IssueQuickFix) => void
+  onPauseAutoCompile?: () => void
+  onConfigureSshCompile?: () => void
   onClose?: () => void
   onRecompile?: () => void
   onRunPreflight?: (blind: boolean) => Promise<void> | void
@@ -34,6 +38,7 @@ export interface DiagnosticsDrawerController {
     logTail?: string
     durationMs?: number
   }): void
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -87,7 +92,8 @@ export function createDiagnosticsDrawer(options: DiagnosticsDrawerOptions): Diag
   preflightTabBtn.className = 'lt-seg-btn'
   preflightTabBtn.setAttribute('role', 'tab')
   preflightTabBtn.setAttribute('aria-selected', 'false')
-  preflightTabBtn.append(createIcon('preflight'), document.createTextNode(uiText('preflightTab')))
+  const preflightTabText = document.createTextNode(uiText('preflightTab'))
+  preflightTabBtn.append(createIcon('preflight'), preflightTabText)
 
   tabBar.append(issuesTabBtn, preflightTabBtn)
 
@@ -161,12 +167,14 @@ export function createDiagnosticsDrawer(options: DiagnosticsDrawerOptions): Diag
   showIgnoredLabel.className = 'lt-checkbox-label lt-muted'
   const showIgnoredCb = document.createElement('input')
   showIgnoredCb.type = 'checkbox'
-  showIgnoredLabel.append(showIgnoredCb, document.createTextNode(uiText('showIgnored')))
+  const showIgnoredText = document.createTextNode(uiText('showIgnored'))
+  showIgnoredLabel.append(showIgnoredCb, showIgnoredText)
 
   const runPreflightBtn = document.createElement('button')
   runPreflightBtn.type = 'button'
   runPreflightBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
-  runPreflightBtn.append(createIcon('preflight'), document.createTextNode(uiText('preflightRun')))
+  const runPreflightText = document.createTextNode(uiText('preflightRun'))
+  runPreflightBtn.append(createIcon('preflight'), runPreflightText)
 
   preflightRight.append(showIgnoredLabel, runPreflightBtn)
   preflightToolbar.append(modeGroup, preflightRight)
@@ -190,6 +198,21 @@ export function createDiagnosticsDrawer(options: DiagnosticsDrawerOptions): Diag
   let ignoredSet: Set<string> = new Set()
   let lastIssuesSummary = uiText('noIssues')
   let lastPreflightSummary = ''
+  let lastUpdateData: { status?: BuildStatus; issues: Issue[]; requirements?: Requirement[]; logTail?: string; durationMs?: number } | null = null
+
+  function quickFixLabel(fix: IssueQuickFix): string {
+    if (fix.label) return fix.label
+    switch (fix.kind) {
+      case 'usepackage':
+        return uiText('quickFixAddPkg', { pkg: fix.value })
+      case 'shell-escape':
+        return uiText('quickFixEnableShellEscape')
+      case 'cite-resolve':
+        return uiText('quickFixResolveCite', { key: fix.value })
+      case 'tlmgr':
+        return uiText('quickFixRunTlmgr', { pkg: fix.value })
+    }
+  }
 
   function updateHeaderSummary() {
     summary.textContent = currentTab === 'issues' ? lastIssuesSummary : lastPreflightSummary
@@ -318,7 +341,8 @@ export function createDiagnosticsDrawer(options: DiagnosticsDrawerOptions): Diag
         const canJump = Boolean(item.file || item.line !== null)
         if (canJump) {
           jumpBtn.classList.add('is-clickable')
-          jumpBtn.title = `Jump to ${item.file ?? 'source'}${item.line ? `:${item.line}` : ''}`
+          const targetStr = `${item.file ?? 'source'}${item.line ? `:${item.line}` : ''}`
+          jumpBtn.title = uiText('diagnosticsJumpTo', { target: targetStr })
           jumpBtn.addEventListener('click', () => jumpToPreflightItem(item))
         }
 
@@ -330,7 +354,7 @@ export function createDiagnosticsDrawer(options: DiagnosticsDrawerOptions): Diag
 
         const where = document.createElement('div')
         where.className = 'lt-issue-where'
-        const locStr = [item.file, item.line ? `line ${item.line}` : null].filter(Boolean).join(', ')
+        const locStr = [item.file, item.line ? uiText('diagnosticsLocLine', { n: item.line }) : null].filter(Boolean).join(', ')
         where.textContent = locStr ? `${locStr} · ${item.rule}` : item.rule
 
         const msg = document.createElement('div')
@@ -400,12 +424,12 @@ export function createDiagnosticsDrawer(options: DiagnosticsDrawerOptions): Diag
           const copyBtn = document.createElement('button')
           copyBtn.type = 'button'
           copyBtn.className = 'lt-btn lt-btn-sm'
-          copyBtn.append(createIcon('copy'), document.createTextNode('Copy'))
+          copyBtn.append(createIcon('copy'), document.createTextNode(uiText('copyLabelShort')))
           copyBtn.addEventListener('click', () => {
             const ok = copyText(cmd)
-            copyBtn.textContent = ok ? 'Copied' : 'Failed'
+            copyBtn.textContent = ok ? uiText('copied') : uiText('copyFailed')
             setTimeout(() => {
-              copyBtn.replaceChildren(createIcon('copy'), document.createTextNode('Copy'))
+              copyBtn.replaceChildren(createIcon('copy'), document.createTextNode(uiText('copyLabelShort')))
             }, 1500)
           })
           row.append(copyBtn)
@@ -416,10 +440,151 @@ export function createDiagnosticsDrawer(options: DiagnosticsDrawerOptions): Diag
       if (req.install.length > 0 && req.system) {
         const hint = document.createElement('div')
         hint.className = 'lt-muted lt-requirement-hint'
-        hint.textContent = `For ${req.system}. After installing, click Recompile.`
+        hint.textContent = uiText('afterInstallingRecompile', { system: req.system })
         item.append(hint)
       }
       reqBox.append(item)
+    }
+
+    if (requirements.length > 0 && (options.onPauseAutoCompile || options.onConfigureSshCompile)) {
+      const ctaRow = document.createElement('div')
+      ctaRow.className = 'lt-row-gap lt-req-ctas'
+      if (options.onPauseAutoCompile) {
+        const pauseBtn = document.createElement('button')
+        pauseBtn.type = 'button'
+        pauseBtn.className = 'lt-btn lt-btn-sm'
+        pauseBtn.textContent = uiText('pauseAutoCompile')
+        pauseBtn.addEventListener('click', () => options.onPauseAutoCompile?.())
+        ctaRow.append(pauseBtn)
+      }
+      if (options.onConfigureSshCompile) {
+        const sshBtn = document.createElement('button')
+        sshBtn.type = 'button'
+        sshBtn.className = 'lt-btn lt-btn-sm'
+        sshBtn.textContent = uiText('configureSshCompile')
+        sshBtn.addEventListener('click', () => options.onConfigureSshCompile?.())
+        ctaRow.append(sshBtn)
+      }
+      reqBox.append(ctaRow)
+    }
+  }
+
+  function renderUpdate(data: {
+    status?: BuildStatus
+    issues: Issue[]
+    requirements?: Requirement[]
+    logTail?: string
+    durationMs?: number
+  }) {
+    lastUpdateData = data
+    const { issues, requirements = [], logTail = '' } = data
+    renderRequirements(requirements)
+
+    const order: Record<Issue['severity'], number> = { error: 0, warning: 1, badbox: 2 }
+    const sorted = [...issues].sort((a, b) => order[a.severity] - order[b.severity])
+    const errCount = sorted.filter((i) => i.severity === 'error').length
+    const warnCount = sorted.filter((i) => i.severity === 'warning').length
+    const badboxCount = sorted.filter((i) => i.severity === 'badbox').length
+
+    const parts: string[] = []
+    if (errCount) parts.push(uiPlural('diagnosticsErrorsCount', errCount))
+    if (warnCount) parts.push(uiPlural('diagnosticsWarningsCount', warnCount))
+    if (badboxCount) parts.push(uiText('diagnosticsBadboxCount', { n: badboxCount }))
+    lastIssuesSummary = parts.length ? parts.join(' · ') : uiText('noIssues')
+    updateHeaderSummary()
+
+    listBox.replaceChildren()
+    const displayIssues = sorted.filter((i) => !i.requirement)
+    if (displayIssues.length === 0 && requirements.length === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'lt-muted lt-empty-note'
+      empty.textContent = uiText('cleanBuildMessage')
+      listBox.append(empty)
+    } else {
+      for (const issue of displayIssues) {
+        const rowWrap = document.createElement('div')
+        rowWrap.className = `lt-issue lt-issue-${issue.severity}`
+
+        const jumpBtn = document.createElement('button')
+        jumpBtn.type = 'button'
+        jumpBtn.className = 'lt-issue-jump'
+        const canJump = Boolean(issue.line || issue.file)
+        if (canJump) {
+          rowWrap.classList.add('is-clickable')
+          jumpBtn.classList.add('is-clickable')
+          const targetStr = `${issue.file ?? 'source'}${issue.line ? `:${issue.line}` : ''}`
+          jumpBtn.title = uiText('diagnosticsJumpTo', { target: targetStr })
+        }
+
+        const dot = document.createElement('span')
+        dot.className = 'lt-issue-dot'
+
+        const content = document.createElement('div')
+        content.className = 'lt-issue-content'
+
+        const where = document.createElement('div')
+        where.className = 'lt-issue-where'
+        where.textContent =
+          [issue.file, issue.line ? uiText('diagnosticsLocLine', { n: issue.line }) : null].filter(Boolean).join(', ') ||
+          issue.severity.toUpperCase()
+
+        const msg = document.createElement('div')
+        msg.className = 'lt-issue-message'
+        msg.textContent = issue.message
+
+        content.append(where, msg)
+        jumpBtn.append(dot, content)
+        if (canJump) {
+          jumpBtn.addEventListener('click', () => options.onJumpToIssue(issue))
+        }
+        rowWrap.append(jumpBtn)
+
+        const quickFixes = inferIssueQuickFixes(issue)
+        const hasAskBtn = Boolean(options.onAskAgentForIssue && (issue.severity === 'error' || issue.severity === 'warning'))
+        if (quickFixes.length > 0 || hasAskBtn) {
+          const actionsWrap = document.createElement('div')
+          actionsWrap.className = 'lt-issue-actions'
+
+          for (const fix of quickFixes) {
+            const fixBtn = document.createElement('button')
+            fixBtn.type = 'button'
+            fixBtn.className = 'lt-btn lt-btn-sm lt-issue-fix-btn'
+            fixBtn.append(createIcon('wrench', 'lt-icon lt-icon-xs'), document.createTextNode(quickFixLabel(fix)))
+            fixBtn.addEventListener('click', (e) => {
+              e.stopPropagation()
+              options.onQuickFix?.(issue, fix)
+            })
+            actionsWrap.append(fixBtn)
+          }
+
+          if (hasAskBtn) {
+            const askBtn = document.createElement('button')
+            askBtn.type = 'button'
+            askBtn.className = 'lt-btn lt-btn-sm lt-issue-ask-btn'
+            askBtn.append(createIcon('agent'), document.createTextNode(uiText('askAgentToFix')))
+            askBtn.addEventListener('click', (e) => {
+              e.stopPropagation()
+              options.onAskAgentForIssue?.(issue)
+            })
+            actionsWrap.append(askBtn)
+          }
+
+          rowWrap.append(actionsWrap)
+        }
+
+        listBox.append(rowWrap)
+      }
+    }
+
+    logBox.replaceChildren()
+    if (logTail) {
+      const details = document.createElement('details')
+      const detSummary = document.createElement('summary')
+      detSummary.textContent = uiText('rawLatexLogTail')
+      const pre = document.createElement('pre')
+      pre.textContent = logTail
+      details.append(detSummary, pre)
+      logBox.append(details)
     }
   }
 
@@ -443,93 +608,26 @@ export function createDiagnosticsDrawer(options: DiagnosticsDrawerOptions): Diag
       renderPreflight()
     },
 
-    update({ issues, requirements = [], logTail = '' }) {
-      renderRequirements(requirements)
+    update: renderUpdate,
 
-      const order: Record<Issue['severity'], number> = { error: 0, warning: 1, badbox: 2 }
-      const sorted = [...issues].sort((a, b) => order[a.severity] - order[b.severity])
-      const errCount = sorted.filter((i) => i.severity === 'error').length
-      const warnCount = sorted.filter((i) => i.severity === 'warning').length
-      const badboxCount = sorted.filter((i) => i.severity === 'badbox').length
-
-      const parts: string[] = []
-      if (errCount) parts.push(`${errCount} error${errCount === 1 ? '' : 's'}`)
-      if (warnCount) parts.push(`${warnCount} warning${warnCount === 1 ? '' : 's'}`)
-      if (badboxCount) parts.push(`${badboxCount} overfull/underfull`)
-      lastIssuesSummary = parts.length ? parts.join(' · ') : uiText('noIssues')
-      updateHeaderSummary()
-
-      listBox.replaceChildren()
-      const displayIssues = sorted.filter((i) => !i.requirement)
-      if (displayIssues.length === 0 && requirements.length === 0) {
-        const empty = document.createElement('div')
-        empty.className = 'lt-muted lt-empty-note'
-        empty.textContent = uiText('cleanBuildMessage')
-        listBox.append(empty)
-      } else {
-        for (const issue of displayIssues) {
-          const rowWrap = document.createElement('div')
-          rowWrap.className = `lt-issue lt-issue-${issue.severity}`
-
-          const jumpBtn = document.createElement('button')
-          jumpBtn.type = 'button'
-          jumpBtn.className = 'lt-issue-jump'
-          const canJump = Boolean(issue.line || issue.file)
-          if (canJump) {
-            rowWrap.classList.add('is-clickable')
-            jumpBtn.classList.add('is-clickable')
-            jumpBtn.title = `Jump to ${issue.file ?? 'source'}${issue.line ? `:${issue.line}` : ''}`
-          }
-
-          const dot = document.createElement('span')
-          dot.className = 'lt-issue-dot'
-
-          const content = document.createElement('div')
-          content.className = 'lt-issue-content'
-
-          const where = document.createElement('div')
-          where.className = 'lt-issue-where'
-          where.textContent =
-            [issue.file, issue.line ? `line ${issue.line}` : null].filter(Boolean).join(', ') ||
-            issue.severity.toUpperCase()
-
-          const msg = document.createElement('div')
-          msg.className = 'lt-issue-message'
-          msg.textContent = issue.message
-
-          content.append(where, msg)
-          jumpBtn.append(dot, content)
-          if (canJump) {
-            jumpBtn.addEventListener('click', () => options.onJumpToIssue(issue))
-          }
-          rowWrap.append(jumpBtn)
-
-          if (options.onAskAgentForIssue && (issue.severity === 'error' || issue.severity === 'warning')) {
-            const askBtn = document.createElement('button')
-            askBtn.type = 'button'
-            askBtn.className = 'lt-btn lt-btn-sm lt-issue-ask-btn'
-            askBtn.append(createIcon('agent'), document.createTextNode(uiText('askAgentToFix')))
-            askBtn.addEventListener('click', (e) => {
-              e.stopPropagation()
-              options.onAskAgentForIssue?.(issue)
-            })
-            rowWrap.append(askBtn)
-          }
-
-          listBox.append(rowWrap)
-        }
+    refreshLocale() {
+      root.setAttribute('aria-label', uiText('diagnosticsAriaLabel'))
+      issuesTabBtn.textContent = uiText('buildIssuesTab')
+      preflightTabText.textContent = uiText('preflightTab')
+      closeBtn.title = uiText('closeDrawer')
+      closeBtn.setAttribute('aria-label', uiText('closeErrorsAndWarnings'))
+      modeGroup.setAttribute('aria-label', uiText('submissionModeAria'))
+      blindBtn.textContent = uiText('preflightBlindMode')
+      cameraBtn.textContent = uiText('preflightCameraReady')
+      showIgnoredText.textContent = uiText('showIgnored')
+      runPreflightText.textContent = uiText('preflightRun')
+      title.textContent = currentTab === 'issues' ? uiText('errorsAndWarnings') : uiText('preflightTab')
+      if (lastUpdateData) renderUpdate(lastUpdateData)
+      else {
+        lastIssuesSummary = uiText('noIssues')
+        updateHeaderSummary()
       }
-
-      logBox.replaceChildren()
-      if (logTail) {
-        const details = document.createElement('details')
-        const detSummary = document.createElement('summary')
-        detSummary.textContent = uiText('rawLatexLogTail')
-        const pre = document.createElement('pre')
-        pre.textContent = logTail
-        details.append(detSummary, pre)
-        logBox.append(details)
-      }
+      renderPreflight()
     },
 
     destroy() {

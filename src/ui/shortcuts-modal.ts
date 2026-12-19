@@ -3,6 +3,7 @@
 
 import { uiText } from '../i18n/index'
 import { formatKeys, formatShortcut, SHORTCUT_GROUPS, SHORTCUTS, type ShortcutGroup } from '../shortcuts'
+import { mountDialogFocusTrap } from './dialog-trap'
 import { createIcon } from './icons'
 
 export interface ShortcutsModalOptions {
@@ -13,6 +14,7 @@ export interface ShortcutsModalController {
   open(): void
   close(): void
   isOpen(): boolean
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -48,7 +50,8 @@ export function createShortcutsModal(options: ShortcutsModalOptions = {}): Short
   titleWrap.className = 'lt-shortcuts-title-wrap'
   const titleEl = document.createElement('span')
   titleEl.className = 'lt-drawer-title'
-  titleEl.append(createIcon('keyboard'), document.createTextNode(uiText('shortcutsSheetTitle')))
+  const titleText = document.createTextNode(uiText('shortcutsSheetTitle'))
+  titleEl.append(createIcon('keyboard'), titleText)
   const subEl = document.createElement('div')
   subEl.className = 'lt-muted lt-shortcuts-subtitle'
   subEl.textContent = uiText('shortcutsSheetSubtitle', { keys: formatShortcut('shortcuts-sheet') })
@@ -111,23 +114,27 @@ export function createShortcutsModal(options: ShortcutsModalOptions = {}): Short
   backdrop.append(dialog)
 
   let openState = false
-  let restoreFocus: HTMLElement | null = null
+  let focusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
 
   function open(): void {
     if (!backdrop.isConnected) document.body.append(backdrop)
-    restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
     renderGroups()
     openState = true
     backdrop.hidden = false
-    requestAnimationFrame(() => closeBtn.focus())
+    focusTrap?.destroy()
+    focusTrap = mountDialogFocusTrap(dialog, {
+      initialFocus: closeBtn,
+      onClose: close
+    })
+    requestAnimationFrame(() => focusTrap?.focusInitial())
   }
 
   function close(): void {
     if (!openState) return
     openState = false
     backdrop.hidden = true
-    if (restoreFocus && restoreFocus.isConnected) restoreFocus.focus()
-    restoreFocus = null
+    focusTrap?.destroy()
+    focusTrap = null
     options.onClose?.()
   }
 
@@ -135,21 +142,21 @@ export function createShortcutsModal(options: ShortcutsModalOptions = {}): Short
     if (e.target === backdrop) close()
   })
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (openState && e.key === 'Escape') {
-      e.preventDefault()
-      e.stopPropagation()
-      close()
-    }
-  }
-  document.addEventListener('keydown', onKeyDown)
-
   return {
     open,
     close,
     isOpen: () => openState,
+    refreshLocale() {
+      const title = uiText('shortcutsSheetTitle')
+      dialog.setAttribute('aria-label', title)
+      titleText.textContent = title
+      subEl.textContent = uiText('shortcutsSheetSubtitle', { keys: formatShortcut('shortcuts-sheet') })
+      closeBtn.setAttribute('aria-label', uiText('closeNamed', { name: title }))
+      renderGroups()
+    },
     destroy() {
-      document.removeEventListener('keydown', onKeyDown)
+      focusTrap?.destroy()
+      focusTrap = null
       backdrop.remove()
     }
   }

@@ -78,13 +78,25 @@ type Params = Record<string, string | number>
 
 const messagesOf = (tag: string): Translation | undefined => BY_TAG.get(tag.toLowerCase())?.messages
 
-/** `text` with each `{name}` replaced by `params.name`. */
+/** `text` with each `{name}` replaced by `params.name` (and `{{{name}}}` by `{params.name}`). */
 export function fill(text: string, params?: Params): string {
   if (!params) return text
-  return text.replace(/\{(\w+)\}/g, (whole, key: string) => (key in params ? String(params[key]) : whole))
+  return text.replace(/\{\{\{(\w+)\}\}\}|\{(\w+)\}/g, (whole, braced: string | undefined, plain: string | undefined) => {
+    if (braced !== undefined) {
+      return braced in params ? `{${String(params[braced])}}` : whole
+    }
+    if (plain !== undefined) {
+      return plain in params ? String(params[plain]) : whole
+    }
+    return whole
+  })
 }
 
+let explicitLocale: string | null = null
+let lastAutoLocale: string | undefined
+let lastNotifiedAutoLocale: string | undefined
 let uiChain: string[] | null = null
+const localeListeners = new Set<(locale: string) => void>()
 
 function orcaLocale(): string | undefined {
   try {
@@ -94,22 +106,76 @@ function orcaLocale(): string | undefined {
   }
 }
 
-/** Sets the editor's language; null goes back to Orca's (`orca.locale`). */
-export function setUiLocale(tag: string | null): void {
-  uiChain = tag === null ? null : localeChain(tag)
+lastAutoLocale = orcaLocale()
+lastNotifiedAutoLocale = lastAutoLocale
+
+function activeUiChain(): string[] {
+  if (explicitLocale !== null) {
+    return (uiChain ??= localeChain(explicitLocale))
+  }
+  const current = orcaLocale()
+  if (uiChain === null || current !== lastAutoLocale) {
+    lastAutoLocale = current
+    uiChain = localeChain(current)
+  }
+  return uiChain
 }
 
-/** The language the editor's UI text is rendered in (English in v1.0 when a locale carries doc terms only). */
-export function uiLanguage(): string {
-  for (const tag of (uiChain ??= localeChain(orcaLocale()))) {
+function uiLanguageFromChain(chain: readonly string[]): string {
+  for (const tag of chain) {
     if (messagesOf(tag)?.ui) return tag
   }
   return 'en'
 }
 
+/** Subscribes to UI locale changes triggered by `setUiLocale` or `checkAndRefreshLocale`. */
+export function onLocaleChange(fn: (locale: string) => void): () => void {
+  localeListeners.add(fn)
+  return () => {
+    localeListeners.delete(fn)
+  }
+}
+
+/** Checks whether `orca.locale` changed since the last refresh and notifies listeners if so. */
+export function checkAndRefreshLocale(): boolean {
+  if (explicitLocale !== null) return false
+  const current = orcaLocale()
+  if (current === lastNotifiedAutoLocale) return false
+  lastNotifiedAutoLocale = current
+  lastAutoLocale = current
+  uiChain = localeChain(current)
+  const lang = uiLanguageFromChain(uiChain)
+  for (const fn of localeListeners) fn(lang)
+  return true
+}
+
+/** Sets the editor's language; null goes back to Orca's (`orca.locale`). */
+export function setUiLocale(tag: string | null): void {
+  const prevLang = uiLanguage()
+  if (tag === null) {
+    explicitLocale = null
+    const current = orcaLocale()
+    lastAutoLocale = current
+    lastNotifiedAutoLocale = current
+    uiChain = localeChain(current)
+  } else {
+    explicitLocale = tag
+    uiChain = localeChain(tag)
+  }
+  const nextLang = uiLanguage()
+  if (nextLang !== prevLang) {
+    for (const fn of localeListeners) fn(nextLang)
+  }
+}
+
+/** The language the editor's UI text is rendered in. */
+export function uiLanguage(): string {
+  return uiLanguageFromChain(activeUiChain())
+}
+
 /** The editor's text for `key` in Orca's language (English where it has none), filled in. */
 export function uiText(key: UiKey, params?: Params): string {
-  for (const tag of (uiChain ??= localeChain(orcaLocale()))) {
+  for (const tag of activeUiChain()) {
     const text = messagesOf(tag)?.ui?.[key]
     if (typeof text === 'string') return fill(text, params)
   }
@@ -130,7 +196,7 @@ function pluralCategory(tag: string, n: number): Intl.LDMLPluralRule {
 
 /** Like uiText, choosing the form for `count`; `{n}` is the count unless `params` says otherwise. */
 export function uiPlural(key: UiPluralKey, count: number, params?: Params): string {
-  for (const tag of (uiChain ??= localeChain(orcaLocale()))) {
+  for (const tag of activeUiChain()) {
     const forms = messagesOf(tag)?.ui?.[key]
     if (forms) return fill(forms[pluralCategory(tag, count)] ?? forms.other, { n: count, ...params })
   }

@@ -248,16 +248,19 @@ async function convert(plan: Plan, tools: Toolchain, cwd: string, env: NodeJS.Pr
   return 'dvisvgm wrote no picture'
 }
 
-async function dependencies(cwd: string, texInputs: string[]): Promise<Dependency[]> {
+async function dependencies(cwd: string, texInputs: string[], aliasToOriginal: Map<string, string> = new Map()): Promise<Dependency[]> {
   const fls = await readText(path.join(cwd, 'snippet.fls'), MAX_LOG_BYTES)
   if (!fls) return []
-  const roots = texInputs.map((dir) => path.resolve(dir) + path.sep)
+  const roots = texInputs.map((dir) => path.resolve(dir))
   const out: Dependency[] = []
   for (const file of recordedInputs(fls)) {
     const abs = path.resolve(cwd, file)
-    if (!roots.some((root) => abs.startsWith(root))) continue
-    const stat = await fs.stat(abs).catch(() => null)
-    if (stat?.isFile()) out.push({ file: abs, size: stat.size, mtimeMs: stat.mtimeMs })
+    const matchedRoot = roots.find((root) => abs === root || abs.startsWith(root + path.sep))
+    if (!matchedRoot) continue
+    const origRoot = aliasToOriginal.get(matchedRoot)
+    const resolvedFile = origRoot ? path.join(origRoot, path.relative(matchedRoot, abs)) : abs
+    const stat = await fs.stat(resolvedFile).catch(() => null)
+    if (stat?.isFile()) out.push({ file: resolvedFile, size: stat.size, mtimeMs: stat.mtimeMs })
     if (out.length >= 64) break
   }
   return out
@@ -298,6 +301,28 @@ export async function compilePicture(input: CompileInput): Promise<CompileResult
 
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-tex-picture-'))
   try {
+    const effectiveTexInputs: string[] = []
+    const aliasToOriginal = new Map<string, string>()
+    let aliasIdx = 0
+    for (const rawDir of input.texInputs) {
+      if (!rawDir || rawDir.includes('\0')) continue
+      if (literalFolder(rawDir)) {
+        effectiveTexInputs.push(rawDir)
+        continue
+      }
+      const aliasDir = path.join(cwd, `.lumen-in-${aliasIdx++}`)
+      try {
+        await fs.symlink(rawDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir')
+        if (literalFolder(aliasDir)) {
+          effectiveTexInputs.push(aliasDir)
+          aliasToOriginal.set(path.resolve(aliasDir), path.resolve(rawDir))
+        } else {
+          notes.push(`warning: could not build TeX-safe alias for search path: ${rawDir}`)
+        }
+      } catch {
+        notes.push(`warning: skipped search path with TeX-unsafe characters: ${rawDir}`)
+      }
+    }
     let planIndex = 0
     let preamble = input.preamble
     if (!input.preamble.trim()) {
@@ -316,7 +341,7 @@ export async function compilePicture(input: CompileInput): Promise<CompileResult
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       if (budget() <= 0) return attempt === 0 ? fail('busy', 'waited too long for other pictures') : fail('timeout', 'drawing took too long', { deps: lastDeps })
       const plan = plans[planIndex]
-      const env = texEnv(tools, plan.program, cwd, input.texInputs, plan.args.includes('--nosocket'))
+      const env = texEnv(tools, plan.program, cwd, effectiveTexInputs, plan.args.includes('--nosocket'))
       const assembly = assemble({ preamble: preparePreamble(preamble, plan.route, edits), snippet: input.snippet, mode: input.mode, route: plan.route })
       for (const name of await fs.readdir(cwd)) if (name.startsWith('snippet.') || name.startsWith('rte')) await fs.rm(path.join(cwd, name), { force: true })
       await fs.writeFile(path.join(cwd, 'snippet.tex'), assembly.source)
@@ -331,7 +356,7 @@ export async function compilePicture(input: CompileInput): Promise<CompileResult
       const summary = parseLog(log)
       const outputName = plan.route === 'pdf' ? 'snippet.pdf' : plan.route === 'xdv' ? 'snippet.xdv' : 'snippet.dvi'
       const produced = await fs.stat(path.join(cwd, outputName)).then((s) => s.size > 0, () => false)
-      const deps = await dependencies(cwd, input.texInputs)
+      const deps = await dependencies(cwd, effectiveTexInputs, aliasToOriginal)
       lastDeps = deps
       if (!summary.error && produced && done.code === 0) {
         const box = summary.boxes[0]

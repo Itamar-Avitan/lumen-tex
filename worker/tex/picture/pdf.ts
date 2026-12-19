@@ -11,6 +11,7 @@ import { pdfConverter, type Toolchain } from './toolchain'
 const MAX_SVG_BYTES = 16 * 1024 * 1024
 const TIMEOUT_MS = 20000
 const KEPT_BYTES = 64 * 1024 * 1024
+const MAX_DRAWN_ENTRIES = 256
 
 export class PdfDrawings {
   private readonly drawn = new Map<string, Promise<Buffer | null>>()
@@ -26,28 +27,50 @@ export class PdfDrawings {
 
   svg(file: string, stat: { size: number; mtimeMs: number }): Promise<Buffer | null> {
     const key = `${file}\0${stat.size}\0${stat.mtimeMs}`
-    let hit = this.drawn.get(key)
+    const hit = this.drawn.get(key)
     if (hit) {
       this.drawn.delete(key)
       this.drawn.set(key, hit)
       return hit
     }
-    hit = this.queue.run(key, () => this.convert(file)).then((svg) => {
-      if (!svg) return null
-      this.sizes.set(key, svg.length)
-      this.bytes += svg.length
-      for (const k of this.drawn.keys()) {
-        if (this.bytes <= KEPT_BYTES) break
-        const size = this.sizes.get(k)
-        if (k === key || size === undefined) continue
-        this.drawn.delete(k)
-        this.sizes.delete(k)
-        this.bytes -= size
+    const entryPromise = this.queue.run(key, () => this.convert(file)).then(
+      (svg) => {
+        if (!svg) {
+          if (this.drawn.get(key) === entryPromise) this.drawn.delete(key)
+          return null
+        }
+        if (this.drawn.get(key) !== entryPromise) {
+          return svg
+        }
+        const prevSize = this.sizes.get(key) ?? 0
+        this.sizes.set(key, svg.length)
+        this.bytes += svg.length - prevSize
+        this.evictOverBudget(key)
+        return svg
+      },
+      (err) => {
+        if (this.drawn.get(key) === entryPromise) this.drawn.delete(key)
+        throw err
       }
-      return svg
-    })
-    this.drawn.set(key, hit)
-    return hit
+    )
+    this.drawn.set(key, entryPromise)
+    this.evictOverBudget(key)
+    return entryPromise
+  }
+
+  private evictOverBudget(keepKey: string): void {
+    for (const k of this.drawn.keys()) {
+      if (this.drawn.size <= MAX_DRAWN_ENTRIES && this.bytes <= KEPT_BYTES) break
+      if (k === keepKey) continue
+      const size = this.sizes.get(k)
+      if (this.drawn.size > MAX_DRAWN_ENTRIES || size !== undefined) {
+        this.drawn.delete(k)
+        if (size !== undefined) {
+          this.sizes.delete(k)
+          this.bytes -= size
+        }
+      }
+    }
   }
 
   private async convert(file: string): Promise<Buffer | null> {

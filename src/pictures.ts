@@ -85,7 +85,9 @@ export class PictureStore implements PictureRenderer {
   private readonly running = new Map<string, Job>()
   private readonly shaCache = new Map<string, Promise<string>>()
   private timer: ReturnType<typeof setTimeout> | undefined
+  private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>()
   private checking = false
+  private destroyed = false
   private readonly luaDocuments = new Set(readLuaDocuments())
 
   constructor(
@@ -174,7 +176,7 @@ export class PictureStore implements PictureRenderer {
   }
 
   view(spec: PictureSpec, head: string): PictureView {
-    if (!this.on) return { state: 'off', message: null }
+    if (this.destroyed || !this.on) return { state: 'off', message: null }
     if (this.unavailable) return { state: 'off', message: spec.slot === 0 ? this.unavailable : null }
     if (spec.snippet.length > MAX_TEXT_CHARS || head.length > MAX_TEXT_CHARS) {
       return { state: 'off', message: uiText('pictureTooLarge') }
@@ -199,6 +201,7 @@ export class PictureStore implements PictureRenderer {
   }
 
   redraw(spec: PictureSpec, head: string): void {
+    if (this.destroyed) return
     const key = this.keyOf(spec, head)
     this.forget(key)
     this.enqueue(key, spec, head, true)
@@ -242,8 +245,43 @@ export class PictureStore implements PictureRenderer {
     this.pump()
   }
 
+  /** Revokes all `blob:` object URLs and cancels running jobs and timers. */
+  destroy(): void {
+    if (this.destroyed) return
+    this.destroyed = true
+    this.onChange = null
+    clearTimeout(this.timer)
+    this.timer = undefined
+    for (const t of this.retryTimers) clearTimeout(t)
+    this.retryTimers.clear()
+    for (const job of this.running.values()) job.controller.abort()
+    this.running.clear()
+    this.queue.length = 0
+    const urls = new Set<string>()
+    for (const p of this.lastBySlot.values()) urls.add(p.url)
+    for (const e of this.entries.values()) {
+      if (e.state === 'drawn') urls.add(e.picture.url)
+    }
+    for (const url of urls) URL.revokeObjectURL(url)
+    this.lastBySlot.clear()
+    this.wantedBySlot.clear()
+    this.entries.clear()
+    this.shaCache.clear()
+  }
+
+  private scheduleRetry(fn: () => void, delayMs: number): void {
+    if (this.destroyed) return
+    const t = setTimeout(() => {
+      this.retryTimers.delete(t)
+      if (!this.destroyed) fn()
+    }, delayMs)
+    this.retryTimers.add(t)
+  }
+
   private pump(): void {
     clearTimeout(this.timer)
+    this.timer = undefined
+    if (this.destroyed) return
     const now = Date.now()
     while (this.running.size < MAX_IN_FLIGHT) {
       const index = this.queue.findIndex((job) => job.notBefore <= now)
@@ -329,7 +367,7 @@ export class PictureStore implements PictureRenderer {
       }
       if (code === 'timeout') {
         this.entries.delete(job.key)
-        setTimeout(() => this.bump(), 2000)
+        this.scheduleRetry(() => this.bump(), 2000)
         return
       }
       this.entries.set(job.key, {
@@ -368,7 +406,7 @@ export class PictureStore implements PictureRenderer {
       }
       if (answer.reason === 'busy') {
         this.entries.delete(job.key)
-        setTimeout(() => this.bump(), 3000)
+        this.scheduleRetry(() => this.bump(), 3000)
         return
       }
       this.entries.set(job.key, { state: 'failed', error: answer })
@@ -392,6 +430,10 @@ export class PictureStore implements PictureRenderer {
       }
       svg = parts.join('')
     }
+    if (this.destroyed || signal.aborted) {
+      this.entries.delete(job.key)
+      return
+    }
     const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }))
     const { status: _status, svg: _svg, ...rest } = answer
     const picture: ShownPicture = { ...rest, url }
@@ -413,7 +455,7 @@ export class PictureStore implements PictureRenderer {
   }
 
   async revalidate(): Promise<void> {
-    if (!this.on || this.unavailable || this.checking) return
+    if (this.destroyed || !this.on || this.unavailable || this.checking) return
     const drawn = [...this.entries.entries()].filter(([, e]) => e.state === 'drawn') as Array<[string, { state: 'drawn'; picture: ShownPicture }]>
     if (drawn.length === 0) return
     this.checking = true

@@ -36,6 +36,11 @@ export interface RemoteWorkspaceRow {
   endpoints?: Array<{ endpoint?: string; url?: string; host?: string }>
 }
 
+export function isWslUncPath(p: string | null | undefined): boolean {
+  if (typeof p !== 'string') return false
+  return /^(?:\\\\|\/\/)(?:wsl\.localhost|wsl\$)(?:[\\/]|$)/i.test(p.trim())
+}
+
 export function sshTargetId(hostId: string | null | undefined): string | null {
   if (typeof hostId !== 'string' || !hostId.startsWith('ssh:')) return null
   try {
@@ -584,7 +589,11 @@ export async function listAllRemoteWorkspaces(
   const localRows: RemoteWorkspaceRow[] = []
 
   for (const ws of hostListWorkspaces) {
-    if (!ws || !ws.hostId || ws.hostId === 'local') {
+    if (!ws) continue
+    if (isWslUncPath(ws.path)) {
+      if (!ws.hostId || ws.hostId === 'local') continue
+    }
+    if (!ws.hostId || ws.hostId === 'local') {
       localRows.push(ws)
       continue
     }

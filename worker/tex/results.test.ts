@@ -90,3 +90,18 @@ test('buildResultsBridge returns virtual overlay and tracks staleness', async ()
   assert.equal(missing?.data.stale, true)
   assert.deepEqual(missing?.data.entries, [])
 })
+
+test('generateResultsTex protects & and _ inside lumen@res@ keys with \\detokenize', () => {
+  const tex = generateResultsTex(
+    [
+      { key: 'model_f1', value: '0.94' },
+      { key: 'a&b', value: '12%' },
+      { key: 'plain.acc', value: '99' }
+    ],
+    'metrics.json'
+  )
+  assert.ok(tex.includes('\\@ifundefined{lumen@res@\\detokenize{#1}}'))
+  assert.ok(tex.includes('\\@namedef{lumen@res@\\detokenize{model_f1}}{0.94}'))
+  assert.ok(tex.includes('\\@namedef{lumen@res@\\detokenize{a&b}}{12\\%}'))
+  assert.ok(tex.includes('\\@namedef{lumen@res@plain.acc}{99}'))
+})

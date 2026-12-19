@@ -92,51 +92,137 @@ export function wrapImageAsFigure(
 }
 
 export interface ParsedTable {
-  delimiter: '\t' | ','
+  delimiter: '\t' | ',' | '|'
   rows: string[][]
+  alignments?: Array<'l' | 'c' | 'r' | null>
 }
 
-function parseCsvRow(line: string, delimiter: '\t' | ','): string[] {
-  if (delimiter === '\t') {
-    return line.split('\t').map((c) => c.trim())
-  }
-  const cells: string[] = []
-  let current = ''
+function parseCsvWholeText(text: string): string[][] | null {
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const rows: string[][] = []
+  let row: string[] = []
+  let cell = ''
   let inQuotes = false
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]
+  let hasContentInRow = false
+
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i]
     if (inQuotes) {
-      if (ch === '"' && line[i + 1] === '"') {
-        current += '"'
+      if (ch === '"' && normalized[i + 1] === '"') {
+        cell += '"'
         i += 1
       } else if (ch === '"') {
         inQuotes = false
       } else {
-        current += ch
+        cell += ch
       }
-    } else if (ch === '"') {
+      hasContentInRow = true
+    } else if (ch === '"' && cell.trim() === '') {
       inQuotes = true
+      cell = ''
+      hasContentInRow = true
     } else if (ch === ',') {
-      cells.push(current.trim())
-      current = ''
+      row.push(cell.trim())
+      cell = ''
+      hasContentInRow = true
+    } else if (ch === '\n') {
+      if (hasContentInRow || row.length > 0) {
+        row.push(cell.trim())
+        if (row.some((c) => c.length > 0)) rows.push(row)
+      }
+      row = []
+      cell = ''
+      hasContentInRow = false
     } else {
-      current += ch
+      if (ch.trim() !== '') hasContentInRow = true
+      cell += ch
     }
   }
-  cells.push(current.trim())
+
+  if (inQuotes) return null
+  if (hasContentInRow || row.length > 0) {
+    row.push(cell.trim())
+    if (row.some((c) => c.length > 0)) rows.push(row)
+  }
+  return rows
+}
+
+function splitMarkdownPipeRow(line: string): string[] {
+  const trimmed = line.trim()
+  const cells: string[] = []
+  let cur = ''
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      cur += '|'
+      i += 1
+    } else if (ch === '|') {
+      cells.push(cur.trim())
+      cur = ''
+    } else {
+      cur += ch
+    }
+  }
+  cells.push(cur.trim())
+  if (trimmed.startsWith('|') && cells.length > 0 && cells[0] === '') cells.shift()
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|') && cells.length > 0 && cells[cells.length - 1] === '') {
+    cells.pop()
+  }
   return cells
 }
 
-/** Parses pasted TSV or CSV text when it forms a consistent table (>=2 rows, >=2 cols). */
-export function parseDelimitedTable(text: string): ParsedTable | null {
-  const rawLines = text
+const MD_SEP_CELL_RE = /^:?-{1,}:?$/
+
+function parseMarkdownPipeTable(text: string): ParsedTable | null {
+  const lines = text
     .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0)
+  if (lines.length < 3) return null
+  if (!lines.every((l) => l.includes('|'))) return null
+
+  const sepCells = splitMarkdownPipeRow(lines[1])
+  if (sepCells.length < 2 || !sepCells.every((c) => MD_SEP_CELL_RE.test(c))) {
+    return null
+  }
+
+  const alignments: Array<'l' | 'c' | 'r' | null> = sepCells.map((c) => {
+    const left = c.startsWith(':')
+    const right = c.endsWith(':')
+    if (left && right) return 'c'
+    if (right) return 'r'
+    if (left) return 'l'
+    return null
+  })
+
+  const header = splitMarkdownPipeRow(lines[0])
+  if (header.length < 2) return null
+
+  const dataRows = lines.slice(2).map(splitMarkdownPipeRow)
+  const allRows = [header, ...dataRows]
+  const maxCols = Math.max(sepCells.length, ...allRows.map((r) => r.length))
+  if (maxCols < 2) return null
+
+  const normalized = allRows.map((r) => {
+    if (r.length === maxCols) return r
+    if (r.length > maxCols) return r.slice(0, maxCols)
+    return [...r, ...new Array(maxCols - r.length).fill('')]
+  })
+  while (alignments.length < maxCols) alignments.push(null)
+  return { delimiter: '|', rows: normalized, alignments }
+}
+
+/** Parses pasted TSV, Markdown pipe table, or RFC-4180 CSV text when it forms a consistent table (>=2 rows, >=2 cols). */
+export function parseDelimitedTable(text: string): ParsedTable | null {
+  const normalizedText = text.replace(/\r\n?/g, '\n')
+  const rawLines = normalizedText
     .split('\n')
     .filter((l) => l.trim().length > 0)
   if (rawLines.length < 2) return null
 
-  const tryDelimiter = (delimiter: '\t' | ','): ParsedTable | null => {
-    const rows = rawLines.map((line) => parseCsvRow(line, delimiter))
+  const normalizeRows = (rows: string[][], delimiter: '\t' | ','): ParsedTable | null => {
+    if (rows.length < 2) return null
     const colCounts = rows.map((r) => r.length)
     const maxCols = Math.max(...colCounts)
     const minCols = Math.min(...colCounts)
@@ -151,12 +237,21 @@ export function parseDelimitedTable(text: string): ParsedTable | null {
 
   const tabCount = rawLines.filter((l) => l.includes('\t')).length
   if (tabCount >= 2) {
-    const tsv = tryDelimiter('\t')
+    const tsv = normalizeRows(
+      rawLines.map((line) => line.split('\t').map((c) => c.trim())),
+      '\t'
+    )
     if (tsv) return tsv
   }
-  const commaCount = rawLines.filter((l) => l.includes(',')).length
-  if (commaCount >= 2) {
-    return tryDelimiter(',')
+
+  const mdTable = parseMarkdownPipeTable(normalizedText)
+  if (mdTable) return mdTable
+
+  if (normalizedText.includes(',')) {
+    const csvRows = parseCsvWholeText(normalizedText)
+    if (csvRows) {
+      return normalizeRows(csvRows, ',')
+    }
   }
   return null
 }
@@ -234,12 +329,16 @@ export function tabularToLatex(text: string, options: TabularOptions = {}): stri
   }
 
   const colSpec = isNumericCol
-    .map((num) => (num ? (options.useSiunitx ? 'S' : 'r') : 'l'))
+    .map((num, idx) => {
+      if (num) return options.useSiunitx ? 'S' : parsed.alignments?.[idx] ?? 'r'
+      return parsed.alignments?.[idx] ?? 'l'
+    })
     .join('')
 
   const formatRow = (row: string[], isHeaderRow: boolean): string => {
     const cells = row.map((cell, c) => {
-      const escaped = escapeLatexCell(cell)
+      const normalizedCell = cell.replace(/\s*\n\s*/g, ' ').trim()
+      const escaped = escapeLatexCell(normalizedCell)
       if (isHeaderRow && options.useSiunitx && isNumericCol[c]) {
         return `{${escaped}}`
       }
@@ -334,6 +433,22 @@ export function isMarkdownPaste(text: string): boolean {
   return patterns.some((re) => re.test(trimmed))
 }
 
+function convertInlineItalic(text: string): string {
+  return text.replace(/(^|[\s(\u0000{])\*((?:[^*\n]|\\\*)+?)\*(?=[\s).,;:!?\u0000}]|$)/g, '$1\\textit{$2}')
+}
+
+function convertInlineEmphasis(text: string): string {
+  let out = text
+  out = out.replace(/\*\*((?:[^*\n]|\*(?!\*))+?)\*\*/g, (_m, inner: string) => `\\textbf{${convertInlineItalic(inner)}}`)
+  out = out.replace(/(?<![\w/])__((?:[^_\n]|_(?!_))+)__(?![\w/])/g, (_m, inner: string) => `\\textbf{${convertInlineItalic(inner)}}`)
+  out = convertInlineItalic(out)
+  return out
+}
+
+function escapeMarkdownProse(text: string): string {
+  return text.replace(/([_%#&])/g, '\\$1')
+}
+
 function convertInlineMarkdown(line: string): string {
   const placeholders: string[] = []
   const stash = (value: string): string => {
@@ -347,29 +462,69 @@ function convertInlineMarkdown(line: string): string {
     return stash(`\\texttt{${escapeLatexCell(code)}}`)
   })
 
-  // 2. Protect backslash-escaped Markdown punctuation (e.g. \[ \], \*, \_) before links/emphasis
-  out = out.replace(/\\([\\[\]*_`])/g, (_m, ch: string) => stash(ch))
+  // 2. Protect math spans ($...$, $$...$$, \(...\), \[...\]) so math subscripts/symbols are untouched
+  out = out.replace(
+    /\$\$[^$\n]+?\$\$|(?<!\\)\$(?!\s)[^$\n]+?(?<!\s)(?<!\\)\$|\\\([^)\n]+\\\)|\\\[[^\]\n]+\\\]/g,
+    (math) => stash(math)
+  )
 
-  // 3. Protect [text](url) links before bold/italic so underscores in URLs stay untouched
+  // 3. Protect backslash-escaped Markdown/LaTeX punctuation before links/emphasis
+  out = out.replace(/\\([\\[\]*_`%#&$])/g, (_m, ch: string) => {
+    if (ch === '\\') return stash('\\textbackslash{}')
+    if (ch === '_' || ch === '%' || ch === '#' || ch === '&' || ch === '$') return stash(`\\${ch}`)
+    return stash(ch)
+  })
+
+  // 4. Protect [text](url) links before bold/italic so underscores/ampersands in URLs stay untouched
   out = out.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label: string, url: string) => {
-    const formattedLabel = convertInlineEmphasis(label)
+    const formattedLabel = escapeMarkdownProse(convertInlineEmphasis(label))
     return stash(`\\href{${url}}{${formattedLabel}}`)
   })
 
-  // 4. Bold & italic on remaining prose
-  out = convertInlineEmphasis(out)
+  // 5. Bold & italic on remaining prose, then escape _, %, #, &
+  out = escapeMarkdownProse(convertInlineEmphasis(out))
 
-  // 5. Restore all stashed placeholders
-  out = out.replace(/\u0000MD(\d+)\u0000/g, (_m, idx: string) => placeholders[Number(idx)] ?? '')
+  // 6. Restore all stashed placeholders (resolving nested placeholders inside link labels)
+  let passes = 0
+  while (/\u0000MD\d+\u0000/.test(out) && passes < 8) {
+    out = out.replace(/\u0000MD(\d+)\u0000/g, (_m, idx: string) => placeholders[Number(idx)] ?? '')
+    passes += 1
+  }
   return out
 }
 
-function convertInlineEmphasis(text: string): string {
-  let out = text
-  out = out.replace(/\*\*([^*\n]+)\*\*/g, '\\textbf{$1}')
-  out = out.replace(/__([^_\n]+)__/g, '\\textbf{$1}')
-  out = out.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, '$1\\textit{$2}')
-  return out
+function splitTrailingOpenFence(text: string): { prefix: string; fenceLen: number } | null {
+  let i = 0
+  while (i < text.length) {
+    if (text[i] === '\\' && i + 1 < text.length) {
+      i += 2
+      continue
+    }
+    if (text[i] !== '`') {
+      i += 1
+      continue
+    }
+    let runLen = 0
+    while (i + runLen < text.length && text[i + runLen] === '`') runLen += 1
+    if (runLen >= 3) {
+      // Check if closed on the same line
+      const rest = text.slice(i + runLen)
+      const closeIdx = rest.search(new RegExp(`\`{${runLen},}`))
+      if (closeIdx === -1) {
+        return { prefix: text.slice(0, i).trimEnd(), fenceLen: runLen }
+      }
+      i += runLen + closeIdx + runLen
+    } else {
+      const rest = text.slice(i + runLen)
+      const closeIdx = rest.indexOf('`'.repeat(runLen))
+      if (closeIdx === -1) {
+        i += runLen
+      } else {
+        i += runLen + closeIdx + runLen
+      }
+    }
+  }
+  return null
 }
 
 /** Converts common Markdown (headings, bold, italic, code, links, lists, quotes) to LaTeX. */
@@ -436,7 +591,15 @@ export function markdownToLatex(text: string): string {
         out.push('\\begin{itemize}')
         listMode = 'itemize'
       }
-      out.push(`  \\item ${convertInlineMarkdown(ul[1])}`)
+      const fence = splitTrailingOpenFence(ul[1])
+      if (fence) {
+        out.push(fence.prefix ? `  \\item ${convertInlineMarkdown(fence.prefix)}` : '  \\item')
+        openFenceLen = fence.fenceLen
+        inCodeBlock = true
+        out.push('\\begin{verbatim}')
+      } else {
+        out.push(`  \\item ${convertInlineMarkdown(ul[1])}`)
+      }
       continue
     }
 
@@ -448,7 +611,15 @@ export function markdownToLatex(text: string): string {
         out.push('\\begin{enumerate}')
         listMode = 'enumerate'
       }
-      out.push(`  \\item ${convertInlineMarkdown(ol[1])}`)
+      const fence = splitTrailingOpenFence(ol[1])
+      if (fence) {
+        out.push(fence.prefix ? `  \\item ${convertInlineMarkdown(fence.prefix)}` : '  \\item')
+        openFenceLen = fence.fenceLen
+        inCodeBlock = true
+        out.push('\\begin{verbatim}')
+      } else {
+        out.push(`  \\item ${convertInlineMarkdown(ol[1])}`)
+      }
       continue
     }
 
@@ -472,7 +643,15 @@ export function markdownToLatex(text: string): string {
 
     closeList()
     closeQuote()
-    out.push(convertInlineMarkdown(rawLine))
+    const fence = splitTrailingOpenFence(rawLine)
+    if (fence) {
+      if (fence.prefix) out.push(convertInlineMarkdown(fence.prefix))
+      openFenceLen = fence.fenceLen
+      inCodeBlock = true
+      out.push('\\begin{verbatim}')
+    } else {
+      out.push(convertInlineMarkdown(rawLine))
+    }
   }
 
   if (inCodeBlock) out.push('\\end{verbatim}')

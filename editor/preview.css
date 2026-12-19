@@ -23,9 +23,26 @@
 }
 
 @container (max-width: 430px) {
-  .lt-pdf-header .lt-pdf-words,
+  .lt-pdf-header .lt-words,
   .lt-pdf-header .lt-pdf-mode-btn span {
     display: none;
+  }
+}
+
+.lt-pdf-more-btn {
+  display: none;
+}
+
+@container (max-width: 380px) {
+  .lt-pdf-header {
+    gap: 3px;
+    padding: 4px 6px;
+  }
+  .lt-pdf-header .lt-pdf-secondary {
+    display: none;
+  }
+  .lt-pdf-header .lt-pdf-more-btn {
+    display: inline-flex;
   }
 }
 
@@ -182,6 +199,14 @@
   transition: opacity 0.2s ease, filter 0.2s ease;
 }
 
+.lt-pdf-viewer .pages.lt-pdf-two-up {
+  display: grid;
+  grid-template-columns: repeat(2, auto);
+  justify-content: center;
+  align-items: start;
+  gap: 10px 12px;
+}
+
 .lt-pdf-viewer .page {
   position: relative;
   background: #ffffff;
@@ -235,7 +260,7 @@
   left: 50%;
   bottom: 14px;
   transform: translateX(-50%);
-  z-index: 20;
+  z-index: var(--lt-z-popover, 80);
   padding: 6px 12px;
   max-width: calc(100% - 24px);
   text-align: center;
@@ -249,7 +274,7 @@
 /* ---- Outline Popover */
 .lt-popover {
   position: absolute;
-  z-index: 22;
+  z-index: var(--lt-z-popover, 80);
   top: 34px;
   right: 8px;
   width: min(360px, calc(100% - 16px));

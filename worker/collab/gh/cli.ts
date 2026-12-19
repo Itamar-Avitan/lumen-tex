@@ -21,7 +21,7 @@ const GH_ENDPOINT_RES: RegExp[] = [
   new RegExp(`^repos/${GH_OWNER}/${GH_REPO}/pulls/\\d+/(?:comments|reviews|files)(?:\\?.*)?$`),
   new RegExp(`^repos/${GH_OWNER}/${GH_REPO}/pulls/\\d+/comments/\\d+/replies$`),
   new RegExp(`^repos/${GH_OWNER}/${GH_REPO}/issues/\\d+/comments(?:\\?.*)?$`),
-  new RegExp(`^repos/${GH_OWNER}/${GH_REPO}/contents/[A-Za-z0-9._/%-]+\\?ref=[0-9a-f]{40}$`)
+  new RegExp(`^repos/${GH_OWNER}/${GH_REPO}/contents/[A-Za-z0-9._/%~()'!*\\-]+\\?ref=[0-9a-f]{40}$`)
 ]
 
 export function validateGhHostname(host: unknown): string {
@@ -150,12 +150,32 @@ export interface GhRateLimitInfo {
   retryUntil?: number
 }
 
+const MAX_GH_CACHE_ENTRIES = 256
 const rateLimits = new Map<string, GhRateLimitInfo>()
 const authCache = new Map<string, { at: number; authed: boolean; login: string | null }>()
 const AUTH_TTL_MS = 10 * 60 * 1000
 
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const val = map.get(key)
+  if (val !== undefined) {
+    map.delete(key)
+    map.set(key, val)
+  }
+  return val
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, val: V, max = MAX_GH_CACHE_ENTRIES): void {
+  if (map.has(key)) map.delete(key)
+  map.set(key, val)
+  while (map.size > max) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
 export function getGhRateLimit(runner: 'local' | 'remote', host: string): GhRateLimitInfo | null {
-  return rateLimits.get(`${runner}:${host}`) ?? null
+  return lruGet(rateLimits, `${runner}:${host}`) ?? null
 }
 
 export function invalidateGhAuthCache(host?: string): void {
@@ -193,7 +213,7 @@ export async function resolveGhRunner({
 
   if (localGh) {
     const cacheKey = `local:${safeHost}:${localGh}`
-    const cached = !forceRefresh ? authCache.get(cacheKey) : undefined
+    const cached = !forceRefresh ? lruGet(authCache, cacheKey) : undefined
     if (cached && Date.now() - cached.at < AUTH_TTL_MS) {
       return { runner: 'local', ghFound: true, authed: cached.authed, login: cached.login, ghPath: localGh }
     }
@@ -212,10 +232,10 @@ export async function resolveGhRunner({
           // ignore
         }
       }
-      authCache.set(cacheKey, { at: Date.now(), authed: true, login })
+      lruSet(authCache, cacheKey, { at: Date.now(), authed: true, login })
       return { runner: 'local', ghFound: true, authed: true, login, ghPath: localGh }
     }
-    authCache.set(cacheKey, { at: Date.now(), authed: false, login: null })
+    lruSet(authCache, cacheKey, { at: Date.now(), authed: false, login: null })
     // If local gh exists but is not authed, check remote fallback if SSH workspace has gh
     if (!(backend?.kind === 'ssh' && probeGhPath && backend.ghExec)) {
       return { runner: 'local', ghFound: true, authed: false, login: null, ghPath: localGh }
@@ -224,7 +244,7 @@ export async function resolveGhRunner({
 
   if (backend?.kind === 'ssh' && probeGhPath && backend.ghExec) {
     const cacheKey = `remote:${safeHost}`
-    const cached = !forceRefresh ? authCache.get(cacheKey) : undefined
+    const cached = !forceRefresh ? lruGet(authCache, cacheKey) : undefined
     if (cached && Date.now() - cached.at < AUTH_TTL_MS) {
       return { runner: 'remote', ghFound: true, authed: cached.authed, login: cached.login, ghPath: probeGhPath }
     }
@@ -242,10 +262,10 @@ export async function resolveGhRunner({
           // ignore
         }
       }
-      authCache.set(cacheKey, { at: Date.now(), authed: true, login })
+      lruSet(authCache, cacheKey, { at: Date.now(), authed: true, login })
       return { runner: 'remote', ghFound: true, authed: true, login, ghPath: probeGhPath }
     }
-    authCache.set(cacheKey, { at: Date.now(), authed: false, login: null })
+    lruSet(authCache, cacheKey, { at: Date.now(), authed: false, login: null })
     return { runner: 'remote', ghFound: true, authed: false, login: null, ghPath: probeGhPath }
   }
 
@@ -340,7 +360,7 @@ function updateRateLimitFromHeaders(
       resetAt: typeof resetAt === 'number' && Number.isFinite(resetAt) ? resetAt : Date.now() + 60_000,
       ...(retryAfterSec ? { retryUntil: Date.now() + retryAfterSec * 1000 } : {})
     }
-    rateLimits.set(`${runner}:${host}`, rateLimit)
+    lruSet(rateLimits, `${runner}:${host}`, rateLimit)
   }
   return { rateLimit, retryAfterSec }
 }

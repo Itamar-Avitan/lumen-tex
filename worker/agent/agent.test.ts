@@ -284,3 +284,38 @@ test('parseAgentSuggestionsJson and collectAgentSuggestions parse valid JSON, co
   })
   assert.match(prompt, /\.lumen\/agent-suggestions\/req-abc\.json/)
 })
+
+test('Milestone 1 Agent: signals 0-parsed malformed and empty suggestion files cleanly', async () => {
+  const ws = path.join(tmp, 'agent-zero-parsed')
+  const sugDir = path.join(ws, '.lumen', 'agent-suggestions')
+  await fs.mkdir(sugDir, { recursive: true })
+  await fs.writeFile(path.join(ws, 'main.tex'), 'Hello world\n')
+
+  // Valid JSON array whose items all fail validation (e.g. bad fields / traversal) -> 0 parsed -> ok: false + error + zeroParsedFiles
+  await fs.writeFile(
+    path.join(sugDir, 'invalid_items.json'),
+    JSON.stringify([{ bad: 1 }, { file: '../secret.tex', line: 1, original: 'a', proposed: 'b' }])
+  )
+  // Valid empty array -> 0 parsed -> zeroParsedFiles
+  await fs.writeFile(path.join(sugDir, 'empty.json'), '[]')
+  // Oversized (> 1 MiB) suggestion file -> 0 parsed -> zeroParsedFiles + error + consumed
+  await fs.writeFile(path.join(sugDir, 'oversized.json'), Buffer.alloc(1024 * 1024 + 32, 32))
+
+  const parsedInvalid = await parseAgentSuggestionsJson(
+    JSON.stringify([{ file: 'main.tex', line: -5, original: 'a', proposed: 'b' }])
+  )
+  assert.equal(parsedInvalid.ok, false)
+  assert.equal(parsedInvalid.suggestions.length, 0)
+  assert.ok(parsedInvalid.error)
+
+  const collected = await collectAgentSuggestions({
+    projectDir: ws,
+    transport: new LocalTransport()
+  })
+  assert.equal(collected.suggestions.length, 0)
+  assert.deepEqual(collected.consumedFiles, ['empty.json', 'invalid_items.json', 'oversized.json'])
+  assert.deepEqual(collected.zeroParsedFiles, ['empty.json', 'invalid_items.json', 'oversized.json'])
+  assert.equal(collected.errors.length, 2)
+  assert.equal(collected.errors[0].file, 'invalid_items.json')
+  assert.equal(collected.errors[1].file, 'oversized.json')
+})

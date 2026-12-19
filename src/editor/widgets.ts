@@ -18,6 +18,7 @@ abstract class RevealWidget extends WidgetType {
   }
   protected mark(el: HTMLElement): HTMLElement {
     el.dataset.rtReveal = String(this.reveal)
+    el.setAttribute('spellcheck', 'false')
     return el
   }
   override ignoreEvent(event: Event): boolean {
@@ -54,6 +55,7 @@ export class MathWidget extends RevealWidget {
     this.paint(el)
     if (this.placement === 'preview') {
       el.setAttribute('aria-hidden', 'true')
+      el.setAttribute('spellcheck', 'false')
       return el
     }
     return this.mark(el)
@@ -325,13 +327,25 @@ export class PictureWidget extends RevealWidget {
   }
 
   override eq(other: PictureWidget): boolean {
-    return other.placement === this.placement && other.reveal === this.reveal && other.identity === this.identity && other.lineStarts.join() === this.lineStarts.join()
+    if (
+      other.placement !== this.placement ||
+      other.reveal !== this.reveal ||
+      other.identity !== this.identity ||
+      other.lineStarts.length !== this.lineStarts.length
+    ) {
+      return false
+    }
+    for (let i = 0; i < this.lineStarts.length; i++) {
+      if (other.lineStarts[i] !== this.lineStarts[i]) return false
+    }
+    return true
   }
 
   override toDOM(editor: EditorView): HTMLElement {
     const inline = this.placement === 'inline'
     const el = document.createElement(inline ? 'span' : 'div')
     el.className = `cm-rt-picture cm-rt-picture-${this.placement}`
+    el.setAttribute('spellcheck', 'false')
     const v = this.view
     const picture = v.state === 'drawn' ? v.picture : v.state === 'pending' || v.state === 'failed' ? v.previous : null
     if (picture && this.placement !== 'status') {

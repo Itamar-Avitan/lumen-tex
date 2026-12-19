@@ -17,6 +17,7 @@ import { Decoration, type DecorationSet, EditorView, hoverTooltip, keymap, showT
 import { type DocTerms, fill } from '../i18n/index'
 import type { Construct, EnvConstruct, FormatConstruct, HeadingConstruct, RefConstruct } from '../latex/scan'
 import { plainText, todayText } from '../latex/scan'
+import { isMacPlatform } from '../shortcuts'
 import { type Analysis, analysisField } from './analysis'
 import { renderFragment } from './fragment'
 import { imageLoader, refreshImages } from './image-loader'
@@ -50,33 +51,42 @@ import {
  */
 
 const hide = Decoration.replace({})
-const markup = Decoration.mark({ class: 'cm-rt-markup' })
-const mathSource = Decoration.mark({ class: 'cm-rt-math-source' })
+const markup = Decoration.mark({ class: 'cm-rt-markup', attributes: { spellcheck: 'false' } })
+const mathSource = Decoration.mark({ class: 'cm-rt-math-source', attributes: { spellcheck: 'false' } })
 const comment = Decoration.mark({ class: 'cm-rt-comment' })
-const monoMark = Decoration.mark({ class: 'cm-rt-mono' })
-const preambleLine = Decoration.line({ class: 'cm-rt-preamble' })
-const codeLine = Decoration.line({ class: 'cm-rt-code-line' })
-const pictureSource = Decoration.mark({ class: 'cm-rt-picture-source' })
+const monoMark = Decoration.mark({ class: 'cm-rt-mono', attributes: { spellcheck: 'false' } })
+const preambleLine = Decoration.line({ class: 'cm-rt-preamble', attributes: { spellcheck: 'false' } })
+const codeLine = Decoration.line({ class: 'cm-rt-code-line', attributes: { spellcheck: 'false' } })
+const pictureSource = Decoration.mark({ class: 'cm-rt-picture-source', attributes: { spellcheck: 'false' } })
 const foldedLine = Decoration.line({ class: 'cm-rt-folded' })
 const captionLine = Decoration.line({ class: 'cm-rt-caption-line' })
-const quietSource = Decoration.mark({ class: 'cm-rt-quiet' })
+const quietSource = Decoration.mark({ class: 'cm-rt-quiet', attributes: { spellcheck: 'false' } })
 const boundaryLine = Decoration.line({ class: 'cm-rt-boundary-line' })
 const indentLines = Array.from({ length: 8 }, (_, depth) =>
   Decoration.line({ class: `cm-rt-indent cm-rt-indent-${depth}` })
 )
+export const MAX_FORMAT_MARKS = 256
 const formatMarks = new Map<string, Decoration>()
 const formatMark = (style: string, color?: string) => {
   const key = `${style}|${color ?? ''}`
   let mark = formatMarks.get(key)
-  if (!mark) {
-    mark = Decoration.mark({
-      class: `cm-rt-${style}`,
-      attributes: color ? { style: `color: ${color}` } : undefined
-    })
+  if (mark) {
+    formatMarks.delete(key)
     formatMarks.set(key, mark)
+    return mark
+  }
+  mark = Decoration.mark({
+    class: `cm-rt-${style}`,
+    attributes: color ? { style: `color: ${color}` } : undefined
+  })
+  formatMarks.set(key, mark)
+  if (formatMarks.size > MAX_FORMAT_MARKS) {
+    const oldest = formatMarks.keys().next().value
+    if (oldest !== undefined) formatMarks.delete(oldest)
   }
   return mark
 }
+export const formatMarksSizeForTest = () => formatMarks.size
 
 const SAFE_URL = /^(https?:|mailto:)/i
 
@@ -268,9 +278,40 @@ function revealFor(state: EditorState): Reveal {
   }
 }
 
+interface RevealProbe {
+  from: number
+  to: number
+  mode: 'inside' | 'within' | 'forced'
+  active: boolean
+}
+
+interface DecoChunk {
+  spanFrom: number
+  spanTo: number
+  firstLine: number
+  lastLine: number
+  preamble: boolean
+  constructIndices: number[]
+  commentIndices: number[]
+  probes: RevealProbe[]
+}
+
 interface Built {
   decorations: DecorationSet
   atomic: DecorationSet
+  chunks: DecoChunk[]
+  composing: boolean
+  pendingReconcile: boolean
+}
+
+export const setComposing = StateEffect.define<boolean>()
+
+const visualStats = { fullBuilds: 0, incrementalUpdates: 0, skippedUpdates: 0 }
+export const visualStatsForTest = () => ({ ...visualStats })
+export const resetVisualStatsForTest = () => {
+  visualStats.fullBuilds = 0
+  visualStats.incrementalUpdates = 0
+  visualStats.skippedUpdates = 0
 }
 
 class Sink {
@@ -286,39 +327,64 @@ class Sink {
   }
 }
 
-function buildDecorations(state: EditorState): Built {
-  const a = state.field(analysisField)
-  const s = a.scan
-  const doc = state.doc
-  const sink = new Sink()
-  const reveal = revealFor(state)
-  const bodyStart = s.documentStart ?? 0
-
-  if (s.documentStart !== null && s.documentStart > 0) {
-    const lastLine = doc.lineAt(s.documentStart).number - 1
-    if (lastLine >= 1) {
-      const end = doc.line(lastLine).to
-      if (reveal.within(0, end)) {
-        for (let n = 1; n <= lastLine; n++) sink.add(preambleLine.range(doc.line(n).from))
-      } else {
-        const preamble = doc.sliceString(0, end)
-        const widget = new PreambleWidget(preambleSummary(preamble, a), lastLine)
-        sink.add(Decoration.replace({ widget, block: true }).range(0, end))
-      }
+function recordingReveal(base: Reveal, probes: RevealProbe[]): Reveal {
+  return {
+    inside(from, to) {
+      const active = base.inside(from, to)
+      probes.push({ from, to, mode: 'inside', active })
+      return active
+    },
+    within(from, to) {
+      const active = base.within(from, to)
+      probes.push({ from, to, mode: 'within', active })
+      return active
+    },
+    forced(from, to) {
+      const active = base.forced(from, to)
+      probes.push({ from, to, mode: 'forced', active })
+      return active
     }
   }
+}
 
+function probeChanged(probes: readonly RevealProbe[], reveal: Reveal): boolean {
+  for (let i = 0; i < probes.length; i++) {
+    const p = probes[i]
+    const active =
+      p.mode === 'inside'
+        ? reveal.inside(p.from, p.to)
+        : p.mode === 'within'
+          ? reveal.within(p.from, p.to)
+          : reveal.forced(p.from, p.to)
+    if (active !== p.active) return true
+  }
+  return false
+}
+
+function decorateLineRegions(
+  a: Analysis,
+  doc: Text,
+  bodyStart: number,
+  minLine: number,
+  maxLine: number,
+  sink: Sink
+): void {
+  const s = a.scan
   if (s.lists.length > 0) {
     const depthByLine = new Map<number, number>()
     const raise = (line: number, depth: number) => {
+      if (line < minLine || line > maxLine) return
       if (depth > (depthByLine.get(line) ?? 0)) depthByLine.set(line, depth)
     }
     for (const list of s.lists) {
       const first = doc.lineAt(list.from).number
       const last = doc.lineAt(Math.min(list.to, doc.length)).number
+      if (last < minLine || first > maxLine) continue
       raise(first, list.depth - 1)
       raise(last, list.depth - 1)
-      for (let n = first + 1; n < last; n++) raise(n, list.depth)
+      const lo = Math.max(first + 1, minLine)
+      const hi = Math.min(last - 1, maxLine)
+      for (let n = lo; n <= hi; n++) raise(n, list.depth)
     }
     for (const [line, depth] of depthByLine) {
       if (depth > 0) sink.add(indentLines[Math.min(depth, indentLines.length - 1)].range(doc.line(line).from))
@@ -329,25 +395,243 @@ function buildDecorations(state: EditorState): Built {
     if (block.from < bodyStart) continue
     const first = doc.lineAt(block.from).number
     const last = doc.lineAt(Math.min(block.to, doc.length)).number
+    if (last < minLine || first > maxLine) continue
     const line = Decoration.line({ class: `cm-rt-block cm-rt-block-${block.style}` })
-    for (let n = first; n <= last; n++) sink.add(line.range(doc.line(n).from))
+    const lo = Math.max(first, minLine)
+    const hi = Math.min(last, maxLine)
+    for (let n = lo; n <= hi; n++) sink.add(line.range(doc.line(n).from))
   }
+}
 
-  const blockNames = new Set(s.blocks.map((b) => b.name))
+function decorateBodyChunk(
+  chunk: DecoChunk,
+  a: Analysis,
+  state: EditorState,
+  reveal: Reveal,
+  sink: Sink,
+  blockNames: ReadonlySet<string>
+): RevealProbe[] {
+  const s = a.scan
+  const doc = state.doc
+  const bodyStart = s.documentStart ?? 0
+  const probes: RevealProbe[] = []
+  const trackedReveal = recordingReveal(reveal, probes)
+
+  decorateLineRegions(a, doc, bodyStart, chunk.firstLine, chunk.lastLine, sink)
+
   const foldables: Foldable[] = []
   let hiddenUntil = -1
-  for (const c of s.constructs) {
-    if (c.kind === 'comment') {
-      if (c.to > c.from && c.from >= hiddenUntil) sink.add(comment.range(c.from, c.to))
-      continue
+  let cIdx = 0
+  let cmIdx = 0
+  const constructs = s.constructs
+
+  // Interleave constructs and comments in document order
+  while (cIdx < chunk.constructIndices.length || cmIdx < chunk.commentIndices.length) {
+    const nextConstructIdx = cIdx < chunk.constructIndices.length ? chunk.constructIndices[cIdx] : Infinity
+    const nextCommentIdx = cmIdx < chunk.commentIndices.length ? chunk.commentIndices[cmIdx] : Infinity
+    if (nextCommentIdx < nextConstructIdx) {
+      const c = constructs[nextCommentIdx]
+      if (c.kind === 'comment' && c.to > c.from && c.from >= hiddenUntil) {
+        sink.add(comment.range(c.from, c.to))
+      }
+      cmIdx++
+    } else {
+      const c = constructs[nextConstructIdx]
+      cIdx++
+      if (c.kind === 'comment' || c.from < bodyStart || c.from < hiddenUntil) continue
+      const covered = decorate(c, a, state, trackedReveal, sink, foldables, blockNames)
+      if (covered > hiddenUntil) hiddenUntil = covered
     }
-    if (c.from < bodyStart || c.from < hiddenUntil) continue
-    const covered = decorate(c, a, state, reveal, sink, foldables, blockNames)
-    if (covered > hiddenUntil) hiddenUntil = covered
   }
 
-  foldLines(foldables, doc, reveal, sink)
-  return { decorations: Decoration.set(sink.ranges, true), atomic: Decoration.set(sink.atomic, true) }
+  foldLines(foldables, doc, trackedReveal, sink)
+  return probes
+}
+
+function buildDecorations(state: EditorState, composing = false, pendingReconcile = false, recordStats = true): Built {
+  if (recordStats) visualStats.fullBuilds++
+  const a = state.field(analysisField)
+  const s = a.scan
+  const doc = state.doc
+  const sink = new Sink()
+  const reveal = revealFor(state)
+  const bodyStart = s.documentStart ?? 0
+  const chunks: DecoChunk[] = []
+
+  let bodyMinLine = 1
+  if (s.documentStart !== null && s.documentStart > 0) {
+    const lastLine = doc.lineAt(s.documentStart).number - 1
+    if (lastLine >= 1) {
+      const end = doc.line(lastLine).to
+      const probes: RevealProbe[] = []
+      const tracked = recordingReveal(reveal, probes)
+      if (tracked.within(0, end)) {
+        for (let n = 1; n <= lastLine; n++) sink.add(preambleLine.range(doc.line(n).from))
+      } else {
+        const preamble = doc.sliceString(0, end)
+        const widget = new PreambleWidget(preambleSummary(preamble, a), lastLine)
+        sink.add(Decoration.replace({ widget, block: true }).range(0, end))
+      }
+      chunks.push({
+        spanFrom: 0,
+        spanTo: end,
+        firstLine: 1,
+        lastLine,
+        preamble: true,
+        constructIndices: [],
+        commentIndices: [],
+        probes
+      })
+      bodyMinLine = lastLine + 1
+    }
+  }
+
+  // Group body constructs into line-disjoint chunks so selection changes only update affected chunks
+  const bodyChunks: DecoChunk[] = []
+  for (let i = 0; i < s.constructs.length; i++) {
+    const c = s.constructs[i]
+    if (c.kind === 'comment' || c.from < bodyStart) continue
+    const firstLine = doc.lineAt(c.from).number
+    const lastLine = doc.lineAt(Math.min(c.to, doc.length)).number
+    const prev = bodyChunks[bodyChunks.length - 1]
+    if (prev && firstLine <= prev.lastLine) {
+      prev.constructIndices.push(i)
+      if (lastLine > prev.lastLine) {
+        prev.lastLine = lastLine
+        prev.spanTo = doc.line(lastLine).to
+      }
+    } else {
+      bodyChunks.push({
+        spanFrom: doc.line(firstLine).from,
+        spanTo: doc.line(lastLine).to,
+        firstLine,
+        lastLine,
+        preamble: false,
+        constructIndices: [i],
+        commentIndices: [],
+        probes: []
+      })
+    }
+  }
+
+  // Assign comments to overlapping chunks (or emit outside chunks directly)
+  let chunkPtr = 0
+  const unchunkedCommentLines: number[] = []
+  const unchunkedComments: Construct[] = []
+  for (let i = 0; i < s.constructs.length; i++) {
+    const c = s.constructs[i]
+    if (c.kind !== 'comment') continue
+    while (chunkPtr < bodyChunks.length && bodyChunks[chunkPtr].spanTo < c.from) {
+      chunkPtr++
+    }
+    const target = chunkPtr < bodyChunks.length ? bodyChunks[chunkPtr] : null
+    if (target && c.from >= target.spanFrom && c.to <= target.spanTo) {
+      target.commentIndices.push(i)
+    } else {
+      unchunkedComments.push(c)
+      unchunkedCommentLines.push(i)
+    }
+  }
+  void unchunkedCommentLines
+
+  // Emit line regions outside bodyChunks once, plus unchunked comments
+  const blockNames = new Set(s.blocks.map((b) => b.name))
+  let cursorLine = bodyMinLine
+  for (const chunk of bodyChunks) {
+    if (cursorLine < chunk.firstLine) {
+      decorateLineRegions(a, doc, bodyStart, cursorLine, chunk.firstLine - 1, sink)
+    }
+    chunk.probes = decorateBodyChunk(chunk, a, state, reveal, sink, blockNames)
+    chunks.push(chunk)
+    cursorLine = chunk.lastLine + 1
+  }
+  if (cursorLine <= doc.lines) {
+    decorateLineRegions(a, doc, bodyStart, cursorLine, doc.lines, sink)
+  }
+  for (const c of unchunkedComments) {
+    if (c.to > c.from) sink.add(comment.range(c.from, c.to))
+  }
+
+  return {
+    decorations: Decoration.set(sink.ranges, true),
+    atomic: Decoration.set(sink.atomic, true),
+    chunks,
+    composing,
+    pendingReconcile
+  }
+}
+
+function updateSelectionDecorations(value: Built, state: EditorState): Built {
+  const reveal = revealFor(state)
+  const dirtyIndices: number[] = []
+  for (let i = 0; i < value.chunks.length; i++) {
+    if (probeChanged(value.chunks[i].probes, reveal)) {
+      dirtyIndices.push(i)
+    }
+  }
+  if (dirtyIndices.length === 0) {
+    visualStats.skippedUpdates++
+    return value
+  }
+  if (dirtyIndices.length > Math.max(8, value.chunks.length >> 1)) {
+    return buildDecorations(state, value.composing, value.pendingReconcile)
+  }
+
+  visualStats.incrementalUpdates++
+  const a = state.field(analysisField)
+  const s = a.scan
+  const doc = state.doc
+  const blockNames = new Set(s.blocks.map((b) => b.name))
+  const nextChunks = value.chunks.slice()
+  let decorations = value.decorations
+  let atomic = value.atomic
+
+  for (const idx of dirtyIndices) {
+    const oldChunk = value.chunks[idx]
+    const sink = new Sink()
+    let nextProbes: RevealProbe[]
+    if (oldChunk.preamble) {
+      const probes: RevealProbe[] = []
+      const tracked = recordingReveal(reveal, probes)
+      if (tracked.within(0, oldChunk.spanTo)) {
+        for (let n = 1; n <= oldChunk.lastLine; n++) sink.add(preambleLine.range(doc.line(n).from))
+      } else {
+        const preamble = doc.sliceString(0, oldChunk.spanTo)
+        const widget = new PreambleWidget(preambleSummary(preamble, a), oldChunk.lastLine)
+        sink.add(Decoration.replace({ widget, block: true }).range(0, oldChunk.spanTo))
+      }
+      nextProbes = probes
+    } else {
+      nextProbes = decorateBodyChunk(oldChunk, a, state, reveal, sink, blockNames)
+    }
+    nextChunks[idx] = { ...oldChunk, probes: nextProbes }
+
+    const spanFrom = oldChunk.spanFrom
+    const spanTo = oldChunk.spanTo
+    const outsideChunk = (from: number, to: number) => from < spanFrom || to > spanTo
+    decorations = decorations.update({
+      filterFrom: spanFrom,
+      filterTo: spanTo,
+      filter: outsideChunk,
+      add: sink.ranges,
+      sort: true
+    })
+    atomic = atomic.update({
+      filterFrom: spanFrom,
+      filterTo: spanTo,
+      filter: outsideChunk,
+      add: sink.atomic,
+      sort: true
+    })
+  }
+
+  return {
+    decorations,
+    atomic,
+    chunks: nextChunks,
+    composing: value.composing,
+    pendingReconcile: value.pendingReconcile
+  }
 }
 
 function foldLines(foldables: Foldable[], doc: Text, reveal: Reveal, sink: Sink): void {
@@ -623,7 +907,8 @@ function decorateFormat(c: FormatConstruct, state: EditorState, reveal: Reveal, 
   }
   if (c.argTo > c.argFrom) sink.add(formatMark(c.style, c.color).range(c.argFrom, c.argTo))
   if (c.style === 'link' && c.url && SAFE_URL.test(c.url) && c.argTo > c.argFrom) {
-    sink.add(Decoration.mark({ attributes: { 'data-rt-url': c.url, title: `${c.url} — ⌘-click to open` } }).range(c.argFrom, c.argTo))
+    const modClick = isMacPlatform() ? '⌘-click' : 'Ctrl-click'
+    sink.add(Decoration.mark({ attributes: { 'data-rt-url': c.url, title: `${c.url} — ${modClick} to open` } }).range(c.argFrom, c.argTo))
   }
   const open = c.style === 'caption' && c.prefix ? new TextWidget(`${c.prefix}:`, 'cm-rt-caption-label', c.argFrom - c.from) : undefined
   sink.replace(Decoration.replace({ widget: open }), c.from, c.argFrom)
@@ -688,22 +973,63 @@ function decorateEnvironment(
 }
 
 const visualField = StateField.define<Built>({
-  create: buildDecorations,
-  update: (value, tr) =>
-    tr.docChanged ||
-    tr.selection ||
-    tr.effects.some((e) => e.is(setFocus) || e.is(revealLine) || e.is(refreshImages) || e.is(refreshPictures)) ||
-    tr.startState.facet(boundaryMarkers) !== tr.state.facet(boundaryMarkers)
-      ? buildDecorations(tr.state)
-      : value,
+  create: (state) => buildDecorations(state),
+  update: (value, tr) => {
+    let composing = value.composing
+    let composingChanged = false
+    for (const e of tr.effects) {
+      if (e.is(setComposing) && e.value !== composing) {
+        composing = e.value
+        composingChanged = true
+      }
+    }
+
+    const forceRebuild =
+      tr.effects.some((e) => e.is(setFocus) || e.is(revealLine) || e.is(refreshImages) || e.is(refreshPictures)) ||
+      tr.startState.facet(boundaryMarkers) !== tr.state.facet(boundaryMarkers)
+
+    if (composing) {
+      if (forceRebuild && !tr.docChanged) {
+        return { ...value, composing: true, pendingReconcile: true }
+      }
+      if (tr.docChanged) {
+        return {
+          ...value,
+          decorations: value.decorations.map(tr.changes),
+          atomic: value.atomic.map(tr.changes),
+          composing: true,
+          pendingReconcile: true
+        }
+      }
+      if (tr.selection || composingChanged) {
+        return { ...value, composing: true, pendingReconcile: value.pendingReconcile || Boolean(tr.selection) }
+      }
+      return value
+    }
+
+    if (composingChanged && !composing) {
+      if (value.pendingReconcile || tr.docChanged || tr.selection || forceRebuild) {
+        return buildDecorations(tr.state, false, false)
+      }
+      return { ...value, composing: false, pendingReconcile: false }
+    }
+
+    if (tr.docChanged || forceRebuild) {
+      return buildDecorations(tr.state, false, false)
+    }
+    if (tr.selection) {
+      return updateSelectionDecorations(value, tr.state)
+    }
+    return value
+  },
   provide: (field) => [
     EditorView.decorations.from(field, (built) => built.decorations),
     EditorView.atomicRanges.of((view) => view.state.field(field).atomic)
   ]
 })
 
-export const visualDecorationsFor = (state: EditorState) => buildDecorations(state).decorations
-export const atomicRangesFor = (state: EditorState) => buildDecorations(state).atomic
+export const visualDecorationsFor = (state: EditorState) => buildDecorations(state, false, false, false).decorations
+export const atomicRangesFor = (state: EditorState) => buildDecorations(state, false, false, false).atomic
 export const focusedForTest = (focused: boolean) => setFocus.of(focused)
 
 function inPlaceAt(state: EditorState, pos: number, edge: 'start' | 'end'): HeadingConstruct | FormatConstruct | null {
@@ -719,6 +1045,9 @@ function inPlaceAt(state: EditorState, pos: number, edge: 'start' | 'end'): Head
 }
 
 const keepsWhole = (c: HeadingConstruct | FormatConstruct) => c.kind === 'heading' || c.style === 'caption'
+
+const PROTECTED_BEFORE_RE = /^[$}\]\\]$/
+const PROTECTED_AFTER_RE = /^[$\\{}\[]$/
 
 export const backspaceInPlace: StateCommand = ({ state, dispatch }) => {
   const sel = state.selection
@@ -742,6 +1071,8 @@ export const backspaceInPlace: StateCommand = ({ state, dispatch }) => {
   if (keepsWhole(c) || c.from === 0) return true
   const line = state.doc.lineAt(c.from)
   const before = c.from === line.from ? c.from - 1 : line.from + findClusterBreak(line.text, c.from - line.from, false)
+  const prevChar = state.doc.sliceString(before, c.from)
+  if (PROTECTED_BEFORE_RE.test(prevChar)) return true
   dispatch(
     state.update({
       changes: { from: before, to: c.from },
@@ -762,6 +1093,8 @@ export const deleteInPlace: StateCommand = ({ state, dispatch }) => {
   if (keepsWhole(c) || c.to >= state.doc.length) return true
   const line = state.doc.lineAt(c.to)
   const after = c.to === line.to ? c.to + 1 : line.from + findClusterBreak(line.text, c.to - line.from, true)
+  const nextChar = state.doc.sliceString(c.to, after)
+  if (PROTECTED_AFTER_RE.test(nextChar)) return true
   dispatch(state.update({ changes: { from: c.to, to: after }, userEvent: 'delete.forward', scrollIntoView: true }))
   return true
 }
@@ -906,9 +1239,28 @@ const clickHandlers = EditorView.domEventHandlers({
   }
 })
 
+const composingObservers = EditorView.domEventObservers({
+  compositionstart(_event, view) {
+    if (!view.state.field(visualField, false)?.composing) {
+      view.dispatch({ effects: setComposing.of(true) })
+    }
+  },
+  compositionend(_event, view) {
+    if (view.state.field(visualField, false)?.composing) {
+      view.dispatch({ effects: setComposing.of(false) })
+    }
+  },
+  blur(_event, view) {
+    if (!view.composing && view.state.field(visualField, false)?.composing) {
+      view.dispatch({ effects: setComposing.of(false) })
+    }
+  }
+})
+
 export function visualMode(): Extension {
   return [
     visualField,
+    composingObservers,
     Prec.high(
       keymap.of([
         { key: 'Backspace', run: backspaceInPlace },

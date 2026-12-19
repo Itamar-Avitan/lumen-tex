@@ -1,0 +1,65 @@
+% !TEX program = pdflatex
+% SPDX-License-Identifier: CC0-1.0
+% Public Domain (CC0 1.0): you may use, modify, and publish documents based on this template without attribution.
+
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+
+\begin{document}
+
+\title{IEEE Conference Paper Title}
+
+\author{\IEEEauthorblockN{First Author\IEEEauthorrefmark{1} and Second Author\IEEEauthorrefmark{2}}
+\IEEEauthorblockA{\IEEEauthorrefmark{1}Department of Electrical Engineering, Example University\\
+Email: first.author@example.edu}
+\IEEEauthorblockA{\IEEEauthorrefmark{2}Research Lab, Example Institute\\
+Email: second.author@example.org}}
+
+\maketitle
+
+\begin{abstract}
+A concise summary of the problem statement, proposed architecture, and key experimental results.
+\end{abstract}
+
+\begin{IEEEkeywords}
+signal processing, optimization, benchmark evaluation
+\end{IEEEkeywords}
+
+\section{Introduction}
+Introduce the technical problem and summarize the paper's contributions~\cite{shannon1948}.
+
+\section{System Model}
+Formulate the signal model and objective:
+\begin{equation}
+  y = Hx + n, \qquad \hat{x} = \arg\min_{x} \|y - Hx\|_2^2 + \gamma \|x\|_1. \label{eq:model}
+\end{equation}
+The estimator in~\eqref{eq:model} balances fidelity and sparsity.
+
+\section{Experimental Results}
+Table~\ref{tab:ieee} summarizes performance across SNR regimes.
+
+\begin{table}[t]
+  \centering
+  \caption{Reconstruction error across baselines.}
+  \label{tab:ieee}
+  \begin{tabular}{@{}lcc@{}}
+    \toprule
+    Algorithm & NMSE (dB) & Iterations \\
+    \midrule
+    Baseline & $-18.4$ & 120 \\
+    Proposed & $\mathbf{-24.1}$ & \textbf{45} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Conclusion}
+Conclude with main takeaways and directions for future work.
+
+\begin{thebibliography}{9}
+\bibitem{shannon1948}
+C.~E. Shannon, ``A mathematical theory of communication,'' \emph{Bell Syst. Tech. J.}, vol.~27, no.~3, pp.~379--423, Jul. 1948.
+\end{thebibliography}
+
+\end{document}

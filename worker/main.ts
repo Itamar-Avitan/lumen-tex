@@ -21,6 +21,7 @@ import {
   type TexLocation,
   type UploadState
 } from '../src/protocol'
+import { clearBundleExports, exportProjectBundle, readBundleExportChunk } from './bundle-export'
 import { registerAgentHandlers, syncStatusBar } from './agent/register'
 import { collectAgentSuggestions } from './agent/suggestions'
 import { registerBibHandlers } from './bib/resolve'
@@ -65,6 +66,7 @@ const REMOTE_SYNC_MS = 4_000
 const UPLOAD_TTL_MS = 60_000
 const MAX_UPLOAD_PARTS = 4096
 const JUMP_TTL_MS = 60_000
+const MAX_PENDING_JUMPS = 128
 
 const CACHE_ROOT = path.join(
   process.platform === 'win32'
@@ -130,6 +132,7 @@ interface BuildRecord {
   reviewChangeTimer?: ReturnType<typeof setTimeout>
   remoteError?: string | null
   watcher?: FSWatcher
+  extraWatchers?: FSWatcher[]
   upload?: UploadState | null
   uploading?: boolean
   uploadAgain?: boolean
@@ -424,23 +427,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     const { focused, all, settings: transportSettings } = await workspaces()
-    if (input.workspaceId) {
-      const ws = all.find((entry) => entry.id === input.workspaceId)
-      if (ws) {
-        const transport = transportFor(ws, transportSettings)
-        return {
-          projectDir: ws.path,
-          rootDir: ws.path,
-          workspace: ws,
-          transport,
-          hostKey: hostKeyOf(ws, transport),
-          workspaceId: ws.id
-        }
-      }
-    }
     const requestedHostKey = input.hostKey ?? input.hostId ?? input.location?.hostId ?? undefined
     const hasExplicitHost = requestedHostKey !== undefined && requestedHostKey !== null && requestedHostKey !== ''
     const normReqHost = hasExplicitHost ? normalizeHostKey(requestedHostKey) : null
+    if (input.workspaceId) {
+      const ws = all.find((entry) => entry.id === input.workspaceId)
+      if (!ws) throw coded('invalid_params', `workspace not found: ${input.workspaceId}`)
+      const transport = transportFor(ws, transportSettings)
+      const wsHostKey = hostKeyOf(ws, transport)
+      if (normReqHost !== null && normalizeHostKey(ws.hostId) !== normReqHost && wsHostKey !== normReqHost) {
+        throw coded('invalid_params', `workspace ${input.workspaceId} does not match host ${requestedHostKey}`)
+      }
+      if (input.projectDir) {
+        const wsMatchesPath = isRemoteWorkspace(ws)
+          ? path.posix.normalize(ws.path) === path.posix.normalize(input.projectDir)
+          : samePath(ws.path, input.projectDir)
+        if (!wsMatchesPath) {
+          throw coded('invalid_params', `projectDir does not match workspace ${input.workspaceId}`)
+        }
+      }
+      return {
+        projectDir: ws.path,
+        rootDir: ws.path,
+        workspace: ws,
+        transport,
+        hostKey: wsHostKey,
+        workspaceId: ws.id
+      }
+    }
     if (input.projectDir) {
       const ws = all.find((entry) => {
         const pathMatches = isRemoteWorkspace(entry)
@@ -463,7 +477,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           workspaceId: ws.id
         }
       }
-      if (!input.location?.isRemote && (normReqHost === null || normReqHost === 'local')) {
+      if (!input.location?.isRemote && !hasExplicitHost) {
         const transport = transportFor(null, transportSettings)
         return {
           projectDir: input.projectDir,
@@ -474,6 +488,36 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           workspaceId: null
         }
       }
+      if (!input.location?.isRemote && normReqHost === 'local' && (!focused || samePath(focused.path, input.projectDir))) {
+        const transport = transportFor(null, transportSettings)
+        return {
+          projectDir: input.projectDir,
+          rootDir: input.projectDir,
+          workspace: null,
+          transport,
+          hostKey: 'local',
+          workspaceId: null
+        }
+      }
+      throw coded('invalid_params', `projectDir could not be resolved: ${input.projectDir}`)
+    }
+    if (hasExplicitHost) {
+      const hostWs =
+        focused && normalizeHostKey(focused.hostId) === normReqHost
+          ? focused
+          : all.find((entry) => normalizeHostKey(entry.hostId) === normReqHost)
+      if (hostWs) {
+        const transport = transportFor(hostWs, transportSettings)
+        return {
+          projectDir: hostWs.path,
+          rootDir: hostWs.path,
+          workspace: hostWs,
+          transport,
+          hostKey: hostKeyOf(hostWs, transport),
+          workspaceId: hostWs.id
+        }
+      }
+      throw coded('invalid_params', `host could not be resolved: ${requestedHostKey}`)
     }
     if (input.location) {
       const ws =
@@ -511,6 +555,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           workspaceId: null
         }
       }
+      throw coded('invalid_params', 'location could not be resolved to an active workspace')
     }
     if (focused) {
       const transport = transportFor(focused, transportSettings)
@@ -936,6 +981,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } catch {
       // Ignore
     }
+    for (const extra of build.extraWatchers ?? []) {
+      try {
+        extra.close()
+      } catch {
+        // Ignore
+      }
+    }
+    build.extraWatchers = []
     build.transport.dispose?.()
     changed(build)
     if (builds.get(build.key) === build) {
@@ -946,6 +999,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   function scheduleBuild(build: BuildRecord, delay: number): void {
     clearTimeout(build.debounce)
     build.debounce = setTimeout(() => void runBuild(build), Math.max(0, delay))
+    build.debounce.unref?.()
   }
 
   async function readProjectTextWithStat(
@@ -1059,6 +1113,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             body: `Skipped malformed agent suggestion file: ${collected.errors[0].file}`
           })
           .catch(() => {})
+      }
+      for (const fileName of collected.zeroParsedFiles) {
+        agentRequestMeta.delete(fileName.replace(/\.json$/i, ''))
       }
       if (collected.suggestions.length > 0) {
         const consumedMetas = collected.consumedFiles
@@ -1188,7 +1245,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       } else {
         if ((result as { remotePaths?: unknown }).remotePaths) {
-          build.remotePaths = (result as { remotePaths?: unknown }).remotePaths
+          const rp = (result as { remotePaths?: { outDir?: string; overlayDir?: string; rootDir?: string } }).remotePaths
+          build.remotePaths = rp
+          if (build.transport.kind === 'ssh' && rp?.outDir && !build.outSetting) {
+            build.outDir = rp.outDir
+          }
+        }
+        const resultBuildHash = (result as { buildHash?: string }).buildHash
+        if (
+          build.transport.kind === 'ssh' &&
+          typeof resultBuildHash === 'string' &&
+          /^[a-f0-9]{16}$/i.test(resultBuildHash) &&
+          build.cacheDir &&
+          !build.cacheDir.endsWith(`/${resultBuildHash}`)
+        ) {
+          const baseCache = build.cacheDir.replace(/\/[^/]+$/, '')
+          build.cacheDir = `${baseCache}/${resultBuildHash}`
+          build.overlayDir = `${build.cacheDir}/overlay`
+          if (!build.outSetting) {
+            build.outDir = (result as { remotePaths?: { outDir?: string } }).remotePaths?.outDir ?? `${build.cacheDir}/out`
+          }
         }
         if (result.synctexGzBytes !== undefined) build.synctexGzBytes = result.synctexGzBytes
         build.result = {
@@ -1285,7 +1361,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!build.queued) void uploadPdf(build)
     if (build.queued) {
       if (build.chain < MAX_CHAINED_REBUILDS) void runBuild(build, { chained: true })
-      else build.queued = false
+      else {
+        build.queued = false
+        void uploadPdf(build)
+      }
     }
   }
 
@@ -1324,78 +1403,136 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (build.transport.kind === 'ssh') return
     void processAgentSuggestions(build)
     const onChange = async (_event: string, filename: string | Buffer | null) => {
-      const name = filename ? String(filename) : ''
-      if (!isBuildAlive(build)) return
-      const normRel = name.split(path.sep).join('/')
-      if (normRel === '.lumen' || normRel.startsWith('.lumen/')) {
-        if (
-          normRel.startsWith('.lumen/agent-suggestions/') &&
-          normRel.endsWith('.json') &&
-          !normRel.includes('/.processed/')
-        ) {
-          void processAgentSuggestions(build)
-        }
-        return
-      }
-      if (isReviewSidecarName(name) || isReviewSidecarPath(normRel)) {
-        clearTimeout(build.reviewChangeTimer)
-        build.reviewChangeTimer = setTimeout(() => {
-          if (!isBuildAlive(build)) return
-          try {
-            orca.panels.post('review.changed', {
-              hostKey: build.hostKey,
-              workspaceId: build.workspaceId,
-              projectDir: build.projectDir,
-              reason: 'disk'
-            })
-          } catch {
-            // Ignore
-          }
-        }, 120)
-        return
-      }
-      if (build.resultsSourceRel && normRel === build.resultsSourceRel) {
-        const updated = await syncResultsBridge(build, { emitOnUpdate: true })
+      try {
+        const name = filename ? String(filename) : ''
         if (!isBuildAlive(build)) return
-        if (updated && (await setting('autoCompile', true))) {
-          if (!isBuildAlive(build)) return
-          if (build.compiling) {
-            build.queued = true
-          } else {
-            build.trigger = `results updated: ${name}`
-            scheduleBuild(build, Number(await setting('debounceMs', 500)))
+        const normRel = name.split(path.sep).join('/')
+        if (normRel === '.lumen' || normRel.startsWith('.lumen/')) {
+          if (
+            normRel.startsWith('.lumen/agent-suggestions/') &&
+            normRel.endsWith('.json') &&
+            !normRel.includes('/.processed/')
+          ) {
+            void processAgentSuggestions(build)
           }
-        }
-        return
-      }
-      if (!isSourceChange(build, name)) return
-      const full = path.resolve(build.projectDir, name)
-      if (build.overlays.has(full) || build.saved.has(full)) {
-        const disk = await readFile(full, 'utf8').catch(() => null)
-        if (!isBuildAlive(build)) return
-        if (build.overlays.has(full) && disk === build.overlays.get(full)) {
-          build.overlays.delete(full)
-          build.saved.set(full, disk)
-          void uploadPdf(build)
           return
         }
-        if (!build.overlays.has(full) && disk !== null && disk === build.saved.get(full)) return
-        build.saved.delete(full)
+        if (isReviewSidecarName(name) || isReviewSidecarPath(normRel)) {
+          clearTimeout(build.reviewChangeTimer)
+          build.reviewChangeTimer = setTimeout(() => {
+            if (!isBuildAlive(build)) return
+            try {
+              orca.panels.post('review.changed', {
+                hostKey: build.hostKey,
+                workspaceId: build.workspaceId,
+                projectDir: build.projectDir,
+                reason: 'disk'
+              })
+            } catch {
+              // Ignore
+            }
+          }, 120)
+          build.reviewChangeTimer.unref?.()
+          return
+        }
+        if (build.resultsSourceRel && normRel === build.resultsSourceRel) {
+          const updated = await syncResultsBridge(build, { emitOnUpdate: true })
+          if (!isBuildAlive(build)) return
+          if (updated && (await setting('autoCompile', true))) {
+            if (!isBuildAlive(build)) return
+            if (build.compiling) {
+              build.queued = true
+            } else {
+              build.trigger = `results updated: ${name}`
+              scheduleBuild(build, Number(await setting('debounceMs', 500)))
+            }
+          }
+          return
+        }
+        if (!isSourceChange(build, name)) return
+        const full = path.resolve(build.projectDir, name)
+        if (build.overlays.has(full) || build.saved.has(full)) {
+          const disk = await readFile(full, 'utf8').catch(() => null)
+          if (!isBuildAlive(build)) return
+          if (build.overlays.has(full) && disk === build.overlays.get(full)) {
+            build.overlays.delete(full)
+            build.saved.set(full, disk)
+            void uploadPdf(build)
+            return
+          }
+          if (!build.overlays.has(full) && disk !== null && disk === build.saved.get(full)) return
+          build.saved.delete(full)
+        }
+        if (!(await setting('autoCompile', true))) return
+        if (!isBuildAlive(build)) return
+        if (build.compiling) {
+          build.queued = true
+          return
+        }
+        build.trigger = `changed on disk: ${name}`
+        scheduleBuild(build, Number(await setting('debounceMs', 500)))
+      } catch (err) {
+        orca.log(`watch handler error: ${err instanceof Error ? err.message : String(err)}`)
       }
-      if (!(await setting('autoCompile', true))) return
-      if (!isBuildAlive(build)) return
-      if (build.compiling) {
-        build.queued = true
-        return
-      }
-      build.trigger = `changed on disk: ${name}`
-      scheduleBuild(build, Number(await setting('debounceMs', 500)))
+    }
+    const attachSubdirWatchers = () => {
+      const MAX_FALLBACK_DIRS = 32
+      const extra: FSWatcher[] = []
+      const candidates = [
+        'sections',
+        'chapters',
+        'src',
+        'tex',
+        'figures',
+        'images',
+        '.lumen',
+        '.lumen/agent-suggestions',
+        '.lumen-review'
+      ]
+      void (async () => {
+        try {
+          const entries = await import('node:fs/promises').then((m) => m.readdir(build.projectDir, { withFileTypes: true })).catch(() => [])
+          for (const ent of entries) {
+            if (!ent.isDirectory()) continue
+            if (ent.name === '.git' || ent.name === 'node_modules' || ent.name === 'out' || ent.name === 'build') continue
+            if (!candidates.includes(ent.name)) candidates.push(ent.name)
+          }
+        } catch {
+          // Ignore
+        }
+        for (const relSub of candidates) {
+          if (extra.length >= MAX_FALLBACK_DIRS || !isBuildAlive(build)) break
+          const absSub = path.join(build.projectDir, relSub)
+          try {
+            const w = watch(absSub, (ev, fn) => {
+              const joined = fn ? path.join(relSub, String(fn)) : relSub
+              void onChange(ev, joined)
+            })
+            w.on('error', () => undefined)
+            extra.push(w)
+          } catch {
+            // Subdirectory may not exist
+          }
+        }
+        if (!isBuildAlive(build)) {
+          for (const w of extra) {
+            try {
+              w.close()
+            } catch {
+              // Ignore
+            }
+          }
+          return
+        }
+        build.extraWatchers = extra
+      })()
     }
     try {
       build.watcher = watch(build.projectDir, { recursive: true }, onChange)
     } catch (error) {
-      orca.log(`recursive watch unavailable (${(error as Error).message}); watching ${build.projectDir} only`)
+      orca.log(`recursive watch unavailable (${(error as Error).message}); watching ${build.projectDir} and key subdirectories`)
       build.watcher = watch(build.projectDir, onChange)
+      attachSubdirWatchers()
     }
     build.watcher.on('error', (error) => orca.log(`watch error: ${error.message}`))
   }
@@ -1561,6 +1698,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       build.linger = setTimeout(() => {
         if (build.sessions.size === 0) dropBuild(build)
       }, BUILD_LINGER_MS)
+      build.linger.unref?.()
     }
     if (sessions.size === 0) {
       void syncStatusBar(orca, { visible: false })
@@ -1895,7 +2033,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     if (notified) changed(build)
-    else pendingJumps.set(`${build.hostKey}\0${normTarget}`, { line: lineNumber, at: Date.now() })
+    else {
+      const now = Date.now()
+      for (const [k, v] of pendingJumps) {
+        if (now - v.at > JUMP_TTL_MS) pendingJumps.delete(k)
+      }
+      const key = `${build.hostKey}\0${normTarget}`
+      pendingJumps.delete(key)
+      while (pendingJumps.size >= MAX_PENDING_JUMPS) {
+        const oldest = pendingJumps.keys().next().value
+        if (oldest === undefined) break
+        pendingJumps.delete(oldest)
+      }
+      pendingJumps.set(key, { line: lineNumber, at: now })
+    }
 
     const workspace = build.workspace ?? (await workspaceFor(target)).workspace
     const rel = workspace
@@ -2647,8 +2798,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.panels.handle('review.gitLog', async (input) => {
-    const target = await resolveTarget({ sessionId: input?.sessionId, projectDir: input?.projectDir })
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    const target = await resolveTarget({
+      sessionId: input?.sessionId,
+      projectDir: input?.projectDir,
+      workspaceId: input?.workspaceId,
+      hostId: input?.hostId,
+      hostKey: input?.hostKey
+    })
+    if (!target) fail('invalid_params', 'no workspace or project is active')
     return gitLog({
       projectDir: target.projectDir,
       transport: target.transport,
@@ -2658,8 +2815,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.panels.handle('review.gitDiff', async (input) => {
-    const target = await resolveTarget({ sessionId: input?.sessionId, projectDir: input?.projectDir })
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    const target = await resolveTarget({
+      sessionId: input?.sessionId,
+      projectDir: input?.projectDir,
+      workspaceId: input?.workspaceId,
+      hostId: input?.hostId,
+      hostKey: input?.hostKey
+    })
+    if (!target) fail('invalid_params', 'no workspace or project is active')
     const session = input?.sessionId ? sessions.get(input.sessionId) : undefined
     return gitDiff({
       projectDir: target.projectDir,
@@ -2701,8 +2864,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.panels.handle('review.overleafStatus', async (input) => {
-    const target = await resolveTarget({ sessionId: input?.sessionId, projectDir: input?.projectDir })
-    if (!target) fail('invalid_location', 'no workspace or project is active')
+    const target = await resolveTarget({
+      sessionId: input?.sessionId,
+      projectDir: input?.projectDir,
+      workspaceId: input?.workspaceId,
+      hostId: input?.hostId,
+      hostKey: input?.hostKey
+    })
+    if (!target) fail('invalid_params', 'no workspace or project is active')
     return overleafStatus({ orca, projectDir: target.projectDir, transport: target.transport })
   })
 
@@ -2795,36 +2964,194 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // Commands registration may vary in test harnesses
   }
 
+  const SAFE_TLMGR_PKG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/
+  const REMOTE_TOOLS_TTL_MS = 60_000
+  const remoteToolsCache = new Map<
+    string,
+    { at: number; tools: Record<string, string | null>; tex: { kind?: string; userWritable?: boolean } }
+  >()
+
+  orca.panels.handle('project.exportBundleStart', async (input) => {
+    const target = await resolveTarget({
+      sessionId: input?.sessionId,
+      projectDir: input?.projectDir,
+      workspaceId: input?.workspaceId,
+      hostId: input?.hostId,
+      hostKey: input?.hostKey
+    })
+    if (!target) fail('invalid_params', 'no workspace or project is active')
+    const session = input?.sessionId ? sessions.get(input.sessionId) : undefined
+    const build =
+      session?.build ??
+      [...builds.values()].find(
+        (b) => b.hostKey === target.hostKey && (b.projectDir === target.projectDir || b.rootDir === target.rootDir)
+      ) ??
+      null
+    if (!build) fail('invalid_params', 'no active project build found for bundle export')
+    return exportProjectBundle({
+      projectDir: build.projectDir,
+      outDir: build.outDir,
+      outSetting: build.outSetting,
+      hostKey: build.hostKey,
+      rootFile: build.root,
+      overlays: build.overlays,
+      transport: target.transport,
+      workspace: target.workspace,
+      stripComments: input?.stripComments,
+      excludeUnused: input?.excludeUnused,
+      includeBbl: input?.includeBbl
+    })
+  })
+
+  orca.panels.handle('project.exportBundleChunk', async (input) => {
+    const exportId = typeof input?.exportId === 'string' ? input.exportId : ''
+    const index = Number(input?.index)
+    if (!exportId || !Number.isInteger(index) || index < 0) {
+      fail('invalid_params', 'exportId and non-negative integer index are required')
+    }
+    return readBundleExportChunk(exportId, index)
+  })
+
+  orca.panels.handle('tex.installPackage', async (input) => {
+    const pkg = typeof input?.package === 'string' ? input.package.trim() : ''
+    if (!SAFE_TLMGR_PKG_RE.test(pkg)) {
+      fail('invalid_params', 'invalid TeX package name')
+    }
+    const command = `tlmgr install -- ${pkg}`
+    const target = await resolveTarget({
+      sessionId: input?.sessionId,
+      projectDir: input?.projectDir,
+      workspaceId: input?.workspaceId,
+      hostId: input?.hostId,
+      hostKey: input?.hostKey
+    })
+    if (!target) {
+      fail('invalid_params', 'no workspace or project is active')
+    }
+    let effectiveTools: { tools: Record<string, string | null>; tex: { kind?: string; userWritable?: boolean } } | null =
+      target.transport.kind !== 'ssh' ? toolInfo : null
+    if (target.transport.kind === 'ssh' && target.transport.execHelper) {
+      const cacheKey = target.hostKey || 'ssh'
+      const cached = remoteToolsCache.get(cacheKey)
+      if (cached && Date.now() - cached.at < REMOTE_TOOLS_TTL_MS) {
+        effectiveTools = cached
+      } else {
+        const extraTexBinDir = await setting('texBinDir', '')
+        const probed = await target.transport
+          .execHelper<{
+            ok?: boolean
+            tools?: Record<string, string | null>
+            tex?: { kind?: string; userWritable?: boolean }
+          }>(
+            'probe_tools' as Parameters<NonNullable<CompileTransport['execHelper']>>[0],
+            {
+              workspaceRoot: target.projectDir,
+              ...(extraTexBinDir ? { extraTexBinDir } : {})
+            },
+            { workspace: target.workspace }
+          )
+          .catch(() => null)
+        if (probed && probed.ok !== false && probed.tools && probed.tex) {
+          effectiveTools = { tools: probed.tools, tex: probed.tex }
+          remoteToolsCache.set(cacheKey, { at: Date.now(), ...effectiveTools })
+        }
+      }
+    }
+    if (effectiveTools) {
+      if (effectiveTools.tex.kind === 'miktex') {
+        return {
+          ok: false,
+          message: `MiKTeX detected (tlmgr unavailable). Run \`mpm --install=${pkg}\` or install via MiKTeX Console.`
+        }
+      }
+      if (effectiveTools.tex.kind === 'nix') {
+        return {
+          ok: false,
+          message: `Nix TeX distribution is immutable; add \`${pkg}\` to your texlive.withPackages set instead of running tlmgr.`
+        }
+      }
+      if (!effectiveTools.tools.tlmgr) {
+        return {
+          ok: false,
+          message: `\`tlmgr\` was not found on PATH; install \`${pkg}\` via your TeX/system package manager or TinyTeX.`
+        }
+      }
+    }
+    const workspaceId = target.workspaceId
+    if (!workspaceId) {
+      return {
+        ok: false,
+        message: `Open a workspace to run \`${command}\` automatically, or run it manually.`
+      }
+    }
+    if (!orca.host.has('terminal.create')) {
+      return {
+        ok: false,
+        message: `Host does not support creating terminals; run \`${command}\` manually.`
+      }
+    }
+    const res = await orca.host.call('terminal.create', {
+      workspaceId,
+      title: `tlmgr install ${pkg}`,
+      command
+    })
+    const sudoNote =
+      effectiveTools?.tex.userWritable === false
+        ? ` (Note: TeX distribution is not user-writable; you may need \`sudo ${command}\`.)`
+        : ''
+    return {
+      ok: true,
+      terminalId: res.terminalId,
+      message: `${command}${sudoNote}`
+    }
+  })
+
   const settingsSub = orca.settings.onDidChange(async ({ key }) => {
-    const transportSettings = await readTransportSettings()
-    if (key === 'texBinDir') {
-      toolInfo = await detectTools(transportSettings.texBinDir)
-    }
-    if (key === 'githubSync' || key === 'githubPollSeconds') {
-      void refreshGhPollTimer()
-    }
-    for (const build of builds.values()) {
-      if ('settings' in build.transport) {
-        ;(build.transport as SshTransport).settings = transportSettings
+    try {
+      const transportSettings = await readTransportSettings()
+      if (key === 'texBinDir') {
+        toolInfo = await detectTools(transportSettings.texBinDir)
+        remoteToolsCache.clear()
       }
-      if ('extraTexBinDir' in build.transport) {
-        ;(build.transport as { extraTexBinDir: string }).extraTexBinDir = transportSettings.texBinDir
+      if (key === 'githubSync' || key === 'githubPollSeconds') {
+        void refreshGhPollTimer()
       }
-      if (key === 'outDir') {
-        const outSetting = String(await setting('outDir', '')).trim()
-        build.outSetting = outSetting
-        build.outDir =
-          build.transport.kind === 'ssh'
-            ? outSetting
-              ? path.posix.resolve(build.rootDir, outSetting)
-              : `${build.cacheDir}/out`
-            : outSetting
-              ? path.resolve(build.rootDir, outSetting)
-              : path.join(build.cacheDir, 'out')
+      for (const build of builds.values()) {
+        if ('settings' in build.transport) {
+          ;(build.transport as SshTransport).settings = transportSettings
+        }
+        if ('extraTexBinDir' in build.transport) {
+          ;(build.transport as { extraTexBinDir: string }).extraTexBinDir = transportSettings.texBinDir
+        }
+        if (key === 'outDir') {
+          const outSetting = String(await setting('outDir', '')).trim()
+          build.outSetting = outSetting
+          build.outDir =
+            build.transport.kind === 'ssh'
+              ? outSetting
+                ? path.posix.resolve(build.rootDir, outSetting)
+                : `${build.cacheDir}/out`
+              : outSetting
+                ? path.resolve(build.rootDir, outSetting)
+                : path.join(build.cacheDir, 'out')
+          build.remoteStats.clear()
+          build.remoteDiskTexts.clear()
+          build.pdf = null
+          build.result = null
+          build.project = undefined
+          build.synctexGzBytes = null
+          build.remotePaths = null
+          delete (build as { _synctexParsed?: unknown })._synctexParsed
+          build.trigger = 'outDir changed'
+          if (build.compiling) build.queued = true
+          else scheduleBuild(build, 80)
+        }
+        if (key === 'engine') {
+          build.engine = await build.transport.chooseEngine(build.root, await setting('engine', 'auto'))
+        }
       }
-      if (key === 'engine') {
-        build.engine = await build.transport.chooseEngine(build.root, await setting('engine', 'auto'))
-      }
+    } catch (error) {
+      orca.log(`settings.onDidChange handler error: ${error instanceof Error ? error.message : String(error)}`)
     }
   })
 
@@ -2921,6 +3248,39 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       } catch {
         // Ignore during shutdown
       }
+    }
+    sessions.clear()
+    opening.clear()
+    pendingJumps.clear()
+    uploads.clear()
+    uploadRecords.clear()
+    agentRequestMeta.clear()
+    remoteToolsCache.clear()
+    clearBundleExports()
+    try {
+      const dj = diffJobs as unknown as {
+        dispose?: () => void
+        jobs?: Map<string, { waiters?: Set<() => void> }>
+      }
+      if (typeof dj.dispose === 'function') {
+        dj.dispose()
+      } else if (dj.jobs instanceof Map) {
+        for (const job of dj.jobs.values()) {
+          if (job?.waiters) {
+            for (const w of job.waiters) {
+              try {
+                w()
+              } catch {
+                // Ignore
+              }
+            }
+            job.waiters.clear()
+          }
+        }
+        dj.jobs.clear()
+      }
+    } catch {
+      // Ignore during shutdown
     }
     void Promise.resolve(syncStatusBar(orca, { visible: false })).catch(() => undefined)
   }

@@ -11,7 +11,8 @@
     "typecheck": "tsc -p .",
     "typecheck:ci": "tsc -p tsconfig.ci.json",
     "test": "orca plugin test . && node scripts/test-editor.mjs",
-    "test:editor": "node scripts/test-editor.mjs"
+    "test:editor": "node scripts/test-editor.mjs",
+    "verify:plugin": "node scripts/verify-plugin.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",

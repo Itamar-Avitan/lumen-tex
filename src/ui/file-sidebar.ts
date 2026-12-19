@@ -54,10 +54,23 @@ export interface FileSidebarOptions {
   onUpdateTreePrefs?: (prefs: ProjectTreePrefs) => Promise<void> | void
 }
 
+export type SidebarTab = 'files' | 'outline'
+
 export interface FileSidebarController {
   element: HTMLElement
   setOpen(open: boolean): void
   isOpen(): boolean
+  setActiveTab?(tab: SidebarTab): void
+  getActiveTab?(): SidebarTab
+  setOutline?(
+    entries: OutlineEntry[],
+    currentLine?: number,
+    onJump?: (entry: OutlineEntry) => void,
+    opts?: {
+      activeRel?: string
+      heatmapByKey?: ReadonlyMap<string, OutlineHeatmapMeta> | Record<string, OutlineHeatmapMeta>
+    }
+  ): void
   setFiles(files: ProjectFileEntry[], opts?: { dirs?: string[]; projectDir?: string; isRemote?: boolean }): void
   setTreePrefs(prefs: ProjectTreePrefs): void
   setActiveFile(rel: string | null): void
@@ -65,6 +78,7 @@ export interface FileSidebarController {
   setSaveEnabled(enabled: boolean): void
   setPinnedHeatmap(data: PinnedHeatmapData | null): void
   setImageRegenerated(mtimes: ReadonlyMap<string, number> | Record<string, number>): void
+  refreshLocale?(): void
   destroy(): void
 }
 
@@ -86,13 +100,13 @@ const formatSize = (bytes: number): string => {
 
 function formatRegenAge(ts: number, now = Date.now()): string {
   const sec = Math.max(0, Math.floor((now - ts) / 1000))
-  if (sec < 30) return 'just now'
-  if (sec < 60) return `${sec}s ago`
+  if (sec < 30) return uiText('ageJustNow')
+  if (sec < 60) return uiText('ageSecondsAgo', { n: sec })
   const min = Math.floor(sec / 60)
-  if (min < 60) return `${min}m ago`
+  if (min < 60) return uiText('ageMinutesAgo', { n: min })
   const hr = Math.floor(min / 60)
-  if (hr < 24) return `${hr}h ago`
-  return `${Math.floor(hr / 24)}d ago`
+  if (hr < 24) return uiText('ageHoursAgo', { n: hr })
+  return uiText('ageDaysAgo', { n: Math.floor(hr / 24) })
 }
 
 function normalizeHeatmapMap(
@@ -114,7 +128,7 @@ interface SidebarMenuAction {
 export function createFileSidebar(options: FileSidebarOptions): FileSidebarController {
   const root = document.createElement('aside')
   root.className = 'lt-file-sidebar'
-  root.setAttribute('aria-label', 'Project files')
+  root.setAttribute('aria-label', uiText('projectFilesAria'))
   root.hidden = true
 
   // ---- Header
@@ -129,7 +143,8 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
   saveBtn.className = 'lt-btn lt-btn-sm'
   saveBtn.title = uiText('saveFile', { keys: formatShortcut('save') })
   saveBtn.disabled = true
-  saveBtn.append(createIcon('save'), document.createTextNode(uiText('saveBtnLabel')))
+  const saveBtnText = document.createTextNode(uiText('saveBtnLabel'))
+  saveBtn.append(createIcon('save'), saveBtnText)
   saveBtn.addEventListener('click', () => options.onSaveActiveFile())
 
   const refreshBtn = document.createElement('button')
@@ -153,6 +168,39 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
 
   header.append(title, saveBtn, refreshBtn, closeBtn)
 
+  // ---- Primary Sidebar Tabs: Files | Outline
+  const primaryTabBar = document.createElement('div')
+  primaryTabBar.className = 'lt-sidebar-primary-tabs'
+  primaryTabBar.setAttribute('role', 'tablist')
+  primaryTabBar.setAttribute('aria-label', uiText('projectFilesAria'))
+
+  const filesTabBtn = document.createElement('button')
+  filesTabBtn.type = 'button'
+  filesTabBtn.className = 'lt-sidebar-primary-tab is-active'
+  filesTabBtn.setAttribute('role', 'tab')
+  filesTabBtn.setAttribute('aria-selected', 'true')
+  const filesTabLabel = document.createTextNode(uiText('filesTab'))
+  filesTabBtn.append(createIcon('files', 'lt-icon lt-icon-xs'), filesTabLabel)
+
+  const outlineTabBtn = document.createElement('button')
+  outlineTabBtn.type = 'button'
+  outlineTabBtn.className = 'lt-sidebar-primary-tab'
+  outlineTabBtn.setAttribute('role', 'tab')
+  outlineTabBtn.setAttribute('aria-selected', 'false')
+  const outlineTabLabel = document.createTextNode(uiText('outlineTab'))
+  outlineTabBtn.append(createIcon('outline', 'lt-icon lt-icon-xs'), outlineTabLabel)
+
+  primaryTabBar.append(filesTabBtn, outlineTabBtn)
+
+  const filesPane = document.createElement('div')
+  filesPane.className = 'lt-sidebar-pane'
+  filesPane.setAttribute('role', 'tabpanel')
+
+  const outlinePane = document.createElement('div')
+  outlinePane.className = 'lt-sidebar-pane lt-sidebar-outline-pane'
+  outlinePane.setAttribute('role', 'tabpanel')
+  outlinePane.hidden = true
+
   // ---- View Mode & Quick Create Bar
   const modeBar = document.createElement('div')
   modeBar.className = 'lt-sidebar-modebar'
@@ -160,23 +208,23 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
   const modeSeg = document.createElement('div')
   modeSeg.className = 'lt-sidebar-seg'
   modeSeg.setAttribute('role', 'tablist')
-  modeSeg.setAttribute('aria-label', 'File view mode')
+  modeSeg.setAttribute('aria-label', uiText('sidebarViewModeAria'))
 
   const catModeBtn = document.createElement('button')
   catModeBtn.type = 'button'
   catModeBtn.className = 'lt-sidebar-seg-btn is-active'
   catModeBtn.setAttribute('role', 'tab')
   catModeBtn.setAttribute('aria-selected', 'true')
-  catModeBtn.textContent = 'Categories'
-  catModeBtn.title = 'Group project files by type and custom categories'
+  catModeBtn.textContent = uiText('sidebarCategoriesTab')
+  catModeBtn.title = uiText('sidebarCategoriesTitle')
 
   const folderModeBtn = document.createElement('button')
   folderModeBtn.type = 'button'
   folderModeBtn.className = 'lt-sidebar-seg-btn'
   folderModeBtn.setAttribute('role', 'tab')
   folderModeBtn.setAttribute('aria-selected', 'false')
-  folderModeBtn.textContent = 'Folders'
-  folderModeBtn.title = 'Browse real folders, create folders, and drag-and-drop files'
+  folderModeBtn.textContent = uiText('sidebarFoldersTab')
+  folderModeBtn.title = uiText('sidebarFoldersTitle')
 
   modeSeg.append(catModeBtn, folderModeBtn)
 
@@ -186,15 +234,15 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
   const newFileBtn = document.createElement('button')
   newFileBtn.type = 'button'
   newFileBtn.className = 'lt-icon-btn'
-  newFileBtn.title = 'New file'
-  newFileBtn.setAttribute('aria-label', 'New file')
+  newFileBtn.title = uiText('sidebarNewFile')
+  newFileBtn.setAttribute('aria-label', uiText('sidebarNewFile'))
   newFileBtn.append(createIcon('filePlus'))
 
   const newFolderBtn = document.createElement('button')
   newFolderBtn.type = 'button'
   newFolderBtn.className = 'lt-icon-btn'
-  newFolderBtn.title = 'New folder'
-  newFolderBtn.setAttribute('aria-label', 'New folder')
+  newFolderBtn.title = uiText('sidebarNewFolder')
+  newFolderBtn.setAttribute('aria-label', uiText('sidebarNewFolder'))
   newFolderBtn.append(createIcon('folderPlus'))
 
   const newGroupBtn = document.createElement('button')
@@ -242,9 +290,17 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
   menuEl.setAttribute('role', 'menu')
   menuEl.hidden = true
 
-  root.append(header, modeBar, promptBar, heatmapContainer, filterRow, listEl, imagePopover, menuEl)
+  filesPane.append(modeBar, promptBar, heatmapContainer, filterRow, listEl)
+  root.append(header, primaryTabBar, filesPane, outlinePane, imagePopover, menuEl)
 
   let open = false
+  let activeTab: SidebarTab = 'files'
+  let isRemoteProject = false
+  let outlineEntries: OutlineEntry[] = []
+  let outlineCurrentLine = 0
+  let outlineActiveRel = ''
+  let outlineHeatmap: Map<string, OutlineHeatmapMeta> = new Map()
+  let outlineOnJump: ((entry: OutlineEntry) => void) | undefined
   let files: ProjectFileEntry[] = []
   let dirs: string[] = []
   let activeRel: string | null = null
@@ -399,12 +455,12 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
     const okBtn = document.createElement('button')
     okBtn.type = 'submit'
     okBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
-    okBtn.textContent = opts.submitLabel ?? 'Create'
+    okBtn.textContent = opts.submitLabel ?? uiText('sidebarCreateBtn')
 
     const cancelBtn = document.createElement('button')
     cancelBtn.type = 'button'
     cancelBtn.className = 'lt-btn lt-btn-sm'
-    cancelBtn.textContent = 'Cancel'
+    cancelBtn.textContent = uiText('sidebarCancelBtn')
     cancelBtn.addEventListener('click', closePrompt)
 
     btnRow.append(okBtn, cancelBtn)
@@ -415,7 +471,7 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
       e.preventDefault()
       const val = input.value.trim()
       if (!val) {
-        errEl.textContent = 'Please enter a name.'
+        errEl.textContent = uiText('sidebarEnterNamePrompt')
         errEl.hidden = false
         return
       }
@@ -426,7 +482,7 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
         closePrompt()
       } catch (err) {
         okBtn.disabled = false
-        errEl.textContent = err instanceof Error ? err.message : 'Operation failed.'
+        errEl.textContent = err instanceof Error ? err.message : uiText('sidebarOpFailed')
         errEl.hidden = false
       }
     })
@@ -474,7 +530,7 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
     const cancelBtn = document.createElement('button')
     cancelBtn.type = 'button'
     cancelBtn.className = 'lt-btn lt-btn-sm'
-    cancelBtn.textContent = 'Cancel'
+    cancelBtn.textContent = uiText('sidebarCancelBtn')
     cancelBtn.addEventListener('click', closePrompt)
 
     okBtn.addEventListener('click', async () => {
@@ -485,7 +541,7 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
         closePrompt()
       } catch (err) {
         okBtn.disabled = false
-        errEl.textContent = err instanceof Error ? err.message : 'Operation failed.'
+        errEl.textContent = err instanceof Error ? err.message : uiText('sidebarOpFailed')
         errEl.hidden = false
       }
     })
@@ -536,13 +592,13 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
     if (!options.onCreateFile) return
     const prefix = normalizeTreeRel(prefixFolder)
     showInlineInput({
-      label: prefix ? `New file in ${prefix}/` : 'New file',
+      label: prefix ? `${uiText('sidebarNewFile')} (${prefix}/)` : uiText('sidebarNewFile'),
       placeholder: 'sections/intro.tex',
       initialValue: prefix ? `${prefix}/` : '',
-      submitLabel: 'Create',
+      submitLabel: uiText('sidebarCreateBtn'),
       onSubmit: async (raw) => {
         const clean = normalizeTreeRel(raw)
-        if (!clean) throw new Error('Enter a valid file path.')
+        if (!clean) throw new Error(uiText('sidebarEnterNamePrompt'))
         await options.onCreateFile?.(clean)
       }
     })
@@ -552,13 +608,13 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
     if (!options.onCreateFolder) return
     const prefix = normalizeTreeRel(prefixFolder)
     showInlineInput({
-      label: prefix ? `New folder in ${prefix}/` : 'New folder',
+      label: prefix ? `${uiText('sidebarNewFolder')} (${prefix}/)` : uiText('sidebarNewFolder'),
       placeholder: 'sections',
       initialValue: prefix ? `${prefix}/` : '',
-      submitLabel: 'Create',
+      submitLabel: uiText('sidebarCreateBtn'),
       onSubmit: async (raw) => {
         const clean = normalizeTreeRel(raw)
-        if (!clean) throw new Error('Enter a valid folder path.')
+        if (!clean) throw new Error(uiText('sidebarEnterNamePrompt'))
         await options.onCreateFolder?.(clean)
       }
     })
@@ -778,6 +834,143 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
     }
   }
 
+  function setActiveTab(nextTab: SidebarTab) {
+    activeTab = nextTab
+    const isOutline = nextTab === 'outline'
+    filesTabBtn.classList.toggle('is-active', !isOutline)
+    filesTabBtn.setAttribute('aria-selected', String(!isOutline))
+    outlineTabBtn.classList.toggle('is-active', isOutline)
+    outlineTabBtn.setAttribute('aria-selected', String(isOutline))
+    filesPane.hidden = isOutline
+    outlinePane.hidden = !isOutline
+    if (isOutline) {
+      renderOutlineTab()
+    }
+  }
+
+  filesTabBtn.addEventListener('click', () => setActiveTab('files'))
+  outlineTabBtn.addEventListener('click', () => setActiveTab('outline'))
+
+  function renderOutlineTab() {
+    outlinePane.replaceChildren()
+    const head = document.createElement('div')
+    head.className = 'lt-sidebar-outline-head'
+    const headLabel = document.createElement('span')
+    headLabel.className = 'lt-sidebar-heatmap-head'
+    headLabel.textContent = uiText('sectionHeatmapCount', { n: outlineEntries.length })
+    head.append(headLabel)
+    outlinePane.append(head)
+
+    const list = document.createElement('div')
+    list.className = 'lt-sidebar-outline-list'
+    if (outlineEntries.length === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'lt-muted lt-empty-note'
+      empty.textContent = uiText('noSectionsFound')
+      list.append(empty)
+      outlinePane.append(list)
+      return
+    }
+
+    const top = Math.min(...outlineEntries.map((e) => e.level))
+    const maxWords = Math.max(1, ...outlineEntries.map((e) => e.words ?? 0))
+
+    // Determine active section index based on currentLine & activeRel
+    let activeIdx = -1
+    if (outlineCurrentLine > 0) {
+      for (let i = 0; i < outlineEntries.length; i += 1) {
+        const entry = outlineEntries[i]
+        const entryRel = entry.rel ?? entry.file
+        if (outlineActiveRel && entryRel && entryRel !== outlineActiveRel && activeRel && entryRel !== activeRel) {
+          continue
+        }
+        if (entry.line <= outlineCurrentLine) {
+          activeIdx = i
+        }
+      }
+    }
+
+    outlineEntries.forEach((item, idx) => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = `lt-heatmap-item lt-sidebar-heatmap-item${idx === activeIdx ? ' is-current' : ''}`
+      btn.style.paddingLeft = `${8 + (item.level - top) * 10}px`
+      if (item.level === top) btn.style.fontWeight = '600'
+
+      const rowTop = document.createElement('div')
+      rowTop.className = 'lt-heatmap-row-top'
+      const titleSpan = document.createElement('span')
+      titleSpan.className = 'lt-heatmap-title'
+      titleSpan.textContent = item.title
+      rowTop.append(titleSpan)
+
+      const meta = outlineHeatmap.get(outlineHeatmapKey(item))
+      const badges = document.createElement('span')
+      badges.className = 'lt-heatmap-badges'
+      if (meta?.pageStart) {
+        const pb = document.createElement('span')
+        pb.className = 'lt-heatmap-badge lt-heatmap-pages'
+        pb.textContent =
+          meta.pageEnd && meta.pageEnd > meta.pageStart
+            ? uiText('outlinePageSpan', { start: meta.pageStart, end: meta.pageEnd })
+            : uiText('outlinePageSingle', { page: meta.pageStart })
+        badges.append(pb)
+      }
+      if (typeof item.words === 'number' && item.words > 0) {
+        const mins = Math.max(1, Math.round(item.words / 200))
+        const wb = document.createElement('span')
+        wb.className = 'lt-heatmap-badge lt-heatmap-words'
+        wb.textContent = `${item.words.toLocaleString()}w · ${uiText('outlineReadingTime', { m: mins })}`
+        badges.append(wb)
+      }
+      if (meta?.comments) {
+        const b = document.createElement('span')
+        b.className = 'lt-heatmap-badge is-comment'
+        b.textContent = `💬 ${meta.comments}`
+        badges.append(b)
+      }
+      if (meta?.issues) {
+        const b = document.createElement('span')
+        b.className = 'lt-heatmap-badge is-issue'
+        b.textContent = `⚠ ${meta.issues}`
+        badges.append(b)
+      }
+      if (meta?.todos) {
+        const b = document.createElement('span')
+        b.className = 'lt-heatmap-badge is-todo'
+        b.textContent = `TODO ${meta.todos}`
+        badges.append(b)
+      }
+      if (meta?.agentEdits) {
+        const b = document.createElement('span')
+        b.className = 'lt-heatmap-badge is-agent'
+        b.append(createIcon('agent', 'lt-icon lt-icon-xs'), document.createTextNode(String(meta.agentEdits)))
+        badges.append(b)
+      }
+      if (badges.childElementCount > 0) rowTop.append(badges)
+      btn.append(rowTop)
+
+      if (typeof item.words === 'number' && item.words > 0) {
+        const track = document.createElement('div')
+        track.className = 'lt-heatmap-bar-track'
+        const fill = document.createElement('div')
+        fill.className = 'lt-heatmap-bar-fill'
+        fill.style.width = `${Math.max(4, Math.round((item.words / maxWords) * 100))}%`
+        track.append(fill)
+        btn.append(track)
+      }
+
+      btn.title = `${item.rel ?? item.file}, ${uiText('diagnosticsLocLine', { n: item.line })}`
+      btn.addEventListener('click', () => {
+        if (outlineOnJump) outlineOnJump(item)
+        else options.onSelectOutlineEntry?.(item)
+      })
+      list.append(btn)
+    })
+
+    outlinePane.append(list)
+  }
+
   function closeImagePopover() {
     imagePopover.hidden = true
     imagePopover.replaceChildren()
@@ -908,7 +1101,7 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
         btn.append(track)
       }
 
-      btn.title = `${item.rel ?? item.file}, line ${item.line}`
+      btn.title = `${item.rel ?? item.file}, ${uiText('diagnosticsLocLine', { n: item.line })}`
       btn.addEventListener('click', () => options.onSelectOutlineEntry?.(item))
       hmList.append(btn)
     }
@@ -1058,7 +1251,7 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
     if (opts.isHiddenMatch) {
       const tag = document.createElement('span')
       tag.className = 'lt-file-hidden-pill'
-      tag.textContent = 'hidden'
+      tag.textContent = uiText('hiddenTagLabel')
       btn.append(tag)
     }
 
@@ -1111,8 +1304,8 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
     const moreBtn = document.createElement('button')
     moreBtn.type = 'button'
     moreBtn.className = 'lt-icon-btn lt-file-open-tab'
-    moreBtn.title = `More actions for ${item.name}`
-    moreBtn.setAttribute('aria-label', `More actions for ${item.name}`)
+    moreBtn.title = `${uiText('moreActions')}: ${item.name}`
+    moreBtn.setAttribute('aria-label', `${uiText('moreActions')}: ${item.name}`)
     moreBtn.append(createIcon('more'))
     moreBtn.addEventListener('click', (e) => {
       e.stopPropagation()
@@ -1227,8 +1420,8 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
     const moreBtn = document.createElement('button')
     moreBtn.type = 'button'
     moreBtn.className = 'lt-icon-btn lt-file-open-tab'
-    moreBtn.title = `More actions for ${node.name}`
-    moreBtn.setAttribute('aria-label', `More actions for ${node.name}`)
+    moreBtn.title = `${uiText('moreActions')}: ${node.name}`
+    moreBtn.setAttribute('aria-label', `${uiText('moreActions')}: ${node.name}`)
     moreBtn.append(createIcon('more'))
     moreBtn.addEventListener('click', (e) => {
       e.stopPropagation()
@@ -1253,7 +1446,7 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
         const empty = document.createElement('div')
         empty.className = 'lt-muted lt-folder-empty'
         empty.style.paddingLeft = `${24 + (depth + 1) * 12}px`
-        empty.textContent = 'Empty folder'
+        empty.textContent = uiText('emptyFolderLabel')
         childrenEl.append(empty)
       }
       wrap.append(childrenEl)
@@ -1405,7 +1598,7 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
       if (!hasVisible && !query && hiddenRules.length > 0) {
         const note = document.createElement('div')
         note.className = 'lt-muted lt-empty-note'
-        note.textContent = 'All files are currently hidden.'
+        note.textContent = uiText('allFilesHiddenNote')
         rootDrop.append(note)
       }
       listEl.append(rootDrop)
@@ -1483,7 +1676,7 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
           const hint = document.createElement('div')
           hint.className = 'lt-muted lt-folder-empty'
           hint.style.paddingLeft = '20px'
-          hint.textContent = 'Right-click any file or folder to assign here'
+          hint.textContent = uiText('customGroupAssignHint')
           ul.append(hint)
         } else {
           for (const item of groupFiles) {
@@ -1548,6 +1741,17 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
     element: root,
     setOpen,
     isOpen: () => open,
+    setActiveTab,
+    getActiveTab: () => activeTab,
+
+    setOutline(entries, currentLine = 0, onJump, opts = {}) {
+      outlineEntries = entries
+      outlineCurrentLine = currentLine
+      if (onJump !== undefined) outlineOnJump = onJump
+      if (opts.activeRel !== undefined) outlineActiveRel = opts.activeRel
+      if (opts.heatmapByKey !== undefined) outlineHeatmap = normalizeHeatmapMap(opts.heatmapByKey)
+      renderOutlineTab()
+    },
 
     setFiles(nextFiles, opts = {}) {
       const nextDir = opts.projectDir ?? currentProjectDir
@@ -1567,7 +1771,8 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
       }
       files = nextFiles
       dirs = opts.dirs ?? []
-      if (opts.isRemote) {
+      isRemoteProject = Boolean(opts.isRemote)
+      if (isRemoteProject) {
         title.textContent = uiText('remoteFiles')
         title.title = opts.projectDir ?? ''
       } else {
@@ -1607,6 +1812,12 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
 
     setPinnedHeatmap(data) {
       pinnedHeatmap = data
+      if (data) {
+        outlineEntries = data.entries
+        if (data.activeRel !== undefined) outlineActiveRel = data.activeRel
+        if (data.heatmapByKey !== undefined) outlineHeatmap = normalizeHeatmapMap(data.heatmapByKey)
+        renderOutlineTab()
+      }
       renderPinnedHeatmap()
     },
 
@@ -1618,6 +1829,34 @@ export function createFileSidebar(options: FileSidebarOptions): FileSidebarContr
           prevImageMtimes.set(rel, ts)
         }
       }
+      renderList()
+    },
+
+    refreshLocale() {
+      root.setAttribute('aria-label', uiText('projectFilesAria'))
+      primaryTabBar.setAttribute('aria-label', uiText('projectFilesAria'))
+      title.textContent = isRemoteProject ? uiText('remoteFiles') : uiText('projectFiles')
+      saveBtn.title = uiText('saveFile', { keys: formatShortcut('save') })
+      saveBtnText.textContent = uiText('saveBtnLabel')
+      refreshBtn.title = uiText('refreshFilesTitle')
+      refreshBtn.setAttribute('aria-label', uiText('refreshFiles'))
+      closeBtn.title = uiText('hideProjectFiles')
+      closeBtn.setAttribute('aria-label', uiText('closeProjectFiles'))
+      filesTabLabel.textContent = uiText('filesTab')
+      outlineTabLabel.textContent = uiText('outlineTab')
+      modeSeg.setAttribute('aria-label', uiText('sidebarViewModeAria'))
+      catModeBtn.textContent = uiText('sidebarCategoriesTab')
+      catModeBtn.title = uiText('sidebarCategoriesTitle')
+      folderModeBtn.textContent = uiText('sidebarFoldersTab')
+      folderModeBtn.title = uiText('sidebarFoldersTitle')
+      newFileBtn.title = uiText('sidebarNewFile')
+      newFileBtn.setAttribute('aria-label', uiText('sidebarNewFile'))
+      newFolderBtn.title = uiText('sidebarNewFolder')
+      newFolderBtn.setAttribute('aria-label', uiText('sidebarNewFolder'))
+      filterInput.placeholder = uiText('filterFilesPlaceholder')
+      filterInput.setAttribute('aria-label', uiText('filterFilesAria'))
+      renderPinnedHeatmap()
+      renderOutlineTab()
       renderList()
     },
 

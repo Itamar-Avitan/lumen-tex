@@ -8,9 +8,10 @@ import { after, test } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { CollabStatus, IgnoreManagerState, MergePreview, PushPreflight } from '../../src/protocol'
-import { LocalTransport } from '../transport/index'
+import { LocalTransport, SshTransport, listAllRemoteWorkspaces, type SshTargetSpec } from '../transport/index'
+import { isWslUncPath } from '../transport/ssh-resolve'
 import { withAskpass } from './askpass'
-import { LocalCollabBackend, type CollabProbe } from './backend'
+import { LocalCollabBackend, normalizeNumstatRenamePath, normalizeRemoteUrlOrOverleafId, validateRemoteName, type CollabProbe } from './backend'
 import { classifyRemote, redactUrl } from './classify'
 import { detectCollabStatus, evaluateCollabClassification } from './detect'
 import { redact, withRegisteredSecret } from './redact'
@@ -1307,5 +1308,443 @@ test('Commit & Push, Ignore Manager (.gitignore + untrack), and per-remote .over
     if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL
     else process.env.GIT_CONFIG_GLOBAL = prevGlobal
     server.close()
+  }
+})
+
+test('Milestone 1: validateRemoteName, collab.addRemote normalization/SSH, gitDiffStat -M/Unicode, gitResolveMerge missing subdir, and Overleaf tip preflight', async () => {
+  // 1. validateRemoteName hardening
+  for (const bad of ['', '.', '..', 'a..b', '.hidden', 'origin.lock', '-evil', 'bad name']) {
+    assert.throws(() => validateRemoteName(bad), /invalid_params/, `Expected rejection for ${bad}`)
+  }
+  assert.equal(validateRemoteName('overleaf'), 'overleaf')
+  assert.equal(validateRemoteName('my-remote_2'), 'my-remote_2')
+
+  // 2. normalizeRemoteUrlOrOverleafId
+  const hex24 = '65f1a2b3c4d5e6f7a8b9c0d1'
+  assert.equal(normalizeRemoteUrlOrOverleafId(hex24), `https://git.overleaf.com/${hex24}`)
+  assert.equal(
+    normalizeRemoteUrlOrOverleafId(`https://www.overleaf.com/project/${hex24}`),
+    `https://git.overleaf.com/${hex24}`
+  )
+  assert.equal(
+    normalizeRemoteUrlOrOverleafId(`https://git.overleaf.com/${hex24}.git`),
+    `https://git.overleaf.com/${hex24}`
+  )
+  assert.equal(
+    normalizeRemoteUrlOrOverleafId('https://github.com/acme/paper.git'),
+    'https://github.com/acme/paper.git'
+  )
+  for (const badUrl of [
+    '',
+    'http://git.overleaf.com/65f1a2b3c4d5e6f7a8b9c0d1',
+    'https://user:pass@git.overleaf.com/65f1a2b3c4d5e6f7a8b9c0d1',
+    'https://git.overleaf.com/65f1a2b3c4d5e6f7a8b9c0d1\nfoo',
+    'file:///tmp/repo.git',
+    'git@github.com:acme/paper.git'
+  ]) {
+    assert.throws(() => normalizeRemoteUrlOrOverleafId(badUrl), /invalid_params/, `Expected URL rejection for ${badUrl}`)
+  }
+
+  // 3. collab.addRemote rejects non-git repo, adds & updates local remote, and routes SSH git_remote_set
+  const nonRepo = path.join(tmp, 'add-remote-non-repo')
+  await fs.mkdir(nonRepo, { recursive: true })
+  const repo = path.join(tmp, 'add-remote-repo')
+  await fs.mkdir(repo, { recursive: true })
+  execFileSync('git', ['init', repo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', repo, 'config', 'user.email', 'a@example.com'])
+  execFileSync('git', ['-C', repo, 'config', 'user.name', 'Alice'])
+  await fs.writeFile(path.join(repo, 'main.tex'), 'hello\n')
+  execFileSync('git', ['-C', repo, 'add', 'main.tex'])
+  execFileSync('git', ['-C', repo, 'commit', '-m', 'init'])
+
+  let activeDir = nonRepo
+  let activeTransport: import('../transport/index').CompileTransport = new LocalTransport()
+  const host = mockHost({
+    capabilities: ['storage:own', 'settings:own', 'secrets:own'],
+    results: { 'secrets.protection': { status: 'os-keyring' } }
+  })
+  const worker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        registerCollabHandlers(orca, {
+          resolveTarget: async () => ({
+            projectDir: activeDir,
+            rootDir: activeDir,
+            workspace: null,
+            transport: activeTransport
+          })
+        })
+      }
+    },
+    { host }
+  )
+
+  try {
+    await assert.rejects(
+      () => worker.request('collab.addRemote', { name: 'overleaf', urlOrId: hex24 }),
+      /action_failed/
+    )
+
+    activeDir = repo
+    const added = (await worker.request('collab.addRemote', {
+      name: 'overleaf',
+      urlOrId: `https://www.overleaf.com/project/${hex24}`
+    })) as { ok: boolean; remoteUrl?: string; status: CollabStatus }
+    assert.equal(added.ok, true)
+    assert.equal(added.remoteUrl, `https://git.overleaf.com/${hex24}`)
+    assert.equal(added.status.overleaf?.projectId, hex24)
+    assert.equal(
+      execFileSync('git', ['-C', repo, 'remote', 'get-url', 'overleaf'], { encoding: 'utf8' }).trim(),
+      `https://git.overleaf.com/${hex24}`
+    )
+
+    const hex2 = '77f1a2b3c4d5e6f7a8b9c0d2'
+    const updated = (await worker.request('collab.addRemote', {
+      name: 'overleaf',
+      urlOrId: hex2
+    })) as { ok: boolean; remoteUrl?: string; status: CollabStatus }
+    assert.equal(updated.ok, true)
+    assert.equal(updated.remoteUrl, `https://git.overleaf.com/${hex2}`)
+    assert.equal(
+      execFileSync('git', ['-C', repo, 'remote', 'get-url', 'overleaf'], { encoding: 'utf8' }).trim(),
+      `https://git.overleaf.com/${hex2}`
+    )
+
+    const sshCalls: Array<{ op: string; payload: Record<string, unknown> }> = []
+    activeTransport = {
+      kind: 'ssh',
+      async execHelper(op: string, payload: Record<string, unknown>) {
+        sshCalls.push({ op, payload })
+        if (op === 'collab_probe') {
+          return {
+            ok: true,
+            isGitRepo: true,
+            topLevel: '/remote/paper',
+            projectRelToTop: '',
+            branch: 'main',
+            head: 'a'.repeat(40),
+            upstream: null,
+            remotes: [{ name: 'overleaf', fetchUrl: `https://git.overleaf.com/${hex24}`, pushUrl: null }],
+            trackingCounts: null,
+            fetchHeadMtimeMs: null,
+            gitConfigMtimeMs: 1,
+            overleafSyncFile: null,
+            review: { legacy: false, v2: false, tracked: false, ignored: false, uncommitted: 0 },
+            ghPath: null
+          }
+        }
+        if (op === 'git_remote_set') {
+          return { ok: true, remoteUrl: payload.url }
+        }
+        return { ok: true, ahead: 0, behind: 0 }
+      }
+    } as unknown as import('../transport/index').CompileTransport
+    const sshRes = (await worker.request('collab.addRemote', { name: 'overleaf', urlOrId: hex24 })) as {
+      ok: boolean
+      remoteUrl?: string
+    }
+    assert.equal(sshRes.ok, true)
+    assert.equal(sshRes.remoteUrl, `https://git.overleaf.com/${hex24}`)
+    assert.ok(sshCalls.some((c) => c.op === 'git_remote_set' && c.payload.remote === 'overleaf'))
+  } finally {
+    await worker.deactivate()
+  }
+
+  // 4. gitDiffStat -c core.quotepath=false and -M rename parsing
+  assert.equal(normalizeNumstatRenamePath('old.tex => new.tex'), 'new.tex')
+  assert.equal(normalizeNumstatRenamePath('sections/{old => new}.tex'), 'sections/new.tex')
+  assert.equal(normalizeNumstatRenamePath('{ => sub}/file.tex'), 'sub/file.tex')
+
+  const renRepo = path.join(tmp, 'rename-unicode-repo')
+  await fs.mkdir(path.join(renRepo, 'sections'), { recursive: true })
+  execFileSync('git', ['init', renRepo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', renRepo, 'config', 'user.email', 'a@example.com'])
+  execFileSync('git', ['-C', renRepo, 'config', 'user.name', 'Alice'])
+  await fs.writeFile(path.join(renRepo, 'sections', 'old.tex'), 'Line 1\nLine 2\nLine 3\nLine 4\n')
+  await fs.writeFile(path.join(renRepo, 'café.tex'), 'Original\n')
+  execFileSync('git', ['-C', renRepo, 'add', '.'])
+  execFileSync('git', ['-C', renRepo, 'commit', '-m', 'base'])
+  await fs.rename(path.join(renRepo, 'sections', 'old.tex'), path.join(renRepo, 'sections', 'new.tex'))
+  await fs.writeFile(path.join(renRepo, 'sections', 'new.tex'), 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5\n')
+  await fs.writeFile(path.join(renRepo, 'café.tex'), 'Updated\n')
+  execFileSync('git', ['-C', renRepo, 'add', '-A'])
+  execFileSync('git', ['-C', renRepo, 'commit', '-m', 'rename and unicode'])
+
+  const renBackend = new LocalCollabBackend(renRepo)
+  const ds = await renBackend.gitDiffStat({ base: 'HEAD~1', target: 'HEAD', unified0: true })
+  assert.ok(ds.numstat.some((n) => n.rel === 'sections/new.tex'), 'Expected clean destination path sections/new.tex')
+  assert.ok(ds.numstat.some((n) => n.rel === 'café.tex'), 'Expected unquoted UTF-8 path café.tex')
+
+  // 5. gitResolveMerge creates missing subdirectories on modify/delete conflicts
+  const mdBare = path.join(tmp, 'md-bare.git')
+  const mdOther = path.join(tmp, 'md-other')
+  const mdLocal = path.join(tmp, 'md-local')
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', mdBare], { stdio: 'ignore' })
+  execFileSync('git', ['clone', mdBare, mdOther], { stdio: 'ignore' })
+  execFileSync('git', ['-C', mdOther, 'config', 'user.email', 'o@example.com'])
+  execFileSync('git', ['-C', mdOther, 'config', 'user.name', 'Other'])
+  execFileSync('git', ['-C', mdOther, 'checkout', '-B', 'main'], { stdio: 'ignore' })
+  await fs.mkdir(path.join(mdOther, 'chapters', 'sub'), { recursive: true })
+  await fs.writeFile(path.join(mdOther, 'chapters', 'sub', 'sec.tex'), 'base\n')
+  execFileSync('git', ['-C', mdOther, 'add', '.'])
+  execFileSync('git', ['-C', mdOther, 'commit', '-m', 'base'])
+  execFileSync('git', ['-C', mdOther, 'push', '-u', 'origin', 'main'])
+
+  execFileSync('git', ['clone', mdBare, mdLocal], { stdio: 'ignore' })
+  execFileSync('git', ['-C', mdLocal, 'config', 'user.email', 'l@example.com'])
+  execFileSync('git', ['-C', mdLocal, 'config', 'user.name', 'Local'])
+  execFileSync('git', ['-C', mdLocal, 'rm', '-r', 'chapters'])
+  execFileSync('git', ['-C', mdLocal, 'commit', '-m', 'delete chapters locally'])
+
+  await fs.writeFile(path.join(mdOther, 'chapters', 'sub', 'sec.tex'), 'modified on remote\n')
+  execFileSync('git', ['-C', mdOther, 'commit', '-am', 'modify on remote'])
+  execFileSync('git', ['-C', mdOther, 'push', 'origin', 'main'])
+  execFileSync('git', ['-C', mdLocal, 'fetch', 'origin'])
+
+  const mdBackend = new LocalCollabBackend(mdLocal)
+  const mergeRes = await mdBackend.gitSync({ action: 'merge', remote: 'origin', branch: 'main', targetBranch: 'main' })
+  assert.equal(mergeRes.ok, false)
+  assert.ok(mergeRes.conflicts?.includes('chapters/sub/sec.tex'))
+
+  // Parent directory chapters/sub does not exist in mdLocal yet; gitResolveMerge must mkdir -p safely
+  const resolved = await mdBackend.gitResolveMerge({
+    action: 'complete',
+    resolutions: [{ rel: 'chapters/sub/sec.tex', text: 'custom resolved text\n' }]
+  })
+  assert.equal(resolved.ok, true, resolved.stderr)
+  assert.equal(await fs.readFile(path.join(mdLocal, 'chapters', 'sub', 'sec.tex'), 'utf8'), 'custom resolved text\n')
+
+  // 6. Overleaf unfetched remote tip blocks filtered-tree preflight & push cleanly instead of orphan commit-tree
+  const olUnfetched = path.join(tmp, 'ol-unfetched')
+  const olRemoteBare = path.join(tmp, 'ol-unfetched-remote.git')
+  await fs.mkdir(olUnfetched, { recursive: true })
+  execFileSync('git', ['init', '--bare', '--initial-branch=master', olRemoteBare], { stdio: 'ignore' })
+  execFileSync('git', ['init', olUnfetched], { stdio: 'ignore' })
+  execFileSync('git', ['-C', olUnfetched, 'config', 'user.email', 'u@example.com'])
+  execFileSync('git', ['-C', olUnfetched, 'config', 'user.name', 'User'])
+  await fs.writeFile(path.join(olUnfetched, 'main.tex'), 'hello\n')
+  await fs.writeFile(path.join(olUnfetched, '.overleafignore'), 'notes.tex\n')
+  await fs.writeFile(path.join(olUnfetched, 'notes.tex'), 'secret\n')
+  execFileSync('git', ['-C', olUnfetched, 'add', '.'])
+  execFileSync('git', ['-C', olUnfetched, 'commit', '-m', 'init'])
+  // Use OVERLEAF_HOST_OVERRIDE-like classification via overleaf remote + .overleaf-sync, never fetched
+  await fs.writeFile(path.join(olUnfetched, '.overleaf-sync'), JSON.stringify({ projectId: hex24 }))
+  execFileSync('git', ['-C', olUnfetched, 'remote', 'add', 'overleaf', `https://git.overleaf.com/${hex24}`])
+  const olHost = mockHost({
+    capabilities: ['storage:own', 'settings:own', 'secrets:own'],
+    results: { 'secrets.protection': { status: 'os-keyring' } }
+  })
+  let olOrca!: OrcaWorkerApi
+  const olWorker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        olOrca = orca
+      }
+    },
+    { host: olHost }
+  )
+  try {
+    const pfBlocked = await collabPushPreflight({
+      orca: olOrca,
+      projectDir: olUnfetched,
+      transport: new LocalTransport()
+    })
+    assert.match(pfBlocked.blocked ?? '', /not fetched yet/i)
+  } finally {
+    await olWorker.deactivate()
+  }
+})
+
+test('Milestone 1: WSL UNC paths in ssh-resolve.ts and SshTransport.dispose() process & ControlMaster cleanup', async () => {
+  // 1. WSL UNC path detection
+  assert.equal(isWslUncPath('\\\\wsl.localhost\\Ubuntu\\home\\alice\\paper'), true)
+  assert.equal(isWslUncPath('\\\\wsl$\\Debian\\home\\alice\\paper'), true)
+  assert.equal(isWslUncPath('//wsl.localhost/Ubuntu/home/alice/paper'), true)
+  assert.equal(isWslUncPath('/Users/alice/paper'), false)
+
+  const wsList = await listAllRemoteWorkspaces(null, {
+    listWorkspaces: async () => [
+      { id: 'w-wsl1', name: 'wsl1', path: '\\\\wsl.localhost\\Ubuntu\\home\\a\\paper', branch: 'main', hostId: 'local' },
+      { id: 'w-wsl2', name: 'wsl2', path: '\\\\wsl$\\Ubuntu\\home\\a\\paper', branch: 'main', hostId: null },
+      { id: 'w-wsl3', name: 'wsl3', path: '//wsl.localhost/Ubuntu/home/a/paper', branch: 'main', hostId: 'local' },
+      { id: 'w-local', name: 'local', path: '/Users/a/paper', branch: 'main', hostId: 'local' }
+    ]
+  })
+  assert.deepEqual(
+    wsList.local.map((w) => w.id),
+    ['w-local']
+  )
+
+  // 2. SshTransport.dispose() aborts active execHelper calls, kills tracked children, and sends ssh -O exit
+  const { EventEmitter } = await import('node:events')
+  const { PassThrough } = await import('node:stream')
+  const spawnedCmds: Array<{ args: string[]; killed: string[] }> = []
+  const fakeSpawn = ((_cmd: string, args: string[]) => {
+    const child = new EventEmitter() as InstanceType<typeof EventEmitter> & {
+      stdin: NodeJS.WritableStream
+      stdout: NodeJS.ReadableStream
+      stderr: NodeJS.ReadableStream
+      killed: string[]
+      kill: (sig?: string) => boolean
+      unref: () => void
+    }
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    const killed: string[] = []
+    child.killed = killed
+    child.unref = () => {}
+    child.kill = (sig = 'SIGTERM') => {
+      killed.push(sig)
+      if (!args.includes('-O')) {
+        queueMicrotask(() => child.emit('close', null))
+      }
+      return true
+    }
+    spawnedCmds.push({ args, killed })
+    if (args.includes('-O') && args.includes('exit')) {
+      queueMicrotask(() => child.emit('close', 0))
+    }
+    return child as unknown as ReturnType<typeof spawn>
+  }) as unknown as typeof spawn
+
+  const target: SshTargetSpec = { destination: 'remote-box', host: 'remote-box', label: 'remote-box' }
+  const ssh = new SshTransport({
+    workspace: { id: 'ws-ssh', name: 'paper', path: '/home/a/paper', branch: 'main', hostId: 'ssh:remote-box' },
+    deps: {
+      target,
+      helperSrc: 'print("{}")',
+      spawnImpl: fakeSpawn,
+      controlDir: '/tmp'
+    }
+  })
+
+  const pending = ssh.execHelper('ping', {})
+  await new Promise((r) => setTimeout(r, 20))
+  ssh.dispose()
+  await assert.rejects(() => pending, /aborted|AbortError/i)
+  assert.ok(spawnedCmds.some((c) => !c.args.includes('-O') && c.killed.includes('SIGTERM')))
+  assert.ok(spawnedCmds.some((c) => c.args.includes('-O') && c.args.includes('exit')))
+  await assert.rejects(() => ssh.execHelper('ping', {}), /disposed|aborted/i)
+})
+
+test('Cycle 4: collab.addRemote initializes git repository when initGit=true (local + SSH)', async () => {
+  const nonGitDir = path.join(tmp, 'add-remote-init-git')
+  await fs.mkdir(nonGitDir, { recursive: true })
+  await fs.writeFile(path.join(nonGitDir, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n')
+
+  const host = mockHost({ capabilities: ['storage:own', 'settings:own', 'secrets:own'] })
+  const worker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        registerCollabHandlers(orca, {
+          resolveTarget: async () => ({
+            projectDir: nonGitDir,
+            rootDir: nonGitDir,
+            workspace: null,
+            transport: new LocalTransport()
+          })
+        })
+      }
+    },
+    { host }
+  )
+  try {
+    // Without initGit=true, non-git folder fails cleanly
+    await assert.rejects(
+      () =>
+        worker.request('collab.addRemote', {
+          name: 'origin',
+          urlOrId: 'https://github.com/acme/paper.git'
+        }),
+      /not a Git repository/i
+    )
+
+    // With initGit=true, initializes git and adds remote
+    const added = (await worker.request('collab.addRemote', {
+      name: 'overleaf',
+      urlOrId: '65f1a2b3c4d5e6f7a8b9c0d1',
+      initGit: true
+    })) as { ok: boolean; remoteUrl?: string; status: CollabStatus }
+    assert.equal(added.ok, true)
+    assert.equal(added.remoteUrl, 'https://git.overleaf.com/65f1a2b3c4d5e6f7a8b9c0d1')
+    assert.equal(added.status.isGitRepo, true)
+    assert.equal(execFileSync('git', ['-C', nonGitDir, 'remote', 'get-url', 'overleaf'], { encoding: 'utf8' }).trim(), 'https://git.overleaf.com/65f1a2b3c4d5e6f7a8b9c0d1')
+
+    // Calling again with initGit=true on an already-initialized repo succeeds idempotently
+    const updated = (await worker.request('collab.addRemote', {
+      name: 'origin',
+      urlOrId: 'https://github.com/acme/paper.git',
+      initGit: true
+    })) as { ok: boolean; remoteUrl?: string }
+    assert.equal(updated.ok, true)
+    assert.equal(updated.remoteUrl, 'https://github.com/acme/paper.git')
+  } finally {
+    await worker.deactivate()
+  }
+
+  // SSH backend dispatches git_init + git_remote_set when initGit=true
+  const sshOps: string[] = []
+  let sshIsGit = false
+  const sshHost = mockHost({ capabilities: ['storage:own', 'settings:own', 'secrets:own'] })
+  const sshWorker = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        registerCollabHandlers(orca, {
+          resolveTarget: async () => ({
+            projectDir: '/remote/paper',
+            rootDir: '/remote/paper',
+            workspace: { id: 'ws-gi', name: 'p', path: '/remote/paper', branch: null, hostId: 'ssh:box' },
+            transport: {
+              kind: 'ssh',
+              execHelper: async (op: string) => {
+                sshOps.push(op)
+                if (op === 'collab_probe') {
+                  return {
+                    ok: true,
+                    isGitRepo: sshIsGit,
+                    repoRoot: sshIsGit ? '/remote/paper' : null,
+                    projectRelToTop: '',
+                    branch: sshIsGit ? 'main' : null,
+                    head: null,
+                    dirtyCount: 0,
+                    remotes: [],
+                    tracking: null,
+                    ahead: 0,
+                    behind: 0,
+                    hasMergeHead: false,
+                    conflictFiles: [],
+                    ghPath: null,
+                    gitUserName: null,
+                    review: { legacy: false, v2: false }
+                  }
+                }
+                if (op === 'git_init') {
+                  sshIsGit = true
+                  return { ok: true }
+                }
+                if (op === 'git_remote_set') {
+                  return { ok: true, remoteUrl: 'https://github.com/acme/paper.git' }
+                }
+                return { ok: true }
+              }
+            } as unknown as LocalTransport
+          })
+        })
+      }
+    },
+    { host: sshHost }
+  )
+  try {
+    const sshRes = (await sshWorker.request('collab.addRemote', {
+      name: 'origin',
+      urlOrId: 'https://github.com/acme/paper.git',
+      initGit: true
+    })) as { ok: boolean }
+    assert.equal(sshRes.ok, true)
+    assert.ok(sshOps.includes('git_init'))
+    assert.ok(sshOps.includes('git_remote_set'))
+  } finally {
+    await sshWorker.deactivate()
   }
 })

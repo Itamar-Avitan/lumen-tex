@@ -118,8 +118,17 @@ function similarity(a: string, b: string): number {
 
 async function syncOverlayDir(overlayDir: string, rootDir: string, mergedOverlays: Map<string, string>): Promise<string[]> {
   const desired = new Map<string, { target: string; buf: Buffer; sha256: string }>()
+  let rootReal: string | null = null
   for (const [file, text] of mergedOverlays) {
-    const rel = path.relative(rootDir, file)
+    let rel = path.relative(rootDir, file)
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      rootReal ??= await realpath(rootDir).catch(() => path.resolve(rootDir))
+      const fileReal = await realpath(file).catch(async () => {
+        const dirReal = await realpath(path.dirname(file)).catch(() => null)
+        return dirReal ? path.join(dirReal, path.basename(file)) : path.resolve(file)
+      })
+      rel = path.relative(rootReal, fileReal)
+    }
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue
     const normRel = rel.split(path.sep).join('/')
     const buf = Buffer.from(text, 'utf8')
@@ -308,6 +317,7 @@ async function buildWorkDir(
   overlayFiles: string[],
   opts: {
     outDir?: string
+    ensureRealDirs?: string[]
     symlinkFn?: (target: string, dest: string) => Promise<void>
     maxCopyFiles?: number
     maxCopyBytes?: number
@@ -318,6 +328,13 @@ async function buildWorkDir(
   const ancestorDirs = new Set<string>([''])
   for (const rel of overlaidSet) {
     let cur = path.posix.dirname(rel)
+    while (cur && cur !== '.') {
+      ancestorDirs.add(cur)
+      cur = path.posix.dirname(cur)
+    }
+  }
+  for (const rawDir of opts.ensureRealDirs ?? []) {
+    let cur = rawDir.split(path.sep).join('/').replace(/^\/+|\/+$/g, '')
     while (cur && cur !== '.') {
       ancestorDirs.add(cur)
       cur = path.posix.dirname(cur)
@@ -610,18 +627,27 @@ export class LocalTransport implements CompileTransport {
     const mergedOverlays = mergeOverlays(overlays, virtualOverlays)
 
     await mkdir(outDir, { recursive: true })
-    const overlayFiles = await syncOverlayDir(overlayDir, ctx.rootDir, mergedOverlays)
+    const projReal = ctx.projectDir ? await realpath(ctx.projectDir).catch(() => path.resolve(ctx.projectDir)) : null
+    const rootReal = await realpath(ctx.rootDir).catch(() => path.resolve(ctx.rootDir))
+    const useProjHierarchy = Boolean(projReal && projReal !== rootReal && isPathInside(projReal, rootReal))
+    const relRootFromProj = useProjHierarchy ? path.relative(projReal!, rootReal) : ''
+    const stageBaseDir = useProjHierarchy ? projReal! : ctx.rootDir
+
+    const overlayFiles = await syncOverlayDir(overlayDir, stageBaseDir, mergedOverlays)
     const workDirPath = `${path.resolve(overlayDir)}-work`
     let activeWorkDir: string | undefined
+    let activeOverlayDir = overlayDir
     if (overlayFiles.length > 0) {
       try {
-        await buildWorkDir(workDirPath, ctx.rootDir, overlayDir, overlayFiles, {
+        await buildWorkDir(workDirPath, stageBaseDir, overlayDir, overlayFiles, {
           outDir,
+          ensureRealDirs: relRootFromProj ? [relRootFromProj] : undefined,
           symlinkFn: this.symlinkFn,
           maxCopyFiles: this.maxWorkCopyFiles,
           maxCopyBytes: this.maxWorkCopyBytes
         })
-        activeWorkDir = workDirPath
+        activeWorkDir = relRootFromProj ? path.join(workDirPath, relRootFromProj) : workDirPath
+        activeOverlayDir = relRootFromProj ? path.join(overlayDir, relRootFromProj) : overlayDir
       } catch (err) {
         await rm(workDirPath, { recursive: true, force: true }).catch(() => {})
         const msg = err instanceof Error ? err.message : String(err)
@@ -671,8 +697,11 @@ export class LocalTransport implements CompileTransport {
       searchDirs: toolInfo.dirs,
       useLatexmk,
       outDir,
-      overlayDir,
+      projectDir: ctx.projectDir,
+      overlayDir: activeOverlayDir,
+      overlayBaseDir: overlayDir,
       workDir: activeWorkDir,
+      workBaseDir: activeWorkDir ? workDirPath : undefined,
       overlayFiles,
       shellEscape,
       trustProjectLatexmkrc,
@@ -692,8 +721,10 @@ export class LocalTransport implements CompileTransport {
           flsPath: res.pdfPath.replace(/\.pdf$/, '.fls'),
           projectDir: ctx.projectDir ?? ctx.rootDir,
           rootDir: ctx.rootDir,
-          overlayDir,
+          overlayDir: activeOverlayDir,
+          overlayBaseDir: overlayDir,
           workDir: activeWorkDir,
+          workBaseDir: activeWorkDir ? workDirPath : undefined,
           outDir,
           extra: engine
         }).catch(() => null)
@@ -734,14 +765,25 @@ export class LocalTransport implements CompileTransport {
     })
   }
 
-  private synctexFor(build: BuildSynctexState) {
+  private synctexFor(build: BuildSynctexState & { projectDir?: string }) {
     if (build.synctex) return build.synctex
     const base = path.basename(build.root).replace(/\.[^.]+$/, '')
+    const projectDir = build.projectDir
+    const relRoot =
+      projectDir && projectDir !== build.rootDir && isPathInside(path.resolve(projectDir), path.resolve(build.rootDir))
+        ? path.relative(path.resolve(projectDir), path.resolve(build.rootDir))
+        : ''
+    const workBaseDir = build.overlayDir ? `${path.resolve(build.overlayDir)}-work` : undefined
+    const workDir = workBaseDir ? (relRoot ? path.join(workBaseDir, relRoot) : workBaseDir) : undefined
+    const overlayDir = build.overlayDir ? (relRoot ? path.join(build.overlayDir, relRoot) : build.overlayDir) : undefined
     build.synctex = createSynctex({
       synctexPath: path.join(build.outDir, `${base}.synctex.gz`),
       rootDir: build.rootDir,
-      overlayDir: build.overlayDir,
-      workDir: build.overlayDir ? `${path.resolve(build.overlayDir)}-work` : undefined
+      projectDir,
+      overlayDir,
+      overlayBaseDir: build.overlayDir,
+      workDir,
+      workBaseDir
     })
     return build.synctex
   }

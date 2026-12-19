@@ -166,6 +166,8 @@ export type HelperOp =
   | 'git_ignore_read'
   | 'git_ignore_write'
   | 'git_untrack_paths'
+  | 'git_remote_set'
+  | 'read_out_bbl'
   | 'git_diff_stat'
   | 'git_show_file'
   | 'git_fetch_commit'

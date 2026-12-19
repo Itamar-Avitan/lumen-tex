@@ -209,20 +209,27 @@ function getPageColumnInfo(data: ParsedSynctex, page: number, records: SynctexRe
   const cached = data._pageColInfo.get(page)
   if (cached) return cached
 
-  let maxPageX = 0
+  let maxBoxX = 0
+  let maxAnyX = 0
   let hasRealTextBoxes = false
   for (const r of records) {
     if (r.kind === '[' || r.kind === 'v') continue
     const rx1 = r.x + Math.max(0, r.w)
-    if (rx1 > maxPageX) maxPageX = rx1
-    if (r.w >= 18) hasRealTextBoxes = true
+    if (rx1 > maxAnyX) maxAnyX = rx1
+    if (r.kind === 'h' || r.kind === '(') {
+      if (rx1 > maxBoxX) maxBoxX = rx1
+      if (r.w >= 18) hasRealTextBoxes = true
+    } else if (r.kind !== 'k' && r.kind !== 'g' && r.w >= 18) {
+      hasRealTextBoxes = true
+    }
   }
+  const maxPageX = maxBoxX > 0 ? maxBoxX : maxAnyX
   let hasLeftCol = false
   let hasRightCol = false
   if (maxPageX > 200) {
     const mid = maxPageX * 0.52
     for (const r of records) {
-      if (r.kind === '[' || r.kind === 'v' || r.w < 30) continue
+      if (r.kind === '[' || r.kind === 'v' || r.kind === 'k' || r.kind === 'g' || r.w < 30) continue
       const rx0 = r.x
       const rx1 = r.x + r.w
       if (rx1 <= mid && rx0 >= 40) hasLeftCol = true
@@ -280,7 +287,8 @@ export function inverseOnParsed(data: ParsedSynctex | null, page: number, x: num
     return a.area < b.area
   }
 
-  for (const record of candidates) {
+  const wideThreshold = colInfo.maxPageX * 0.65
+  const measured = candidates.map((record) => {
     const rw = record.w > 0 ? record.w : 0
     const rh = record.h > 0 ? record.h : 8
     const rd = record.d > 0 ? record.d : 2.5
@@ -295,27 +303,48 @@ export function inverseOnParsed(data: ParsedSynctex | null, page: number, x: num
 
     const isRealBox = rw > 0
     const isMarginNoise = colInfo.hasRealTextBoxes && rw > 0 && rw < 18 && rx1 < 48
-    const isWideWrapper = colInfo.hasTwoColumns && rw > colInfo.maxPageX * 0.65
-    const inX = dx <= 4
-    const inY = dy <= 4
+    return { record, rw, height, dx, dy, isRealBox, isMarginNoise }
+  })
 
-    let tier = 5
-    if (inX && inY && isRealBox && !isMarginNoise && !isWideWrapper) tier = 0
-    else if (inX && dy <= 14 && isRealBox && !isMarginNoise && !isWideWrapper) tier = 1
-    else if (inX && isRealBox && !isMarginNoise && !isWideWrapper) tier = 2
-    else if (inX && dy <= 14 && !isMarginNoise) tier = 3
-    else if (inY && isRealBox && !isMarginNoise) tier = 4
+  for (const m of measured) {
+    const isWideCandidate = m.isRealBox && m.rw > wideThreshold
+    const hasFinerInner =
+      isWideCandidate &&
+      !colInfo.hasTwoColumns &&
+      measured.some(
+        (inner) =>
+          inner !== m &&
+          !inner.isMarginNoise &&
+          inner.record.kind !== 'k' &&
+          inner.dy <= 14 &&
+          inner.dx <= 64 &&
+          inner.rw < m.rw * 0.65
+      )
+    const isWideWrapper = isWideCandidate && (colInfo.hasTwoColumns || hasFinerInner)
+    const inX = m.dx <= 4
+    const inY = m.dy <= 4
 
-    const mappedFile = data.files.get(record.tag) ?? ''
+    let tier = 6
+    if (!isWideWrapper) {
+      if (inX && inY && m.isRealBox && !m.isMarginNoise) tier = 0
+      else if (inX && m.dy <= 14 && m.isRealBox && !m.isMarginNoise) tier = 1
+      else if (inX && m.isRealBox && !m.isMarginNoise) tier = 2
+      else if (inY && m.dx <= 36 && !m.isMarginNoise) tier = 3
+      else if (inX && m.dy <= 14 && !m.isMarginNoise) tier = 4
+      else if (inY && m.isRealBox && !m.isMarginNoise) tier = 4
+      else tier = 5
+    }
+
+    const mappedFile = data.files.get(m.record.tag) ?? ''
     const isTex = /\.(?:tex|ltx|latex)$/i.test(mappedFile)
     const cand: ScoredCandidate = {
-      record,
+      record: m.record,
       tier,
-      tallPenalty: height > 30 ? 1 : 0,
+      tallPenalty: m.height > 30 ? 1 : 0,
       nonTexPenalty: isTex ? 0 : 1,
-      area: (rw > 0 ? rw : 1) * height,
-      dx,
-      dy
+      area: (m.rw > 0 ? m.rw : 1) * m.height,
+      dx: m.dx,
+      dy: m.dy
     }
 
     if (!best || isBetter(cand, best)) {
@@ -398,7 +427,10 @@ function mapInputs(
   rootDir: string,
   overlayDir: string | undefined,
   posix: boolean,
-  workDir?: string
+  workDir?: string,
+  projectDir?: string,
+  workBaseDir?: string,
+  overlayBaseDir?: string
 ): ParsedSynctex {
   const p = posix ? path.posix : path
   const sep = posix ? '/' : path.sep
@@ -407,8 +439,12 @@ function mapInputs(
     file = p.normalize(file)
     if (workDir && (file === workDir || file.startsWith(workDir + sep))) {
       file = p.join(rootDir, p.relative(workDir, file))
+    } else if (workBaseDir && projectDir && (file === workBaseDir || file.startsWith(workBaseDir + sep))) {
+      file = p.join(projectDir, p.relative(workBaseDir, file))
     } else if (overlayDir && (file === overlayDir || file.startsWith(overlayDir + sep))) {
       file = p.join(rootDir, p.relative(overlayDir, file))
+    } else if (overlayBaseDir && projectDir && (file === overlayBaseDir || file.startsWith(overlayBaseDir + sep))) {
+      file = p.join(projectDir, p.relative(overlayBaseDir, file))
     }
     if (!p.extname(file)) file += '.tex'
     return file
@@ -421,12 +457,18 @@ export function createSynctex({
   synctexPath,
   rootDir,
   overlayDir,
-  workDir
+  workDir,
+  projectDir,
+  workBaseDir,
+  overlayBaseDir
 }: {
   synctexPath: string
   rootDir: string
   overlayDir?: string
   workDir?: string
+  projectDir?: string
+  workBaseDir?: string
+  overlayBaseDir?: string
 }) {
   let cached: { mtime: number; data: ParsedSynctex } | null = null
 
@@ -436,7 +478,7 @@ export function createSynctex({
     if (cached && cached.mtime === info.mtimeMs) return cached.data
     try {
       const text = gunzipSync(await readFile(synctexPath), { maxOutputLength: MAX_SYNCTEX_GUNZIP_BYTES }).toString('utf8')
-      const data = mapInputs(parseSynctex(text), rootDir, overlayDir, false, workDir)
+      const data = mapInputs(parseSynctex(text), rootDir, overlayDir, false, workDir, projectDir, workBaseDir, overlayBaseDir)
       cached = { mtime: info.mtimeMs, data }
       return data
     } catch {

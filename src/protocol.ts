@@ -78,12 +78,20 @@ export type PictureAnswer =
   | FailedPicture
   | { status: 'unavailable'; message: string }
 
+export interface IssueQuickFix {
+  kind: 'usepackage' | 'shell-escape' | 'cite-resolve' | 'tlmgr'
+  value: string
+  label?: string
+}
+
 export interface Issue {
   severity: 'error' | 'warning' | 'badbox'
   file: string | null
   line: number | null
   message: string
   requirement?: string
+  code?: string
+  fix?: IssueQuickFix
 }
 
 export interface Requirement {
@@ -738,6 +746,26 @@ declare module 'orca' {
       input: Loc & { rel: string; recursive?: boolean }
       output: { ok: true; rel: string; kind: 'file' | 'dir' }
     }
+    'project.exportBundleStart': {
+      input: Loc & { stripComments?: boolean; excludeUnused?: boolean; includeBbl?: boolean }
+      output: {
+        ok: boolean
+        exportId: string
+        filename: string
+        totalBytes: number
+        chunks: number
+        fileCount: number
+        omittedUnused: string[]
+        strippedFiles: number
+        includedBbl: boolean
+        warnings: string[]
+        message?: string
+      }
+    }
+    'project.exportBundleChunk': {
+      input: { exportId: string; index: number }
+      output: { index: number; total: number; data: string }
+    }
     'project.getTreePrefs': {
       input: Loc
       output: ProjectTreePrefs
@@ -782,6 +810,10 @@ declare module 'orca' {
         postscript: boolean
         message: string | null
       }
+    }
+    'tex.installPackage': {
+      input: Loc & { package: string }
+      output: { ok: boolean; terminalId?: string; message?: string }
     }
     'tex.locate': {
       input: { sha256: string; bytes: number; text?: string }
@@ -867,11 +899,11 @@ declare module 'orca' {
       }
     }
     'review.gitLog': {
-      input: { sessionId?: string; projectDir?: string; limit?: number }
+      input: Loc & { limit?: number }
       output: { isGitRepo: boolean; branch: string | null; head: string | null; commits: GitCommitInfo[] }
     }
     'review.gitDiff': {
-      input: { sessionId?: string; projectDir?: string; baseRev: string; targetRev: string; file?: string }
+      input: Loc & { baseRev: string; targetRev: string; file?: string }
       output: { isGitRepo: boolean; baseRev: string; targetRev: string; files: GitDiffFile[] }
     }
     'review.startLatexDiffPdf': {
@@ -895,7 +927,7 @@ declare module 'orca' {
       output: { index: number; total: number; data: string }
     }
     'review.overleafStatus': {
-      input: { sessionId?: string; projectDir?: string }
+      input: Loc
       output: {
         configured: boolean
         projectId: string | null
@@ -916,6 +948,10 @@ declare module 'orca' {
     'collab.setOverride': {
       input: Loc & { override: CollabTierOverride }
       output: CollabStatus
+    }
+    'collab.addRemote': {
+      input: Loc & { name: string; urlOrId: string; initGit?: boolean }
+      output: { ok: boolean; remoteUrl?: string; message?: string; status: CollabStatus }
     }
     'collab.verifyOverleafToken': {
       input: Loc
@@ -1036,6 +1072,22 @@ declare module 'orca' {
         duplicateOf?: string
         summary?: string
         bibFile?: string
+        message?: string
+      }
+    }
+    'bib.search': {
+      input: Loc & { query: string }
+      output: {
+        ok: boolean
+        results: Array<{
+          doi?: string
+          title: string
+          authors: string
+          year?: string
+          venue?: string
+          bibtex?: string
+          key?: string
+        }>
         message?: string
       }
     }

@@ -55,14 +55,43 @@ export const VENUE_LIMITS: readonly VenueSeed[] = [
     unit: 'pages',
     limit: 8,
     cameraReadyBonus: 1,
-    matches: ['acl', 'emnlp', 'naacl', 'eacl', 'coling']
+    matches: ['acl', 'acl_latex', 'emnlp', 'naacl', 'eacl', 'coling']
   },
   {
     id: 'aaai',
     venue: 'AAAI',
     unit: 'pages',
     limit: 7,
-    matches: ['aaai25', 'aaai24', 'aaai']
+    cameraReadyBonus: 1,
+    matches: ['aaai2026', 'aaai2025', 'aaai25', 'aaai24', 'aaai']
+  },
+  {
+    id: 'ieee',
+    venue: 'IEEEtran',
+    unit: 'pages',
+    limit: 8,
+    matches: ['ieeetran', 'ieeeconf']
+  },
+  {
+    id: 'acm',
+    venue: 'acmart',
+    unit: 'pages',
+    limit: 10,
+    matches: ['acmart']
+  },
+  {
+    id: 'llncs',
+    venue: 'LNCS',
+    unit: 'pages',
+    limit: 12,
+    matches: ['llncs']
+  },
+  {
+    id: 'jmlr',
+    venue: 'JMLR',
+    unit: 'pages',
+    limit: 30,
+    matches: ['jmlr', 'jmlr2e']
   },
   {
     id: 'nature',
@@ -145,12 +174,21 @@ function matchVenueSeed(name: string): VenueSeed | null {
   return null
 }
 
+const CAMERA_READY_OPTIONS = new Set([
+  'final',
+  'accepted',
+  'preprint',
+  'camera-ready',
+  'nonanonymous',
+  'anonymous=false'
+])
+
 export function isCameraReadyDocument(opts: {
   documentClassOptions?: readonly string[]
   preambleText?: string
 }): boolean {
   const options = (opts.documentClassOptions ?? []).map((o) => o.trim().toLowerCase())
-  if (options.includes('final') || options.includes('accepted')) return true
+  if (options.some((o) => CAMERA_READY_OPTIONS.has(o))) return true
   if (opts.preambleText) {
     const stripped = opts.preambleText.replace(/(^|[^\\])%.*$/gm, '$1')
     // Respect template mode macros like `\newcommand{\papermode}{review}` where `\usepackage[accepted]`
@@ -160,10 +198,18 @@ export function isCameraReadyDocument(opts: {
       const modeVal = modeMacro[1].toLowerCase()
       return modeVal === 'camera_ready' || modeVal === 'camera-ready' || modeVal === 'accepted' || modeVal === 'final'
     }
-    if (/\\usepackage\s*\[\s*[^\]]*\b(?:accepted|final)\b[^\]]*\]\s*\{(?:icml|neurips|iclr|acl|emnlp)/i.test(stripped)) {
+    for (const m of stripped.matchAll(/\\usepackage\s*\[([^\]]+)\]\s*\{[^}]+\}/gi)) {
+      const pkgOpts = m[1]
+        .split(',')
+        .map((o) => o.trim().toLowerCase())
+        .filter(Boolean)
+      if (pkgOpts.some((o) => CAMERA_READY_OPTIONS.has(o))) {
+        return true
+      }
+    }
+    if (/\\(?:iclrfinalcopy|neuripsfinalcopy|cvprfinalcopy|aclfinalcopy|preprintcopy)\b/i.test(stripped)) {
       return true
     }
-    if (/\\iclrfinalcopy\b/i.test(stripped)) return true
   }
   return false
 }

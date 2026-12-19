@@ -1,0 +1,61 @@
+% !TEX program = pdflatex
+% !LUMEN budget = 8pages
+% SPDX-License-Identifier: CC0-1.0
+% Public Domain (CC0 1.0): you may use, modify, and publish documents based on this template without attribution.
+
+\documentclass[11pt,twocolumn]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\title{Conference Paper Title}
+\author{Anonymous Authors\\Submitted for Review}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Concise summary of the research question, methodology, and main empirical findings in 150 words or fewer.
+\end{abstract}
+
+\section{Introduction}\label{sec:intro}
+Motivate the problem, summarize prior work~\cite{shannon1948}, and list the paper's contributions.
+
+\section{Method}\label{sec:method}
+Define the model and training objective cleanly:
+\begin{equation}
+  \hat{\theta} = \arg\min_{\theta} \frac{1}{N} \sum_{i=1}^{N} \ell\bigl(f_\theta(x_i), y_i\bigr) + \lambda \|\theta\|_2^2. \label{eq:obj}
+\end{equation}
+Equation~\eqref{eq:obj} is referenced throughout Section~\ref{sec:experiments}.
+
+\section{Experiments}\label{sec:experiments}
+Report quantitative comparisons in Table~\ref{tab:main}.
+
+\begin{table}[t]
+  \centering
+  \caption{Main benchmark results.}
+  \label{tab:main}
+  \begin{tabular}{@{}lcc@{}}
+    \toprule
+    Method & Score ($\uparrow$) & Runtime (s) \\
+    \midrule
+    Baseline & 76.4 & 4.2 \\
+    Ours & \textbf{85.9} & \textbf{2.8} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Conclusion}\label{sec:conclusion}
+Summarize findings, limitations, and future directions.
+
+\begin{thebibliography}{9}
+\bibitem{shannon1948}
+Claude E. Shannon.
+\newblock A mathematical theory of communication.
+\newblock \emph{Bell System Technical Journal}, 27(3):379--423, 1948.
+\end{thebibliography}
+
+\end{document}

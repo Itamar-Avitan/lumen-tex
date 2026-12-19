@@ -4,10 +4,11 @@
 
 \documentclass[11pt]{article}
 \usepackage{amsmath, amssymb}
+\usepackage{booktabs}
 \usepackage{graphicx}
 \usepackage{hyperref}
 
-\title{Untitled}
+\title{Untitled Article}
 \author{Your Name}
 \date{\today}
 
@@ -15,7 +16,7 @@
 \maketitle
 
 \begin{abstract}
-A short summary of the document.
+A short summary of the document, stating the problem, method, and key findings.
 \end{abstract}
 
 \section{Introduction}\label{sec:intro}
@@ -23,7 +24,24 @@ Write here. Inline math looks like $e^{i\pi} + 1 = 0$, and a numbered equation l
 \begin{equation}
   \int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}. \label{eq:gauss}
 \end{equation}
-Equation~\eqref{eq:gauss} is referenced from Section~\ref{sec:intro}. You can also cite works like~\cite{knuth1984} or paste any DOI / arXiv ID to auto-populate a \texttt{.bib} file.
+Equation~\eqref{eq:gauss} is referenced from Section~\ref{sec:intro}. You can cite inline bibliography entries such as~\cite{knuth1984}, or add a \texttt{.bib} file with \verb|\bibliography{refs}| (or paste any DOI / arXiv ID to auto-populate it).
+
+\section{Results}\label{sec:results}
+Table~\ref{tab:summary} illustrates a clean publication-style table using \texttt{booktabs}.
+
+\begin{table}[ht]
+  \centering
+  \caption{Example comparison across baselines.}
+  \label{tab:summary}
+  \begin{tabular}{@{}lcc@{}}
+    \toprule
+    Method & Metric A & Metric B \\
+    \midrule
+    Baseline & 0.82 & 12.4 \\
+    Proposed & \textbf{0.94} & \textbf{8.1} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
 
 \begin{itemize}
   \item A \textbf{bold} point.

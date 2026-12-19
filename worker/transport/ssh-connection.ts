@@ -2,7 +2,7 @@
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
 // Argv-only OpenSSH process runner with persistent ControlMaster multiplexing,
 // stale socket recovery, SSH agent socket discovery, cached remote helper, and 96 MiB binary-safe stdout buffering.
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { lstat, readdir, unlink } from 'node:fs/promises'
@@ -195,6 +195,73 @@ const establishedMasters = new Set<string>()
 const establishingMasters = new Map<string, Promise<void>>()
 const hostQueues = new Map<string, { active: number; waiting: Array<() => void> }>()
 
+export interface TrackedSshMaster {
+  controlKey: string
+  target: SshTargetSpec
+  controlPath: string
+  destination: string
+  sshBinary: string
+  spawnImpl: typeof spawn
+  env: NodeJS.ProcessEnv
+}
+
+export interface SshProcessTracker {
+  processes: Set<ChildProcess>
+  masters: Map<string, TrackedSshMaster>
+}
+
+export function createSshProcessTracker(): SshProcessTracker {
+  return {
+    processes: new Set(),
+    masters: new Map()
+  }
+}
+
+export function disposeSshTracker(tracker: SshProcessTracker): void {
+  for (const child of tracker.processes) {
+    try {
+      child.stdin?.end()
+    } catch {
+      // Ignore
+    }
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // Ignore
+    }
+  }
+  tracker.processes.clear()
+
+  for (const master of tracker.masters.values()) {
+    establishedMasters.delete(master.controlKey)
+    try {
+      const proc = master.spawnImpl(
+        master.sshBinary,
+        ['-o', `ControlPath=${master.controlPath}`, '-O', 'exit', '--', master.destination],
+        {
+          env: master.env,
+          windowsHide: true,
+          stdio: 'ignore'
+        }
+      )
+      proc?.on?.('error', () => {})
+      proc?.unref?.()
+      const killTimer = setTimeout(() => {
+        try {
+          proc?.kill?.('SIGKILL')
+        } catch {
+          // Ignore
+        }
+      }, 3000)
+      killTimer.unref?.()
+      proc?.on?.('close', () => clearTimeout(killTimer))
+    } catch {
+      // Ignore
+    }
+  }
+  tracker.masters.clear()
+}
+
 function abortError(): Error {
   return Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' })
 }
@@ -279,7 +346,8 @@ function spawnSshOnce(
     keepStdinOpen = false,
     timeoutMs,
     maxStdoutBytes,
-    spawnImpl
+    spawnImpl,
+    tracker
   }: {
     env: NodeJS.ProcessEnv
     signal?: AbortSignal
@@ -288,6 +356,7 @@ function spawnSshOnce(
     timeoutMs: number
     maxStdoutBytes: number
     spawnImpl: typeof spawn
+    tracker?: SshProcessTracker
   }
 ): Promise<{ code: number; stdout: Buffer; stderr: string }> {
   if (signal?.aborted) {
@@ -300,10 +369,16 @@ function spawnSshOnce(
       windowsHide: true,
       stdio: [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe']
     })
+    tracker?.processes.add(child)
 
     const onAbort = () => {
       try {
         child.stdin?.end()
+      } catch {
+        // Ignore
+      }
+      try {
+        child.kill('SIGTERM')
       } catch {
         // Ignore
       }
@@ -358,6 +433,7 @@ function spawnSshOnce(
 
     const cleanup = () => {
       clearTimeout(timer)
+      tracker?.processes.delete(child)
       signal?.removeEventListener('abort', onAbort)
       try {
         child.stdin?.end()
@@ -368,11 +444,19 @@ function spawnSshOnce(
 
     child.on('error', (error) => {
       cleanup()
+      if (signal?.aborted) {
+        reject(abortError())
+        return
+      }
       reject(error)
     })
 
     child.on('close', (code) => {
       cleanup()
+      if (signal?.aborted) {
+        reject(abortError())
+        return
+      }
       if (overflowed) {
         reject(new Error(`SSH helper stdout exceeded ${maxStdoutBytes} bytes.`))
         return
@@ -458,7 +542,8 @@ export async function runSshHelper<T = Record<string, unknown>>(
     home = os.homedir(),
     tmpDir = os.tmpdir(),
     uid = null,
-    idempotent = false
+    idempotent = false,
+    tracker
   }: {
     timeoutMs?: number
     maxStdoutBytes?: number
@@ -472,6 +557,7 @@ export async function runSshHelper<T = Record<string, unknown>>(
     tmpDir?: string
     uid?: number | string | null
     idempotent?: boolean
+    tracker?: SshProcessTracker
   } = {}
 ): Promise<T> {
   if (signal?.aborted) throw abortError()
@@ -526,6 +612,17 @@ export async function runSshHelper<T = Record<string, unknown>>(
     releaseSlot = await acquireHostSlot(controlKey, signal)
 
     const runAttempt = async () => {
+      if (tracker && controlPath && platform !== 'win32' && destination) {
+        tracker.masters.set(controlKey, {
+          controlKey,
+          target,
+          controlPath,
+          destination,
+          sshBinary,
+          spawnImpl,
+          env
+        })
+      }
       let res = await spawnSshOnce(sshBinary, cachedArgs, {
         env,
         signal,
@@ -533,7 +630,8 @@ export async function runSshHelper<T = Record<string, unknown>>(
         keepStdinOpen,
         timeoutMs,
         maxStdoutBytes,
-        spawnImpl
+        spawnImpl,
+        tracker
       })
       if (res.code === HELPER_CACHE_MISS_CODE) {
         res = await spawnSshOnce(sshBinary, uploadArgs, {
@@ -543,7 +641,8 @@ export async function runSshHelper<T = Record<string, unknown>>(
           keepStdinOpen,
           timeoutMs,
           maxStdoutBytes,
-          spawnImpl
+          spawnImpl,
+          tracker
         })
       }
       return res

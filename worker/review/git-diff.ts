@@ -393,7 +393,7 @@ export async function gitDiff({
             (
               await runArgv(
                 git,
-                ['-C', realRoot, 'diff', '--no-color', '-U3', safeBase, ...(safeFile ? ['--', safeFile] : [])],
+                ['-C', realRoot, '-c', 'core.quotepath=false', 'diff', '--no-color', '-U3', safeBase, ...(safeFile ? ['--', safeFile] : [])],
                 {
                   cwd: realRoot,
                   timeoutMs: 30_000,
@@ -430,7 +430,7 @@ export async function gitDiff({
         const newPath = path.join(tmpDir, 'new.tex')
         await fs.writeFile(oldPath, oldBuf)
         await fs.writeFile(newPath, overlayText, 'utf8')
-        const diffRes = await runArgv(git, ['diff', '--no-index', '--no-color', '-U3', '--', oldPath, newPath], {
+        const diffRes = await runArgv(git, ['-c', 'core.quotepath=false', 'diff', '--no-index', '--no-color', '-U3', '--', oldPath, newPath], {
           cwd: tmpDir,
           timeoutMs: 10_000,
           maxOutputBytes: MAX_DIFF_BYTES
@@ -460,7 +460,7 @@ export async function gitDiff({
     }
   }
 
-  const args = ['-C', realRoot, 'diff', '--no-color', '-U3']
+  const args = ['-C', realRoot, '-c', 'core.quotepath=false', 'diff', '--no-color', '-U3']
   if (safeTarget === 'WORKTREE' || safeTarget === 'OVERLAY') {
     if (safeBase !== 'WORKTREE' && safeBase !== 'OVERLAY') args.push(safeBase)
   } else {
@@ -519,7 +519,10 @@ async function runLocalLatexDiffPdf({
   const git = tools.git || 'git'
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    PATH: [...toolInfo.dirs, process.env.PATH ?? ''].join(path.delimiter)
+    PATH: [...toolInfo.dirs, process.env.PATH ?? ''].join(path.delimiter),
+    openout_any: 'p',
+    openin_any: 'p',
+    shell_escape: 'f'
   }
 
   const chk = await runArgv(git, ['-C', realRoot, 'rev-parse', '--is-inside-work-tree'], { cwd: realRoot, env, timeoutMs: 10_000 })
@@ -538,7 +541,7 @@ async function runLocalLatexDiffPdf({
         '--main',
         mainRel,
         '--latexopt',
-        '-interaction=nonstopmode',
+        '-interaction=nonstopmode -no-shell-escape',
         '-o',
         outPdf
       ]

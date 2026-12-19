@@ -1442,3 +1442,471 @@ test('remote-helper.py list_files dirs + create_folder/create_file/move_entry/de
   assert.equal(await fs.lstat(unsupportedDst).catch(() => null), null)
   assert.equal(await fs.readFile(path.join(ws, 'dir_a', 'inside.tex'), 'utf8'), 'ok\n')
 })
+
+test('Milestone 4: remote-helper.py parity for engine, root, scan, security, review CAS, and git_remote_set', async () => {
+  const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-m4-helper-'))
+  try {
+    await fs.mkdir(path.join(ws, 'chapters'), { recursive: true })
+    await fs.writeFile(
+      path.join(ws, 'main.tex'),
+      [
+        '% !TeX program = pdflatex-dev',
+        '\\documentclass[final]{iclr2025_conference}',
+        '\\usepackage{luaotfload}',
+        '\\author{Alice Smith\\thanks{Equal contribution\\footnote{Note}}\\And Bob Jones\\AND alice smith}',
+        '\\begin{document}',
+        '\\section{Intro}',
+        'Hello world.',
+        '\\acks{We thank reviewers.}',
+        '\\end{document}'
+      ].join('\n')
+    )
+    await fs.writeFile(path.join(ws, 'chapters', 'ch1.tex'), '% !TeX root = "../main"\n\\section{Ch1}\n')
+    await fs.writeFile(path.join(ws, '.env'), 'SECRET=123\n')
+    await fs.writeFile(path.join(ws, 'nul.tex'), Buffer.from([0x61, 0x00, 0x62]))
+
+    // op_resolve_root strips quotes and falls back to .tex
+    const rootRes = runHelper<{ ok: boolean; rootRel: string; realWs?: string }>({
+      op: 'resolve_root',
+      workspaceRoot: ws,
+      fileRel: 'chapters/ch1.tex'
+    })
+    assert.equal(rootRes.ok, true)
+    assert.equal(rootRes.rootRel, 'main.tex')
+
+    // luaotfload routes to lualatex (not xelatex), while -dev magic normalizes engine
+    const engRes = runHelper<{ ok: boolean; engine: string }>({
+      op: 'choose_engine',
+      workspaceRoot: ws,
+      rootRel: 'main.tex',
+      setting: 'auto'
+    })
+    assert.equal(engRes.engine, 'pdflatex')
+
+    await fs.writeFile(
+      path.join(ws, 'lua_only.tex'),
+      '\\documentclass{article}\n\\usepackage{luaotfload}\n\\begin{document}Hi\\end{document}\n'
+    )
+    const luaEngRes = runHelper<{ ok: boolean; engine: string }>({
+      op: 'choose_engine',
+      workspaceRoot: ws,
+      rootRel: 'lua_only.tex',
+      setting: 'auto'
+    })
+    assert.equal(luaEngRes.engine, 'lualatex')
+
+    // op_read_tex NUL guard
+    const nulRead = runHelper<{ ok: boolean; error?: string }>({
+      op: 'read_tex',
+      workspaceRoot: ws,
+      rel: 'nul.tex'
+    })
+    assert.equal(nulRead.ok, false)
+    assert.equal(nulRead.error, 'binary_file_rejected')
+
+    // op_stat_inputs sensitive filter
+    const statRes = runHelper<{ ok: boolean; stats: Record<string, unknown> }>({
+      op: 'stat_inputs',
+      workspaceRoot: ws,
+      relPaths: ['main.tex', '.env']
+    })
+    assert.equal(statRes.ok, true)
+    assert.ok(statRes.stats['main.tex'])
+    assert.equal(statRes.stats['.env'], null)
+
+    // op_write_binary protected path guard
+    const binGuard = runHelper<{ ok: boolean; error?: string }>({
+      op: 'write_binary',
+      workspaceRoot: ws,
+      relDir: '.git',
+      stem: 'hack',
+      ext: 'png',
+      dataB64: Buffer.from('png').toString('base64')
+    })
+    assert.equal(binGuard.ok, false)
+    assert.equal(binGuard.error, 'path_traversal_rejected')
+
+    // op_scan_project unified venues, \And/\AND, multiline nested brace, case-insensitive dedup, \acks
+    const scanRes = runHelper<{
+      ok: boolean
+      project: { authorNames: string[]; hasThanks: boolean; venueBudget?: { venue: string } | null }
+    }>({
+      op: 'scan_project',
+      workspaceRoot: ws,
+      mainTexRel: 'main.tex',
+      outDirRel: 'out'
+    })
+    assert.equal(scanRes.ok, true)
+    assert.equal(scanRes.project.hasThanks, true)
+    assert.equal(scanRes.project.venueBudget?.venue, 'ICLR')
+    assert.deepEqual(scanRes.project.authorNames, ['Alice Smith', 'Bob Jones'])
+
+    // Allowlist SVG sanitizer & validate_remote_name & atomic CAS review_tree_write check via Python
+    const pyCode = [
+      'import json',
+      `p = ${JSON.stringify(helperPath)}`,
+      'ns = {"__name__": "test_mod"}',
+      'exec(compile(open(p, "rb").read(), p, "exec"), ns)',
+      'dirty = \'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><script>alert(1)</script><foreignObject><b>x</b></foreignObject><path d="M0 0" onclick="evil()"/></svg>\'',
+      'clean = ns["sanitize_svg_basic"](dirty)',
+      'assert "<script" not in clean and "foreignObject" not in clean and "onclick" not in clean and "<path" in clean, clean',
+      'for bad in (".", "..", "-origin"):',
+      '  try:',
+      '    ns["validate_remote_name"](bad)',
+      '    raise AssertionError(f"Expected ValueError for {bad}")',
+      '  except ValueError:',
+      '    pass',
+      'print("OK")'
+    ].join('\n')
+    const pyCheck = spawnSync('python3', ['-B', '-c', pyCode], {
+      encoding: 'utf8',
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }
+    })
+    assert.equal(pyCheck.status, 0, pyCheck.stderr)
+    assert.equal(pyCheck.stdout.trim(), 'OK')
+
+    // Atomic review_tree_write pre-CAS leaves disk clean on conflict
+    const casFail = runHelper<{ ok: boolean; conflicts: string[] }>({
+      op: 'review_tree_write',
+      workspaceRoot: ws,
+      writes: [
+        { rel: '.lumen-review/threads/t1.json', text: '{"schema":2}' },
+        { rel: '.lumen-review/threads/t2.json', text: '{"schema":2}' }
+      ],
+      expect: { '.lumen-review/threads/t2.json': 'deadbeef' }
+    })
+    assert.equal(casFail.ok, false)
+    assert.deepEqual(casFail.conflicts, ['.lumen-review/threads/t2.json'])
+    assert.equal(await fs.lstat(path.join(ws, '.lumen-review/threads/t1.json')).catch(() => null), null)
+  } finally {
+    await fs.rm(ws, { recursive: true, force: true })
+  }
+})
+
+test('Cycle 2 fixes: remote-helper.py read_out_bbl, rawBytes .pdf/.eps/.tiff, parity checks, subfolder preamble overlay, and atomic preamble fallback baseline', async () => {
+  const ws = path.join(tmp, 'cycle2-helper-ws')
+  const binDir = path.join(tmp, 'cycle2-helper-bin')
+  const fakeHome = path.join(tmp, 'cycle2-helper-home')
+  const outside = path.join(tmp, 'cycle2-outside')
+  await fs.mkdir(path.join(ws, 'paper'), { recursive: true })
+  await fs.mkdir(path.join(ws, 'shared'), { recursive: true })
+  await fs.mkdir(path.join(ws, 'figs'), { recursive: true })
+  await fs.mkdir(path.join(ws, 'build'), { recursive: true })
+  await fs.mkdir(binDir, { recursive: true })
+  await fs.mkdir(fakeHome, { recursive: true })
+  await fs.mkdir(outside, { recursive: true })
+  execFileSync('git', ['init', ws], { stdio: 'ignore' })
+
+  const env = { ...process.env, HOME: fakeHome }
+
+  // 1. op_read_binary rawBytes=true for .pdf, .eps, .tiff while preserving rawBytes=false behavior for .pdf
+  const pdfFixture = Buffer.from('%PDF-1.4\n%figure\n')
+  const epsFixture = Buffer.from('%!PS-Adobe-3.0 EPSF-3.0\n%%EOF\n')
+  const tiffFixture = Buffer.from([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00])
+  await fs.writeFile(path.join(ws, 'figs', 'vec.pdf'), pdfFixture)
+  await fs.writeFile(path.join(ws, 'figs', 'plot.eps'), epsFixture)
+  await fs.writeFile(path.join(ws, 'figs', 'scan.tiff'), tiffFixture)
+
+  const pdfPreviewOff = runHelper<{ ok: boolean; found: boolean; data: string }>({
+    op: 'read_binary',
+    workspaceRoot: ws,
+    texDirRel: '',
+    ref: 'figs/vec.pdf',
+    drawPdf: false
+  }, env)
+  assert.equal(pdfPreviewOff.found, true)
+  assert.equal(pdfPreviewOff.data, '')
+
+  const pdfRaw = runHelper<{ ok: boolean; found: boolean; mime: string; data: string; next: number | null }>({
+    op: 'read_binary',
+    workspaceRoot: ws,
+    texDirRel: '',
+    ref: 'figs/vec.pdf',
+    drawPdf: false,
+    rawBytes: true
+  }, env)
+  assert.equal(pdfRaw.found, true)
+  assert.equal(pdfRaw.mime, 'application/pdf')
+  assert.equal(Buffer.compare(Buffer.from(pdfRaw.data, 'base64'), pdfFixture), 0)
+
+  const epsRaw = runHelper<{ ok: boolean; found: boolean; mime: string; data: string }>({
+    op: 'read_binary',
+    workspaceRoot: ws,
+    texDirRel: '',
+    ref: 'figs/plot.eps',
+    drawPdf: false,
+    rawBytes: true
+  }, env)
+  assert.equal(epsRaw.found, true)
+  assert.equal(epsRaw.mime, 'application/postscript')
+  assert.equal(Buffer.compare(Buffer.from(epsRaw.data, 'base64'), epsFixture), 0)
+
+  const tiffRaw = runHelper<{ ok: boolean; found: boolean; mime: string; data: string }>({
+    op: 'read_binary',
+    workspaceRoot: ws,
+    texDirRel: '',
+    ref: 'figs/scan.tiff',
+    drawPdf: false,
+    rawBytes: true
+  }, env)
+  assert.equal(tiffRaw.found, true)
+  assert.equal(tiffRaw.mime, 'image/tiff')
+  assert.equal(Buffer.compare(Buffer.from(tiffRaw.data, 'base64'), tiffFixture), 0)
+
+  // 2. op_write_binary blocks PROTECTED_MUTABLE_SEGMENTS (.git, .orca, .lumen, .lumen-review)
+  for (const dir of ['.git', '.orca', '.lumen', '.lumen-review', 'sub/.lumen']) {
+    const wb = runHelper<{ ok: boolean; error?: string }>({
+      op: 'write_binary',
+      workspaceRoot: ws,
+      relDir: dir,
+      stem: 'x',
+      ext: 'png',
+      dataB64: Buffer.from('png').toString('base64')
+    }, env)
+    assert.equal(wb.ok, false)
+    assert.equal(wb.error, 'path_traversal_rejected')
+  }
+
+  // 3. Parity checks: validate_remote_name, validate_gh_endpoint (~()'!*), and op_git_remote_set
+  const parityPy = [
+    `p = ${JSON.stringify(helperPath)}`,
+    'ns = {"__name__": "parity_mod"}',
+    'exec(compile(open(p, "rb").read(), p, "exec"), ns)',
+    'for bad in ("", ".", "..", "a..b", ".hidden", "foo.lock", "-origin"):',
+    '  try:',
+    '    ns["validate_remote_name"](bad)',
+    '    raise AssertionError(f"Expected ValueError for {bad!r}")',
+    '  except ValueError:',
+    '    pass',
+    'ep = "repos/acme/paper/contents/figs/a~b(1)\'!*-.tex?ref=" + ("a" * 40)',
+    'assert ns["validate_gh_endpoint"](ep) == ep',
+    'print("PARITY_OK")'
+  ].join('\n')
+  const parityProc = spawnSync('python3', ['-B', '-c', parityPy], { encoding: 'utf8' })
+  assert.equal(parityProc.status, 0, parityProc.stderr)
+  assert.equal(parityProc.stdout.trim(), 'PARITY_OK')
+
+  const badRemoteBareHttps = runHelper<{ ok: boolean; error?: string }>({
+    op: 'git_remote_set',
+    workspaceRoot: ws,
+    remote: 'origin',
+    urlOrId: 'https://'
+  }, env)
+  assert.equal(badRemoteBareHttps.ok, false)
+
+  const olSet = runHelper<{ ok: boolean; remoteUrl?: string }>({
+    op: 'git_remote_set',
+    workspaceRoot: ws,
+    remote: 'overleaf',
+    urlOrId: 'https://git.overleaf.com/65f1a2b3c4d5e6f7a8b9c0d1.git'
+  }, env)
+  assert.equal(olSet.ok, true)
+  assert.equal(olSet.remoteUrl, 'https://git.overleaf.com/65f1a2b3c4d5e6f7a8b9c0d1')
+
+  // 4. op_compile subfolder root (\input{../shared/macros.tex}) overlay + op_read_out_bbl + atomic preamble fallback baseline
+  await fs.writeFile(path.join(ws, 'shared', 'macros.tex'), '\\newcommand{\\myMacro}{OK_DISK}\n')
+  await fs.writeFile(
+    path.join(ws, 'paper', 'main.tex'),
+    '\\documentclass{article}\n\\input{../shared/macros.tex}\n\\begin{document}\n\\myMacro\n\\end{document}\n'
+  )
+  await fs.writeFile(path.join(ws, 'build', 'main.bbl'), '\\begin{thebibliography}{1}\\bibitem{b1} Custom.\\end{thebibliography}\n')
+  await fs.writeFile(path.join(outside, 'secret.bbl'), 'SECRET_BBL')
+
+  const fakeKpse = path.join(binDir, 'kpsewhich')
+  await fs.writeFile(fakeKpse, '#!/bin/sh\necho /usr/share/texmf/mylatexformat.ltx\n', { mode: 0o755 })
+  const fakePdf = path.join(binDir, 'pdflatex')
+  await fs.writeFile(
+    fakePdf,
+    [
+      '#!/bin/sh',
+      'ini=0; has_fmt=0; fmt=""; job=""; out="."; base="main"',
+      'for a in "$@"; do',
+      '  case "$a" in',
+      '    -ini) ini=1 ;;',
+      '    -fmt=*) has_fmt=1; fmt="${a#-fmt=}" ;;',
+      '    -jobname=*) job="${a#-jobname=}" ;;',
+      '    -output-directory=*) out="${a#-output-directory=}" ;;',
+      '    *.tex) base="${a%.tex}"; base="${base##*/}" ;;',
+      '  esac',
+      'done',
+      'if [ "$ini" = "1" ]; then',
+      '  if grep -q "BROKEN_SHARED_MACRO" ../shared/macros.tex 2>/dev/null; then',
+      '    echo "FMT_BROKEN" > "${out}/${job}.fmt"',
+      '  else',
+      '    echo "FMT_OK" > "${out}/${job}.fmt"',
+      '  fi',
+      '  exit 0',
+      'fi',
+      'if [ "$has_fmt" = "1" ] && grep -q "FMT_BROKEN" "${out}/${fmt}.fmt" 2>/dev/null; then',
+      '  printf "./${base}.tex:2: Undefined control sequence.\\nl.2 \\\\brokenSharedMacro\\n" > "${out}/${base}.log"',
+      '  printf "%%PDF-1.4\\nBROKEN_FMT_PDF\\n" > "${out}/${base}.pdf"',
+      '  exit 1',
+      'fi',
+      'if [ "$has_fmt" = "0" ] && grep -q "BROKEN_SHARED_MACRO" ../shared/macros.tex 2>/dev/null; then',
+      '  printf "./${base}.tex:2: Undefined control sequence.\\nl.2 \\\\brokenSharedMacro\\n" > "${out}/${base}.log"',
+      '  exit 1',
+      'fi',
+      'if grep -q "FORCE_FMT_FAIL_PLAIN_OK" ../shared/macros.tex 2>/dev/null && [ "$has_fmt" = "1" ]; then',
+      '  printf "./${base}.tex:1: Format mismatch error.\\nl.1 \\\\fmtbad\\n" > "${out}/${base}.log"',
+      '  printf "%%PDF-1.4\\nFAILED_FMT_OUTPUT\\n" > "${out}/${base}.pdf"',
+      '  exit 1',
+      'fi',
+      'printf "%%PDF-1.4\\nCLEAN_PDF\\n" > "${out}/${base}.pdf"',
+      'echo "Output written on ${base}.pdf." > "${out}/${base}.log"',
+      'echo "\\\\begin{thebibliography}{1}CacheBBL\\\\end{thebibliography}" > "${out}/${base}.bbl"',
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  // Initial compile with disk macros.tex -> creates cache .bbl and .fmt
+  const compDisk = runHelper<{
+    ok: boolean
+    produced: boolean
+    usedPreamble: boolean
+    preambleKey: string
+    outDir: string
+  }>({
+    op: 'compile',
+    workspaceRoot: ws,
+    mainTexRel: 'paper/main.tex',
+    hostKey: 'ssh:box1',
+    engine: 'pdflatex',
+    useLatexmk: false,
+    precompilePreamble: true,
+    extraTexBinDir: binDir
+  }, env)
+  assert.equal(compDisk.ok, true)
+  assert.equal(compDisk.usedPreamble, true)
+
+  // op_read_out_bbl reads cache .bbl for default outDirRel=''
+  const bblDefault = runHelper<{ ok: boolean; found: boolean; text?: string; mtimeMs?: number }>({
+    op: 'read_out_bbl',
+    workspaceRoot: ws,
+    mainTexRel: 'paper/main.tex',
+    hostKey: 'ssh:box1',
+    outDirRel: ''
+  }, env)
+  assert.equal(bblDefault.ok, true)
+  assert.equal(bblDefault.found, true)
+  assert.match(bblDefault.text ?? '', /CacheBBL/)
+  assert.ok(typeof bblDefault.mtimeMs === 'number')
+
+  // op_read_out_bbl reads custom outDirRel='../build'
+  const bblCustom = runHelper<{ ok: boolean; found: boolean; text?: string }>({
+    op: 'read_out_bbl',
+    workspaceRoot: ws,
+    mainTexRel: 'paper/main.tex',
+    hostKey: 'ssh:box1',
+    outDirRel: '../build'
+  }, env)
+  assert.equal(bblCustom.found, true)
+  assert.match(bblCustom.text ?? '', /Custom/)
+
+  // op_read_out_bbl rejects escaping outDirRel='../../cycle2-outside'
+  const bblEscape = runHelper<{ ok: boolean; error?: string }>({
+    op: 'read_out_bbl',
+    workspaceRoot: ws,
+    mainTexRel: 'paper/main.tex',
+    hostKey: 'ssh:box1',
+    outDirRel: '../../cycle2-outside'
+  }, env)
+  assert.equal(bblEscape.ok, false)
+
+  // Overlay on shared/macros.tex updates preambleKey and runs pdflatex -ini in staged workDir
+  const compOv = runHelper<{
+    ok: boolean
+    produced: boolean
+    usedPreamble: boolean
+    preambleKey: string
+    logText: string
+  }>({
+    op: 'compile',
+    workspaceRoot: ws,
+    mainTexRel: 'paper/main.tex',
+    hostKey: 'ssh:box1',
+    engine: 'pdflatex',
+    useLatexmk: false,
+    precompilePreamble: true,
+    extraTexBinDir: binDir,
+    overlays: [
+      { rel: 'shared/macros.tex', contentB64: Buffer.from('\\newcommand{\\myMacro}{\\BROKEN_SHARED_MACRO}\n').toString('base64') }
+    ]
+  }, env)
+  assert.notEqual(compOv.preambleKey, compDisk.preambleKey)
+  assert.match(compOv.logText, /Undefined control sequence/)
+
+  // Step 3 (3-step multi-edit regression): updating shared/macros.tex overlay again to valid definition MUST compute a new preambleKey (never reuse stale .fmt) and succeed
+  const compFixed = runHelper<{
+    ok: boolean
+    produced: boolean
+    usedPreamble: boolean
+    preambleFresh: boolean
+    preambleKey: string
+    pdfB64: string | null
+  }>({
+    op: 'compile',
+    workspaceRoot: ws,
+    mainTexRel: 'paper/main.tex',
+    hostKey: 'ssh:box1',
+    engine: 'pdflatex',
+    useLatexmk: false,
+    precompilePreamble: true,
+    extraTexBinDir: binDir,
+    overlays: [
+      { rel: 'shared/macros.tex', contentB64: Buffer.from('\\newcommand{\\myMacro}{FIXED_OVERLAY_V3}\n').toString('base64') }
+    ]
+  }, env)
+  assert.equal(compFixed.ok, true)
+  assert.equal(compFixed.usedPreamble, true)
+  assert.equal(compFixed.preambleFresh, true)
+  assert.notEqual(compFixed.preambleKey, compOv.preambleKey)
+  assert.notEqual(compFixed.preambleKey, compDisk.preambleKey)
+  assert.match(Buffer.from(compFixed.pdfB64 ?? '', 'base64').toString('utf8'), /CLEAN_PDF/)
+
+  // probe_tools and git_init ops work directly
+  const probed = runHelper<{ ok: boolean; tools: Record<string, string | null>; tex: { kind: string } }>({
+    op: 'probe_tools',
+    workspaceRoot: ws,
+    extraTexBinDir: binDir
+  }, env)
+  assert.equal(probed.ok, true)
+  assert.equal(probed.tools.pdflatex, fakePdf)
+
+  const nonGit = path.join(tmp, 'cycle2-non-git')
+  await fs.mkdir(nonGit, { recursive: true })
+  const gi1 = runHelper<{ ok: boolean }>({ op: 'git_init', workspaceRoot: nonGit }, env)
+  assert.equal(gi1.ok, true)
+  const gi2 = runHelper<{ ok: boolean }>({ op: 'git_init', workspaceRoot: nonGit }, env)
+  assert.equal(gi2.ok, true)
+
+  // Atomic preamble fallback inside _op_compile_locked preserves single pre-build PDF baseline
+  const fbMain = path.join(ws, 'paper', 'fallback.tex')
+  await fs.writeFile(fbMain, '\\documentclass{article}\n\\input{../shared/macros.tex}\n\\begin{document}\nHi\n\\end{document}\n')
+  const compFb = runHelper<{
+    ok: boolean
+    produced: boolean
+    newlyProduced: boolean
+    usedPreamble: boolean
+    preambleFallbackEvaluated: boolean
+    pdfB64: string | null
+  }>({
+    op: 'compile',
+    workspaceRoot: ws,
+    mainTexRel: 'paper/fallback.tex',
+    hostKey: 'ssh:box1',
+    engine: 'pdflatex',
+    useLatexmk: false,
+    precompilePreamble: true,
+    extraTexBinDir: binDir,
+    overlays: [
+      { rel: 'shared/macros.tex', contentB64: Buffer.from('\\newcommand{\\myMacro}{FORCE_FMT_FAIL_PLAIN_OK}\n').toString('base64') }
+    ]
+  }, env)
+  assert.equal(compFb.ok, true)
+  assert.equal(compFb.usedPreamble, false)
+  assert.equal(compFb.newlyProduced, true)
+  assert.equal(compFb.produced, true)
+  assert.equal(compFb.preambleFallbackEvaluated, true)
+  assert.match(Buffer.from(compFb.pdfB64 ?? '', 'base64').toString('utf8'), /CLEAN_PDF/)
+})

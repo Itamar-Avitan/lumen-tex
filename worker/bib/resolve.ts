@@ -34,6 +34,22 @@ export interface BibResolveResult {
   message?: string
 }
 
+export interface CrossrefSearchItem {
+  doi?: string
+  title: string
+  authors: string
+  year?: string
+  venue?: string
+  bibtex?: string
+  key?: string
+}
+
+export interface BibSearchResult {
+  ok: boolean
+  results: CrossrefSearchItem[]
+  message?: string
+}
+
 export function normalizeDoi(raw: string): string {
   return raw
     .trim()
@@ -601,6 +617,158 @@ export async function resolveAndAddBib({
   return { ...res, added: Boolean(written.ok) }
 }
 
+function mapCrossrefTypeToBibtex(rawType: unknown): string {
+  switch (String(rawType ?? '').toLowerCase()) {
+    case 'proceedings-article':
+      return 'inproceedings'
+    case 'book':
+    case 'monograph':
+      return 'book'
+    case 'book-chapter':
+      return 'incollection'
+    case 'dissertation':
+      return 'phdthesis'
+    case 'report':
+      return 'techreport'
+    case 'posted-content':
+      return 'misc'
+    default:
+      return 'article'
+  }
+}
+
+function extractCrossrefYear(item: Record<string, unknown>): string {
+  for (const field of ['published', 'published-print', 'published-online', 'issued', 'created']) {
+    const obj = item[field]
+    if (obj && typeof obj === 'object' && 'date-parts' in obj) {
+      const parts = (obj as { 'date-parts'?: unknown })['date-parts']
+      if (Array.isArray(parts) && Array.isArray(parts[0]) && typeof parts[0][0] === 'number') {
+        const y = String(parts[0][0])
+        if (/^\d{4}$/.test(y)) return y
+      }
+    }
+  }
+  return ''
+}
+
+function formatCrossrefAuthors(rawAuthors: unknown): string {
+  if (!Array.isArray(rawAuthors)) return ''
+  const names: string[] = []
+  for (const a of rawAuthors) {
+    if (!a || typeof a !== 'object') continue
+    const rec = a as Record<string, unknown>
+    const family = typeof rec.family === 'string' ? rec.family.trim() : ''
+    const given = typeof rec.given === 'string' ? rec.given.trim() : ''
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    if (given && family) names.push(`${given} ${family}`)
+    else if (family || given || name) names.push(family || given || name)
+  }
+  return names.join(' and ')
+}
+
+export async function searchCrossrefBibliography(
+  query: string,
+  {
+    existingCitations = [],
+    fetchImpl = fetch,
+    timeoutMs = DEFAULT_TIMEOUT_MS
+  }: {
+    existingCitations?: ReadonlyArray<CitationEntry>
+    fetchImpl?: typeof fetch
+    timeoutMs?: number
+  } = {}
+): Promise<BibSearchResult> {
+  const cleanQuery = typeof query === 'string' ? query.trim().slice(0, 512) : ''
+  if (!cleanQuery) {
+    return { ok: false, results: [], message: 'Search query is required.' }
+  }
+
+  const deadlineAt = Date.now() + timeoutMs
+  const url = `https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(cleanQuery)}&rows=5`
+  const resp = await fetchTextWithBudget(
+    url,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json', 'User-Agent': USER_AGENT }
+    },
+    fetchImpl,
+    deadlineAt
+  )
+  if (!resp || !resp.ok) {
+    return {
+      ok: false,
+      results: [],
+      message: resp ? `Crossref search failed (HTTP ${resp.status}).` : 'Crossref search failed or timed out.'
+    }
+  }
+
+  let parsed: { message?: { items?: Array<Record<string, unknown>> } } | null = null
+  try {
+    parsed = JSON.parse(resp.text) as { message?: { items?: Array<Record<string, unknown>> } }
+  } catch {
+    parsed = null
+  }
+  const items = Array.isArray(parsed?.message?.items) ? parsed.message.items : null
+  if (!items) {
+    return { ok: false, results: [], message: 'Unexpected response format from Crossref.' }
+  }
+
+  const usedKeys = new Set(existingCitations.map((c) => c.key))
+  const results: CrossrefSearchItem[] = []
+  for (const item of items.slice(0, 5)) {
+    if (!item || typeof item !== 'object') continue
+    const titleRaw = Array.isArray(item.title) ? String(item.title[0] ?? '') : typeof item.title === 'string' ? item.title : ''
+    const title = escapeBibValue(titleRaw)
+    if (!title) continue
+    const authors = escapeBibValue(formatCrossrefAuthors(item.author))
+    const year = extractCrossrefYear(item)
+    const venueRaw = Array.isArray(item['container-title'])
+      ? String(item['container-title'][0] ?? '')
+      : Array.isArray(item['short-container-title'])
+        ? String(item['short-container-title'][0] ?? '')
+        : typeof item.publisher === 'string'
+          ? item.publisher
+          : ''
+    const venue = escapeBibValue(venueRaw)
+    const rawDoi = typeof item.DOI === 'string' ? normalizeDoi(item.DOI).replace(/[\x00-\x1f\x7f{}]/g, '') : ''
+    const doi = rawDoi ? escapeBibValue(rawDoi) || undefined : undefined
+
+    const key = buildNormalizedBibKey({ author: authors, year, title }, usedKeys)
+    usedKeys.add(key)
+
+    const bibType = mapCrossrefTypeToBibtex(item.type)
+    const fields: Array<[string, string]> = [
+      ['title', `{${title}}`],
+      ['author', authors],
+      [bibType === 'inproceedings' ? 'booktitle' : 'journal', venue],
+      ['year', year]
+    ]
+    if (typeof item.volume === 'string' && item.volume.trim()) fields.push(['volume', escapeBibValue(item.volume)])
+    if (typeof item.issue === 'string' && item.issue.trim()) fields.push(['number', escapeBibValue(item.issue)])
+    if (typeof item.page === 'string' && item.page.trim()) fields.push(['pages', escapeBibValue(item.page)])
+    if (doi) {
+      fields.push(['doi', escapeBibValue(doi)])
+      fields.push(['url', escapeBibValue(`https://doi.org/${doi}`)])
+    }
+    const bibLines = fields
+      .filter(([, val]) => Boolean(val))
+      .map(([name, val]) => `  ${name} = {${val}}`)
+    const bibtex = `@${bibType}{${key},\n${bibLines.join(',\n')}\n}`
+
+    results.push({
+      ...(doi ? { doi } : {}),
+      title,
+      authors,
+      ...(year ? { year } : {}),
+      ...(venue ? { venue } : {}),
+      bibtex,
+      key
+    })
+  }
+
+  return { ok: true, results }
+}
+
 export type BibResolvedTarget = ZoteroResolvedTarget
 
 export interface BibHandlerDeps extends ZoteroBibDeps {
@@ -654,6 +822,30 @@ export function registerBibHandlers(orca: OrcaWorkerApi, deps: BibHandlerDeps): 
       return resolveBibIdentifier(identifier, {
         existingCitations,
         bibFiles,
+        fetchImpl: deps.fetchImpl
+      })
+    }),
+    orca.panels.handle('bib.search', async (input) => {
+      const query = typeof input?.query === 'string' ? input.query.trim() : ''
+      if (!query) {
+        return { ok: false, results: [], message: 'Search query is required.' }
+      }
+      const target = await deps
+        .resolveTarget({
+          sessionId: input?.sessionId,
+          projectDir: input?.projectDir,
+          workspaceId: input?.workspaceId,
+          hostId: input?.hostId,
+          hostKey: input?.hostKey
+        })
+        .catch(() => null)
+      let existingCitations: CitationEntry[] = target?.scan?.citations ?? []
+      if (target && !target.scan && target.readBibFallback) {
+        const fb = await target.readBibFallback().catch(() => ({ citations: [], bibFiles: [] }))
+        existingCitations = fb.citations
+      }
+      return searchCrossrefBibliography(query, {
+        existingCitations,
         fetchImpl: deps.fetchImpl
       })
     }),
