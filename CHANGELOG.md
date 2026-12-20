@@ -2,7 +2,7 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-20
 
 ### Added
 - **5 Curated Templates, Multi-File Paper Project & `New from Template…` Modal**: Added self-contained CC0-1.0 starters (`templates/article.tex`, `beamer.tex`, `conference.tex`, `ieee.tex`, `letter.tex`) and a **Multi-File Paper Project** scaffold (`main.tex`, `sections/intro.tex`, `references.bib`) exposed through Orca's New File menu and an accessible in-editor template picker modal (`createTemplateModal`) supporting new file creation, scaffold creation, or insertion into an empty buffer.
