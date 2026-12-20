@@ -82,7 +82,8 @@ export async function boot(): Promise<void> {
   let suggestingMode = false, editorMode: EditorMode = 'visual', reviewAuthor = 'Author', agentEditLensOn = true
   const boundariesMode = readBoolPref(BOUNDARIES_PREF_KEY, false)
   let venueOverride: VenueBudgetOverride | null = null
-  let overlayTimer: number | null = null, waitStopped = false, cleaned = false
+  let overlayTimer: number | null = null, waitStopped = false, waitLoopRunning = false, cleaned = false
+  let attachInFlight = false, remoteCompileDisabledShown = false
   let editableProjectRels = new Set<string>()
   let secondaryView: EditorView | null = null, pdfPane: PdfPaneController | null = null
   let palette: PaletteController | null = null, shortcutsModal: ShortcutsModalController | null = null
@@ -91,7 +92,13 @@ export async function boot(): Promise<void> {
   let disposeLifecycle: (() => void) | null = null
   let currentColorScheme: 'light' | 'dark' = document.documentElement.classList.contains('dark') ? 'dark' : 'light'
 
-  const getLoc = (): Loc => ({ sessionId: sessionId || undefined, projectDir: projectDir || undefined, workspaceId: workspaceId ?? undefined, hostId: hostKey, hostKey })
+  const getLoc = (): Loc => ({
+    ...(sessionId ? { sessionId } : {}),
+    ...(projectDir ? { projectDir } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    hostId: hostKey,
+    hostKey
+  })
   const activeViewNow = (): EditorView => (secondaryView && !secondaryEditorHostEl.hidden ? secondaryView : primaryView)
 
   function showToast(message: string, variant: 'info' | 'success' | 'error' = 'info'): void {
@@ -225,6 +232,9 @@ export async function boot(): Promise<void> {
     refreshProjectFiles: () => refreshProjectFiles(), compileNow: () => compileNow(),
     openCiteModal: (opts) => editorWiring.openCiteModal(opts), pickFromZotero: (q, ins) => pickFromZotero(q, ins),
     getSshInfo: () => ({ isRemoteWorkspace: lastIsRemote, hostLabel: lastHostLabel, toolsFound: lastToolsInfo.found, distribution: lastToolsInfo.distribution, engines: lastToolsInfo.engines, message: lastToolsInfo.message }),
+    onAfterEnableRemoteCompile: async () => {
+      if (!sessionId) await reattachAfterRemoteOptIn()
+    },
     onToolsUpdated: (tools) => {
       lastToolsInfo = tools; pdfPane?.setToolsFound?.(tools.found)
       const engLabel = tools.engines?.join(', ') || tools.distribution || ''
@@ -257,7 +267,8 @@ export async function boot(): Promise<void> {
       },
       onWelcomeAskAgent: () => reviewWiring.openAskAgentForSelection(),
       onPauseAutoCompile: () => void templateExport.pauseAutoCompile(),
-      onConfigureSshCompile: () => void templateExport.configureSshCompile()
+      onConfigureSshCompile: () => void templateExport.configureSshCompile(),
+      onEnableRemoteCompile: () => enableRemoteCompileAndReattach()
     })
     return pdfPane
   }
@@ -323,8 +334,13 @@ export async function boot(): Promise<void> {
 
   const fileSession = createFileSessionController({
     storage: createOrcaFileSessionStorage(),
-    readFile: (sid, rel) => orca.plugin.request('project.readFile', { ...getLoc(), sessionId: sid, rel }),
-    writeFile: (sid, rel, text, baseSha256) => orca.plugin.request('project.writeFile', { ...getLoc(), sessionId: sid, rel, text, baseSha256 }),
+    readFile: (sid, rel) => orca.plugin.request('project.readFile', { ...getLoc(), sessionId: sid, rel }, { timeoutMs: 45_000 }),
+    writeFile: (sid, rel, text, baseSha256) =>
+      orca.plugin.request(
+        'project.writeFile',
+        { ...getLoc(), sessionId: sid, rel, text, ...(baseSha256 !== undefined ? { baseSha256 } : {}) },
+        { timeoutMs: 45_000 }
+      ),
     createSecondaryState: ({ rel, text }) =>
       createEditorState({
         text, readOnly: false, mode: editorMode, boundaries: boundariesMode, fileName: rel,
@@ -426,7 +442,7 @@ export async function boot(): Promise<void> {
 
   async function refreshProjectFiles(): Promise<void> {
     if (!projectDir && !sessionId) return
-    const res = await orca.plugin.request('project.listFiles', getLoc())
+    const res = await orca.plugin.request('project.listFiles', getLoc(), { timeoutMs: 45_000 })
     if (res?.files) {
       editableProjectRels = new Set(res.files.filter((f) => f.editable).map((f) => normRel(f.rel)))
       fileSidebar.setFiles(res.files, { dirs: res.dirs, projectDir: res.projectDir || projectDir, isRemote: res.isRemote })
@@ -627,48 +643,117 @@ export async function boot(): Promise<void> {
   shellEl.append(toolbar.element, workbenchEl, toastHostEl)
   appEl.append(shellEl)
 
-  async function attachDocument(explicitPath?: string): Promise<void> {
-    const payload = await uploadLargeText(docSession ? docSession.value : primaryView.state.doc.toString())
-    const attached = await orca.plugin.request('latex.attach', { ...payload, ...(explicitPath ? { path: explicitPath } : {}) })
-    if (!attached?.sessionId) return
-    sessionId = attached.sessionId; if (attached.hostId) hostKey = attached.hostId
-    workspaceId = attached.workspaceId ?? null; projectDir = attached.projectDir || ''
-    primaryRel = normRel(attached.rel || attached.file || ''); activeRel = primaryRel
-    lastIsRemote = Boolean(attached.isRemote); projectKey = `${hostKey}:${projectDir}`
-    fileSession.setLocation({ sessionId, projectDir, workspaceId, hostId: hostKey, primaryRelPath: primaryRel })
-    imageStore.setSessionId(sessionId); imageStore.setLocation(dirOfRel(primaryRel), baseOfRel(primaryRel))
-
-    const persisted = await hydrateProjectSessionFromStorage(projectKey)
+  function handleUnattachedResult(attached: { problems?: string[] } | null | undefined): void {
+    const problems = Array.isArray(attached?.problems) ? attached.problems : []
+    const isRemoteDisabled = problems.some((p) => /remoteCompile/i.test(p))
     const pane = ensurePdfPane()
-    applyPersistedUiState({ persisted, fileSidebar, pane, setSpellcheck: (on) => editorWiring.setSpellcheckEnabled(on, { persist: false }) })
-    toolbar.setFilesOpen(fileSidebar.isOpen())
-
-    const toolsRes = await orca.plugin.request('tex.tools', { sessionId }).catch(() => null)
-    if (toolsRes) {
-      lastToolsInfo = toolsRes; pane.setToolsFound?.(toolsRes.found !== false)
-      const engLabel = toolsRes.engines?.join(', ') || toolsRes.distribution || ''
-      if (engLabel) pane.setDetectedEngineInfo(engLabel)
+    if (isRemoteDisabled) {
+      lastIsRemote = true
+      remoteCompileDisabledShown = true
+      pane.setRemoteCompileDisabled?.(true)
+      toolbar.setCustomStatus('idle', uiText('remoteSshLabel'), problems[0])
+      return
     }
+    remoteCompileDisabledShown = false
+    pane.setRemoteCompileDisabled?.(false)
+    if (problems.length > 0) {
+      pane.setEmpty(uiText('couldNotStart'), problems[0])
+    }
+  }
 
-    if (attached.state) await buildSync.handleSnapshot(attached.state)
-    const treePrefs = await orca.plugin.request('project.getTreePrefs', getLoc()).catch(() => null)
-    if (treePrefs) fileSidebar.setTreePrefs(treePrefs)
-    await refreshProjectFiles(); await fileSession.restoreSecondaryDrafts()
-    await reviewWiring.loadReviewState({ reconcile: true }); await reviewWiring.refreshCollabStatus()
-    editorWiring.updateWordStats()
-    if (persisted.activeRel && persisted.activeRel !== primaryRel) await switchToFile(persisted.activeRel).catch(() => undefined)
+  async function reattachAfterRemoteOptIn(): Promise<void> {
+    if (attachInFlight) return
+    remoteCompileDisabledShown = false
+    pdfPane?.setRemoteCompileDisabled?.(false)
+    pdfPane?.setEmpty(uiText('compiling'), '')
+    await attachDocument()
+    if (sessionId && !waitLoopRunning) void startWaitLoop()
+  }
+
+  async function enableRemoteCompileAndReattach(): Promise<void> {
+    try {
+      if (typeof orca !== 'undefined' && orca.settings?.set) {
+        await orca.settings.set('remoteCompile', true)
+      }
+      await reattachAfterRemoteOptIn()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
+  async function attachDocument(explicitPath?: string): Promise<void> {
+    if (attachInFlight) return
+    attachInFlight = true
+    imageStore.beginAttach()
+    try {
+      const payload = await uploadLargeText(docSession ? docSession.value : primaryView.state.doc.toString())
+      const attached = await orca.plugin.request(
+        'latex.attach',
+        { ...payload, ...(explicitPath ? { path: explicitPath } : {}) },
+        { timeoutMs: 45_000 }
+      )
+      if (!attached?.sessionId) {
+        handleUnattachedResult(attached)
+        return
+      }
+      remoteCompileDisabledShown = false
+      sessionId = attached.sessionId; if (attached.hostId) hostKey = attached.hostId
+      workspaceId = attached.workspaceId ?? null; projectDir = attached.projectDir || ''
+      primaryRel = normRel(attached.rel || attached.file || ''); activeRel = primaryRel
+      lastIsRemote = Boolean(attached.isRemote); projectKey = `${hostKey}:${projectDir}`
+      fileSession.setLocation({ sessionId, projectDir, workspaceId, hostId: hostKey, primaryRelPath: primaryRel })
+      imageStore.setSessionId(sessionId); imageStore.setLocation(dirOfRel(primaryRel), baseOfRel(primaryRel))
+      imageStore.finishAttach()
+
+      const persisted = await hydrateProjectSessionFromStorage(projectKey)
+      const pane = ensurePdfPane()
+      pane.setRemoteCompileDisabled?.(false)
+      applyPersistedUiState({ persisted, fileSidebar, pane, setSpellcheck: (on) => editorWiring.setSpellcheckEnabled(on, { persist: false }) })
+      toolbar.setFilesOpen(fileSidebar.isOpen())
+
+      await Promise.allSettled([
+        orca.plugin.request('tex.tools', { sessionId }, { timeoutMs: 45_000 }).then((toolsRes) => {
+          if (!toolsRes) return
+          lastToolsInfo = toolsRes
+          pane.setToolsFound?.(toolsRes.found !== false)
+          const engLabel = toolsRes.engines?.join(', ') || toolsRes.distribution || ''
+          if (engLabel) pane.setDetectedEngineInfo(engLabel)
+        }),
+        attached.state ? buildSync.handleSnapshot(attached.state) : Promise.resolve(),
+        orca.plugin.request('project.getTreePrefs', getLoc(), { timeoutMs: 45_000 }).then((treePrefs) => {
+          if (treePrefs) fileSidebar.setTreePrefs(treePrefs)
+        }),
+        refreshProjectFiles()
+          .then(() => fileSession.restoreSecondaryDrafts())
+          .catch((err) => console.warn('Lumen TeX: refreshProjectFiles failed', err)),
+        reviewWiring.loadReviewState({ reconcile: true }),
+        reviewWiring.refreshCollabStatus()
+      ])
+
+      editorWiring.updateWordStats()
+      if (persisted.activeRel && persisted.activeRel !== primaryRel) await switchToFile(persisted.activeRel).catch(() => undefined)
+    } finally {
+      attachInFlight = false
+      imageStore.finishAttach()
+    }
   }
 
   async function startWaitLoop(): Promise<void> {
-    while (!waitStopped && sessionId) {
-      try {
-        const snap = await orca.plugin.request('latex.wait', { sessionId, since: buildSync.getLastBuildVersion() })
-        if (waitStopped) break
-        if (snap) await buildSync.handleSnapshot(snap)
-      } catch {
-        if (waitStopped) break
-        await new Promise((r) => window.setTimeout(r, 800))
+    if (waitLoopRunning) return
+    waitLoopRunning = true
+    try {
+      while (!waitStopped && sessionId) {
+        try {
+          const snap = await orca.plugin.request('latex.wait', { sessionId, since: buildSync.getLastBuildVersion() })
+          if (waitStopped) break
+          if (snap) await buildSync.handleSnapshot(snap)
+        } catch {
+          if (waitStopped) break
+          await new Promise((r) => window.setTimeout(r, 800))
+        }
       }
+    } finally {
+      waitLoopRunning = false
     }
   }
 
@@ -676,6 +761,7 @@ export async function boot(): Promise<void> {
     showToast(uiText('couldNotStart'), 'error')
   } else {
     try {
+      imageStore.beginAttach()
       docSession = await startDocumentSession()
       docSession.onReplace((nextText) => {
         replaceText(primaryView, nextText); fileSession.setPrimaryState(primaryView.state)
@@ -686,7 +772,16 @@ export async function boot(): Promise<void> {
 
       disposeLifecycle = bindHostLifecycleListeners({
         onTheme: (scheme) => { currentColorScheme = scheme; applyColorTheme(scheme, { primaryView, secondaryView, pdfPane }) },
-        onSettingsChanged: () => void syncSettingsFromHost(),
+        onSettingsChanged: () => {
+          void syncSettingsFromHost()
+          if (!sessionId && remoteCompileDisabledShown && typeof orca !== 'undefined' && orca.settings?.get) {
+            void orca.settings.get().then((all) => {
+              if (all && typeof all === 'object' && (all as Record<string, unknown>).remoteCompile === true) {
+                void reattachAfterRemoteOptIn()
+              }
+            }).catch(() => undefined)
+          }
+        },
         onFlush: async () => {
           if (docSession) await docSession.flush().catch(() => undefined)
           if (activeRel && activeRel !== primaryRel) await fileSession.saveActiveFile().catch(() => undefined)
@@ -703,6 +798,7 @@ export async function boot(): Promise<void> {
 
       await syncSettingsFromHost(); await attachDocument(); void startWaitLoop()
     } catch (err) {
+      imageStore.finishAttach()
       showToast(err instanceof Error ? err.message : String(err), 'error')
     }
   }

@@ -333,13 +333,13 @@ export class PictureStore implements PictureRenderer {
     const { signal } = job.controller
     let answer: PictureAnswer
     try {
-      const sessionId = this.activeSessionId()
       const location = await this.images.locate()
+      const sessionId = this.activeSessionId()
       const graphicsPath = this.images.graphicsPathNow()
       const preamble = await this.ref(job.head)
       const snippet = await this.ref(job.spec.snippet)
       const input = {
-        sessionId,
+        ...(sessionId ? { sessionId } : {}),
         location,
         preamble,
         snippet,
@@ -464,7 +464,7 @@ export class PictureStore implements PictureRenderer {
       const sessionId = this.activeSessionId()
       const { stale } = await orca.plugin.request(
         'picture.check',
-        { sessionId, keys: [...byWorkerKey.keys()].slice(0, 256) },
+        { ...(sessionId ? { sessionId } : {}), keys: [...byWorkerKey.keys()].slice(0, 256) },
         { timeoutMs: 15000 }
       )
       if (stale.length === 0) return

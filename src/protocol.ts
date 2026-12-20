@@ -44,6 +44,27 @@ export interface TextRef {
   text?: string
 }
 
+/**
+ * Recursively omits own keys whose value is `undefined` from plain objects so
+ * RPC payloads always satisfy Orca's strict JSON schema (`u.json()`).
+ */
+export function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T
+  }
+  if (value !== null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value)
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (v !== undefined) out[k] = stripUndefinedDeep(v)
+      }
+      return out as T
+    }
+  }
+  return value
+}
+
 export interface DrawnPicture {
   status: 'drawn'
   key: string

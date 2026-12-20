@@ -98,9 +98,9 @@ export async function pickFromZoteroAndInsert(opts: {
 }): Promise<string[]> {
   try {
     const res = await orca.plugin.request('bib.zoteroPick', {
-      sessionId: opts.sessionId || undefined,
-      projectDir: opts.projectDir || undefined,
-      workspaceId: opts.workspaceId ?? undefined,
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      ...(opts.projectDir ? { projectDir: opts.projectDir } : {}),
+      ...(opts.workspaceId ? { workspaceId: opts.workspaceId } : {}),
       hostId: opts.hostKey,
       hostKey: opts.hostKey,
       query: opts.query || ''
@@ -424,9 +424,10 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
 
   async function resolveBibIdentifier(query: string) {
     const loc = deps.getLoc?.() ?? {}
+    const sid = deps.getSessionId() || loc.sessionId
     const res = await orca.plugin.request('bib.resolve', {
       ...loc,
-      sessionId: deps.getSessionId() || loc.sessionId,
+      ...(sid ? { sessionId: sid } : {}),
       identifier: query
     })
     if (res?.ok && !res.duplicateOf && typeof res.bibtex === 'string' && res.bibtex.trim()) {
@@ -527,9 +528,10 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
       onResolveIdentifier: (query) => resolveBibIdentifier(query),
       onSearchOnline: async (query) => {
         const loc = deps.getLoc?.() ?? {}
+        const sid = deps.getSessionId() || loc.sessionId
         const res = await orca.plugin.request('bib.search', {
           ...loc,
-          sessionId: deps.getSessionId() || loc.sessionId,
+          ...(sid ? { sessionId: sid } : {}),
           query
         })
         if (!res?.ok) {

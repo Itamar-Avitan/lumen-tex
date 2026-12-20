@@ -159,6 +159,7 @@ export interface TemplateExportDeps {
   openCiteModal?: (opts?: { initialQuery?: string }) => void
   pickFromZotero: (query?: string, insertCite?: boolean) => Promise<string[]>
   getSshInfo?: () => Partial<SshSetupState>
+  onAfterEnableRemoteCompile?: () => Promise<void> | void
   onToolsUpdated?: (tools: {
     found: boolean
     distribution: string
@@ -437,14 +438,19 @@ export function createTemplateExportController(deps: TemplateExportDeps): Templa
         if (typeof orca !== 'undefined' && orca.settings?.set) {
           await orca.settings.set('remoteCompile', true)
         }
+        await deps.onAfterEnableRemoteCompile?.()
         return true
       },
       onRecheckTools: async () => {
         const loc = deps.getLoc()
-        const tools = await orca.plugin.request('tex.tools', {
-          refresh: true,
-          sessionId: loc.sessionId
-        })
+        const tools = await orca.plugin.request(
+          'tex.tools',
+          {
+            refresh: true,
+            ...(loc.sessionId ? { sessionId: loc.sessionId } : {})
+          },
+          { timeoutMs: 45_000 }
+        )
         deps.onToolsUpdated?.(tools)
         return {
           toolsFound: tools.found,

@@ -84,6 +84,63 @@ const isTexFile = (file: string) => /\.(?:tex|ltx|latex)$/i.test(file)
 const isRemoteWorkspace = (workspace: WorkspaceEntry | null | undefined) =>
   Boolean(workspace?.hostId && workspace.hostId !== 'local' && (workspace.hostId.startsWith('ssh:') || workspace.hostId.startsWith('runtime:')))
 
+/** Strips the synthetic `environment:<envId>:` prefix added when discovering paired-environment worktrees. */
+export function stripEnvironmentWorkspacePrefix(id: string): string {
+  if (!id.startsWith('environment:')) return id
+  const secondColon = id.indexOf(':', 'environment:'.length)
+  return secondColon >= 0 ? id.slice(secondColon + 1) : id
+}
+
+/** Matches workspace IDs even when one side has the paired `environment:<envId>:` prefix and the other does not. */
+export function workspaceIdMatches(wsId: string | null | undefined, targetId: string | null | undefined): boolean {
+  if (!wsId || !targetId) return false
+  if (wsId === targetId) return true
+  return stripEnvironmentWorkspacePrefix(wsId) === stripEnvironmentWorkspacePrefix(targetId)
+}
+
+/** Resolves the currently focused workspace from host `workspace.readContext`, handling paired-environment IDs and embedded paths. */
+export function matchFocusedWorkspace(
+  usable: readonly WorkspaceEntry[],
+  context: { workspaceId?: string; displayName?: string; branch?: string; path?: string } | null | undefined
+): WorkspaceEntry | null {
+  if (!context) return null
+  const ctxId = typeof context.workspaceId === 'string' ? context.workspaceId.trim() : ''
+  if (ctxId) {
+    const exact = usable.find((ws) => ws.id === ctxId)
+    if (exact) return exact
+    const strippedCtxId = stripEnvironmentWorkspacePrefix(ctxId)
+    const byStripped = usable.find((ws) => stripEnvironmentWorkspacePrefix(ws.id) === strippedCtxId)
+    if (byStripped) return byStripped
+    const sepIdx = strippedCtxId.indexOf('::')
+    if (sepIdx >= 0) {
+      const embeddedPath = strippedCtxId.slice(sepIdx + 2)
+      if (embeddedPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(embeddedPath)) {
+        const normEmbedded = path.posix.normalize(embeddedPath.replace(/\\/g, '/'))
+        const byEmbedded = usable.filter(
+          (ws) => path.posix.normalize(String(ws.path).replace(/\\/g, '/')) === normEmbedded
+        )
+        if (byEmbedded.length > 0) {
+          return byEmbedded.find((ws) => !context.branch || ws.branch === context.branch) ?? byEmbedded[0]
+        }
+      }
+    }
+  }
+  if (typeof context.path === 'string' && context.path.trim()) {
+    const normCtxPath = path.posix.normalize(context.path.trim().replace(/\\/g, '/'))
+    const byPath = usable.filter(
+      (ws) => path.posix.normalize(String(ws.path).replace(/\\/g, '/')) === normCtxPath
+    )
+    if (byPath.length > 0) {
+      return byPath.find((ws) => !context.branch || ws.branch === context.branch) ?? byPath[0]
+    }
+  }
+  if (context.displayName) {
+    const byName = usable.filter((ws) => ws.name === context.displayName)
+    return byName.find((ws) => !context.branch || ws.branch === context.branch) ?? byName[0] ?? null
+  }
+  return null
+}
+
 interface BuildRecord {
   key: string
   hostKey: string
@@ -246,7 +303,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const useRemoteCompile = transportSettings.remoteCompile === true
     const [context, rawHostRes, discovered] = await Promise.all([
       orca.host.has('workspace.readContext')
-        ? orca.host.call('workspace.readContext', {}).catch(() => null)
+        ? orca.host.call('workspace.readContext', {}).catch((err) => {
+            orca.log(`workspace.readContext failed: ${err instanceof Error ? err.message : String(err)}`)
+            return null
+          })
         : Promise.resolve(null),
       useRemoteCompile
         ? Promise.resolve(null)
@@ -292,15 +352,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    let focused: WorkspaceEntry | null = null
-    if (context) {
-      focused =
-        (context.workspaceId ? usable.find((ws) => ws.id === context.workspaceId) : null) ??
-        (() => {
-          const byName = usable.filter((ws) => ws.name === context.displayName)
-          return byName.find((ws) => !context.branch || ws.branch === context.branch) ?? byName[0] ?? null
-        })()
-    }
+    const focused = matchFocusedWorkspace(
+      usable,
+      context as { workspaceId?: string; displayName?: string; branch?: string; path?: string } | null
+    )
 
     const rank = (ws: WorkspaceEntry) => (ws === focused ? 0 : isRemoteWorkspace(ws) ? 2 : 1)
     usable.sort((a, b) => rank(a) - rank(b))
@@ -361,7 +416,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           scored.push({ file: item.file, workspace, transport: res.transport, score: item.score })
         }
       }
-      if (exact.length > 0 && workspace === focused) break
+      if (exact.length > 0 && (workspace === focused || isRemoteWorkspace(workspace))) break
     }
     if (remoteWorkspacesSkipped && exact.length === 0 && scored.length === 0) {
       problems.push(
@@ -408,7 +463,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const { all, settings: transportSettings } = await workspaces()
     const cleanPosix = path.posix.normalize(String(file).replace(/\\/g, '/'))
     const workspace =
-      (workspaceId ? all.find((entry) => entry.id === workspaceId) : undefined) ??
+      (workspaceId ? all.find((entry) => workspaceIdMatches(entry.id, workspaceId)) : undefined) ??
       all.find((entry) => {
         if (isRemoteWorkspace(entry)) {
           const wsRoot = path.posix.normalize(entry.path).replace(/\/+$/, '') || '/'
@@ -447,7 +502,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const hasExplicitHost = requestedHostKey !== undefined && requestedHostKey !== null && requestedHostKey !== ''
     const normReqHost = hasExplicitHost ? normalizeHostKey(requestedHostKey) : null
     if (input.workspaceId) {
-      const ws = all.find((entry) => entry.id === input.workspaceId)
+      const ws = all.find((entry) => workspaceIdMatches(entry.id, input.workspaceId))
       if (!ws) throw coded('invalid_params', `workspace not found: ${input.workspaceId}`)
       const transport = transportFor(ws, transportSettings)
       const wsHostKey = hostKeyOf(ws, transport)
@@ -1844,11 +1899,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const exact: Array<{ file: string; workspace: WorkspaceEntry }> = []
       const scored: Array<{ file: string; workspace: WorkspaceEntry; score: number }> = []
       for (const ws of all) {
+        if (isRemoteWorkspace(ws)) {
+          if (transportSettings.remoteCompile !== true) continue
+          if (ws !== focused && !isWorkspaceInHostMap(ws, transportSettings.remoteHostMap)) {
+            continue
+          }
+        }
         const transport = transportFor(ws, transportSettings)
         const res = await transport.locateTex(ws, { sha256, bytes, text }).catch(() => ({ exact: [], scored: [] }))
         for (const e of res.exact) exact.push({ file: e.file, workspace: ws })
         for (const s of res.scored) scored.push({ file: s.file, workspace: ws, score: s.score })
-        if (exact.length > 0 && ws === focused) break
+        if (exact.length > 0 && (ws === focused || isRemoteWorkspace(ws))) break
       }
       let picked: { file: string; workspace: WorkspaceEntry } | null = null
       if (exact.length === 1) picked = exact[0]
@@ -3179,7 +3240,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const removedWorkspaceId = ev?.workspaceId ?? null
         const removedHostKey = ev?.hostId ? normalizeHostKey(ev.hostId) : null
         for (const build of [...builds.values()]) {
-          const matchesId = Boolean(removedWorkspaceId && build.workspaceId === removedWorkspaceId)
+          const matchesId = Boolean(removedWorkspaceId && workspaceIdMatches(build.workspaceId, removedWorkspaceId))
           const matchesPath = Boolean(removedPath && sameProjectDir(build, removedPath))
           const matchesHost = !removedHostKey || build.hostKey === removedHostKey
           if (matchesId || (matchesPath && matchesHost)) {
@@ -3206,7 +3267,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.events.on('workspace.changed', (payload) => {
         const changedWorkspaceId = payload?.context?.workspaceId ?? ''
         for (const build of builds.values()) {
-          if (!changedWorkspaceId || build.workspace?.id === changedWorkspaceId) {
+          if (!changedWorkspaceId || workspaceIdMatches(build.workspace?.id, changedWorkspaceId)) {
             invalidateCollabCache(hostKeyOf(build.workspace, build.transport), build.projectDir)
             void detectCollabStatus({
               orca,

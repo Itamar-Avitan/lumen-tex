@@ -98,6 +98,8 @@ export class ImageStore implements ImageLoader {
   private sessionId: string | undefined
   private locatedFor: string | null = null
   private locating: Promise<TexLocation | null> | null = null
+  private attachWaiter: Promise<void> | null = null
+  private resolveAttachWaiter: (() => void) | null = null
   private readonly images = new Map<string, LoadedImage | null>()
   private readonly scopedImages = new Map<string, LoadedImage | null>()
   /** What each loaded ref was on disk (`path|size|mtime`), to notice it being redrawn. */
@@ -130,6 +132,22 @@ export class ImageStore implements ImageLoader {
 
   private activeSessionId(): string | undefined {
     return this.getSessionId?.() ?? this.sessionId
+  }
+
+  /** Defers `tex.locate` / `image.read` while `latex.attach` is in flight so boot does not race SSH. */
+  beginAttach(): void {
+    if (this.destroyed || this.attachWaiter) return
+    this.attachWaiter = new Promise<void>((resolve) => {
+      this.resolveAttachWaiter = resolve
+    })
+  }
+
+  /** Releases any pending image or picture lookups waiting for `latex.attach` to finish. */
+  finishAttach(): void {
+    const done = this.resolveAttachWaiter
+    this.attachWaiter = null
+    this.resolveAttachWaiter = null
+    done?.()
   }
 
   /** Sets or clears the active worker session ID (e.g. after `latex.attach`). */
@@ -213,8 +231,16 @@ export class ImageStore implements ImageLoader {
 
   /** Finds the open file once; until it matches a file on disk (unsaved edits) it tries again.
    *  Calls made while a search runs share it. */
-  locate(): Promise<TexLocation | null> {
-    if (this.destroyed || this.location || !this.available) return Promise.resolve(this.location)
+  async locate(): Promise<TexLocation | null> {
+    if (this.destroyed || this.location || !this.available) return this.location
+    if (this.attachWaiter) {
+      await this.attachWaiter
+      if (this.destroyed || this.location || !this.available) return this.location
+    }
+    if (this.activeSessionId() && this.pendingDir !== null) {
+      this.location = { root: '', dir: this.pendingDir, file: this.pendingFile ?? 'main.tex' }
+      return this.location
+    }
     this.locating ??= this.search().finally(() => {
       this.locating = null
     })
@@ -230,8 +256,8 @@ export class ImageStore implements ImageLoader {
     try {
       const { location } = await orca.plugin.request(
         'tex.locate',
-        { sha256, bytes: bytes.length, text: bytes.length <= 32768 ? text : undefined },
-        { timeoutMs: 15000 }
+        { sha256, bytes: bytes.length, ...(bytes.length <= 32768 ? { text } : {}) },
+        { timeoutMs: 30000 }
       )
       if (location) {
         this.location =
@@ -268,14 +294,15 @@ export class ImageStore implements ImageLoader {
     try {
       const location = this.location
       const sessionId = this.activeSessionId()
+      if (!sessionId && !location) return
       for (const [ref, image] of [...this.images]) {
         if (this.destroyed) return
         let answer
         try {
           answer = await orca.plugin.request(
             'image.stat',
-            { sessionId, location, ref, graphicsPath: this.graphicsPath },
-            { timeoutMs: 15000 }
+            { ...(sessionId ? { sessionId } : {}), location, ref, graphicsPath: this.graphicsPath },
+            { timeoutMs: 30000 }
           )
         } catch (err) {
           if (codeOf(err) === 'unavailable') {
@@ -331,6 +358,7 @@ export class ImageStore implements ImageLoader {
     this.onChange = null
     this.location = null
     this.locating = null
+    this.finishAttach()
     this.pending.clear()
     this.scopedPending.clear()
     for (const ref of [...this.images.keys()]) this.forget(ref)
@@ -381,7 +409,7 @@ export class ImageStore implements ImageLoader {
     let promise = this.pending.get(ref)
     if (!promise) {
       const requestedLocation = this.location
-      promise = this.read(ref).then(
+      promise = this.read(ref, requestedLocation).then(
         (image) => {
           this.pending.delete(ref)
           if (this.destroyed || this.location !== requestedLocation) {
@@ -403,16 +431,29 @@ export class ImageStore implements ImageLoader {
     return promise
   }
 
-  private async read(ref: string): Promise<LoadedImage | null> {
+  private async read(ref: string, requestedLocation: TexLocation | null): Promise<LoadedImage | null> {
     if (!this.available) return null
+    if (this.attachWaiter) {
+      await this.attachWaiter
+      if (this.destroyed || !this.available) return null
+      if (this.location !== requestedLocation) return null
+    }
+    const location = await this.locate()
     const sessionId = this.activeSessionId()
-    const location = (await this.locate()) ?? (sessionId ? { root: '', dir: this.pendingDir ?? '', file: this.pendingFile ?? 'main.tex' } : null)
-    return this.readWithLocation(ref, location, true)
+    const effectiveLocation =
+      location ?? (sessionId ? { root: '', dir: this.pendingDir ?? '', file: this.pendingFile ?? 'main.tex' } : null)
+    if (!sessionId && !effectiveLocation) return null
+    return this.readWithLocation(ref, effectiveLocation, true)
   }
 
   private async readWithLocation(ref: string, location: TexLocation | null, recordStamp: boolean): Promise<LoadedImage | null> {
     if (!this.available) return null
+    if (this.attachWaiter) {
+      await this.attachWaiter
+      if (this.destroyed || !this.available) return null
+    }
     const sessionId = this.activeSessionId()
+    if (!sessionId && !location) return null
     const chunks: Uint8Array[] = []
     let offset = 0
     let mime = ''
@@ -422,7 +463,7 @@ export class ImageStore implements ImageLoader {
     for (;;) {
       const answer = await orca.plugin.request(
         'image.read',
-        { sessionId, location, ref, graphicsPath: this.graphicsPath, offset, drawPdf: this.drawPdf() },
+        { ...(sessionId ? { sessionId } : {}), location, ref, graphicsPath: this.graphicsPath, offset, drawPdf: this.drawPdf() },
         { timeoutMs: 30000 }
       )
       if (!answer.found) return null
@@ -447,16 +488,18 @@ export class ImageStore implements ImageLoader {
     if (file.size > MAX_IMAGE_BYTES) {
       throw new ImageError(uiText('imageTooLarge', { name, mb: MAX_IMAGE_BYTES / 1024 / 1024 }), 'too_large')
     }
+    const location = await this.locate()
     const sessionId = this.activeSessionId()
-    const location = (await this.locate()) ?? (sessionId ? { root: '', dir: this.pendingDir ?? '', file: this.pendingFile ?? 'main.tex' } : null)
-    if (!location && !sessionId) {
+    const effectiveLocation =
+      location ?? (sessionId ? { root: '', dir: this.pendingDir ?? '', file: this.pendingFile ?? 'main.tex' } : null)
+    if (!effectiveLocation && !sessionId) {
       throw new ImageError(uiText('saveTexFirst', { shortcut: formatShortcut('save') }), 'not_located')
     }
     const bytes = new Uint8Array(await file.arrayBuffer())
     try {
       const { uploadId } = await orca.plugin.request(
         'image.begin',
-        { sessionId, location, folder: 'figures', name, bytes: bytes.length },
+        { ...(sessionId ? { sessionId } : {}), location: effectiveLocation, folder: 'figures', name, bytes: bytes.length },
         { timeoutMs: 30000 }
       )
       for (let index = 0, at = 0; at < bytes.length; index++, at += UPLOAD_CHUNK_BYTES) {

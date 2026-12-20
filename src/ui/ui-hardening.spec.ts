@@ -13,6 +13,7 @@ import { createFileSidebar } from './file-sidebar'
 import { createIgnoreModal } from './ignore-modal'
 import { createMergeModal } from './merge-modal'
 import { createPalette } from './palette'
+import { createPdfPane } from './pdf-pane'
 import { createReviewDrawer } from './review-drawer'
 import { createReviewRail } from './review-rail'
 import { createShortcutsModal } from './shortcuts-modal'
@@ -1430,5 +1431,62 @@ test(
     assert.equal(rpcCalls[0].args.initGit, true)
     assert.equal(rpcCalls[0].args.urlOrId, '0123456789abcdef01234567')
     wizard.destroy()
+  })
+)
+
+test(
+  'PDF pane shows actionable Remote SSH opt-in card when remoteCompile is disabled and wires CTA callbacks',
+  withMockDom(async ({ doc }) => {
+    setUiLocale('en')
+    const prevResizeObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+    const prevIntersectionObserver = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver
+    class MockObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = MockObserver
+    ;(globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = MockObserver
+    try {
+      let enableClicks = 0
+      let configClicks = 0
+      const pane = createPdfPane({
+        onEnableRemoteCompile: () => {
+          enableClicks += 1
+        },
+        onConfigureSshCompile: () => {
+          configClicks += 1
+        }
+      })
+      doc.body.append(pane.element as unknown as MockElement)
+
+      const remoteCard = pane.element.querySelector('.lt-remote-optin-card') as unknown as MockElement
+      const welcomeCard = pane.element.querySelector('.lt-welcome-card') as unknown as MockElement
+      assert.ok(remoteCard)
+      assert.ok(welcomeCard)
+      assert.equal(remoteCard.hidden, true, 'remote opt-in card starts hidden')
+
+      pane.setRemoteCompileDisabled?.(true)
+      assert.equal(remoteCard.hidden, false, 'remote opt-in card appears when remoteCompile is off')
+      assert.equal(welcomeCard.hidden, true, 'welcome card hides while remote opt-in card is active')
+
+      const enableBtn = remoteCard.querySelector('.lt-remote-enable-btn') as unknown as MockElement
+      const configBtn = remoteCard.querySelector('.lt-remote-config-btn') as unknown as MockElement
+      assert.ok(enableBtn.textContent.includes('Enable Remote SSH Compile'))
+      assert.ok(configBtn.textContent.includes('Configure SSH compile'))
+
+      enableBtn.click()
+      await new Promise((r) => setTimeout(r, 0))
+      configBtn.click()
+      assert.equal(enableClicks, 1)
+      assert.equal(configClicks, 1)
+
+      pane.setRemoteCompileDisabled?.(false)
+      assert.equal(remoteCard.hidden, true, 'remote opt-in card hides once enabled')
+      pane.destroy()
+    } finally {
+      ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver
+      ;(globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = prevIntersectionObserver
+    }
   })
 )

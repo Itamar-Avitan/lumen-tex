@@ -15,17 +15,18 @@ import {
   serializeTracked,
   trackedField
 } from '../editor/track-changes'
-import type {
-  CollabStatus,
-  Issue,
-  Loc,
-  MergeConflictFile,
-  MergeStrategy,
-  PushPreflight,
-  ReviewOp,
-  ReviewState,
-  ReviewSuggestion,
-  ReviewThread
+import {
+  stripUndefinedDeep,
+  type CollabStatus,
+  type Issue,
+  type Loc,
+  type MergeConflictFile,
+  type MergeStrategy,
+  type PushPreflight,
+  type ReviewOp,
+  type ReviewState,
+  type ReviewSuggestion,
+  type ReviewThread
 } from '../protocol'
 import { createAskAgentModal, type AskAgentController } from '../ui/ask-agent'
 import { createCollabBadge, type CollabBadgeController } from '../ui/collab-badge'
@@ -153,6 +154,8 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
   let ignoreModal: IgnoreModalController | null = null
   let askAgentModal: AskAgentController | null = null
   let trackedSyncTimer: number | null = null
+  let collabRetryTimer: number | null = null
+  let destroyed = false
   let applyingTracked = false
   let steppingIdx = -1
   let activeId: string | null = null
@@ -205,10 +208,13 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
 
   async function applyReviewOps(ops: ReviewOp[]): Promise<void> {
     if (ops.length === 0) return
-    const res = await orca.plugin.request('review.apply', {
-      ...deps.getLoc(),
-      ops
-    })
+    const res = await orca.plugin.request(
+      'review.apply',
+      stripUndefinedDeep({
+        ...deps.getLoc(),
+        ops
+      })
+    )
     if (res?.state) {
       reviewState = res.state
       syncReviewToEditor()
@@ -217,10 +223,16 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
 
   async function loadReviewState(opts: { reconcile?: boolean } = {}): Promise<void> {
     try {
-      const state = await orca.plugin.request('review.load', {
-        sessionId: deps.getSessionId(),
-        projectDir: deps.getProjectDir() || undefined
-      })
+      const sid = deps.getSessionId()
+      const projectDir = deps.getProjectDir()
+      const state = await orca.plugin.request(
+        'review.load',
+        {
+          ...(sid ? { sessionId: sid } : {}),
+          ...(projectDir ? { projectDir } : {})
+        },
+        { timeoutMs: 45_000 }
+      )
       if (state) {
         reviewState = state
         syncReviewToEditor()
@@ -299,7 +311,7 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
           anchor,
           author: deps.getAuthorName(),
           proposedText,
-          rationale: rationale.trim() || undefined,
+          ...(rationale.trim() ? { rationale: rationale.trim() } : {}),
           source: 'local',
           status: 'pending',
           createdAt: now,
@@ -442,12 +454,27 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
     if (status && collabWizard?.isOpen()) collabWizard.update(status)
   }
 
-  async function refreshCollabStatus(): Promise<void> {
+  async function refreshCollabStatus(attempt = 0): Promise<void> {
     try {
-      const status = await orca.plugin.request('collab.detect', { ...deps.getLoc(), refresh: true })
+      const status = await orca.plugin.request(
+        'collab.detect',
+        stripUndefinedDeep({ ...deps.getLoc(), refresh: true }),
+        { timeoutMs: 45_000 }
+      )
+      if (collabRetryTimer !== null) {
+        window.clearTimeout(collabRetryTimer)
+        collabRetryTimer = null
+      }
       applyCollabStatus(status)
-    } catch {
-      // Ignore transient errors
+    } catch (err) {
+      console.warn('Lumen TeX: collab.detect failed', err)
+      if (attempt === 0 && !destroyed && collabStatus === null) {
+        if (collabRetryTimer !== null) window.clearTimeout(collabRetryTimer)
+        collabRetryTimer = window.setTimeout(() => {
+          collabRetryTimer = null
+          if (!destroyed && collabStatus === null) void refreshCollabStatus(1)
+        }, 2000)
+      }
     }
   }
 
@@ -699,15 +726,15 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
       onOpenIgnoreManager: (opts) => openIgnoreModal(opts),
       onExportMarkupBeforePush: exportChangesMarkupAll,
       onListGithubPrs: async (opts) => {
-        const res = await orca.plugin.request('gh.listPrs', { ...deps.getLoc(), ...opts })
+        const res = await orca.plugin.request('gh.listPrs', stripUndefinedDeep({ ...deps.getLoc(), ...opts }))
         return res.prs ?? []
       },
       onLinkGithubPr: async (number) => {
-        const st = await orca.plugin.request('gh.linkPr', { ...deps.getLoc(), number })
+        const st = await orca.plugin.request('gh.linkPr', stripUndefinedDeep({ ...deps.getLoc(), number }))
         applyCollabStatus(st)
       },
       onCreateGithubPr: async (opts) => {
-        const res = await orca.plugin.request('gh.createPr', { ...deps.getLoc(), ...opts })
+        const res = await orca.plugin.request('gh.createPr', stripUndefinedDeep({ ...deps.getLoc(), ...opts }))
         if (!res.ok) deps.showToast(res.message || 'Failed to create PR', 'error')
         await refreshCollabStatus()
       },
@@ -716,7 +743,8 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
         await loadReviewState({ reconcile: true })
         await refreshCollabStatus()
       },
-      onPublishGithub: async (opts) => orca.plugin.request('gh.publish', { ...deps.getLoc(), ...opts }),
+      onPublishGithub: async (opts) =>
+        orca.plugin.request('gh.publish', stripUndefinedDeep({ ...deps.getLoc(), ...opts })),
       onOpenExternalUrl: openExternalUrl,
       onClose: () => {
         reviewDrawer?.setOpen(false)
@@ -736,7 +764,13 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
         onStatusUpdated: applyCollabStatus
       })
     }
-    const status = collabStatus ?? (await orca.plugin.request('collab.detect', { ...deps.getLoc(), refresh: true }))
+    const status =
+      collabStatus ??
+      (await orca.plugin.request(
+        'collab.detect',
+        stripUndefinedDeep({ ...deps.getLoc(), refresh: true }),
+        { timeoutMs: 45_000 }
+      ))
     applyCollabStatus(status)
     collabWizard.open(status)
   }
@@ -746,11 +780,14 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
       mergeModal = createMergeModal({
         onLoadPreview: () => orca.plugin.request('collab.mergePreview', deps.getLoc()),
         onRunMerge: async (mode: MergeStrategy, opts) => {
-          const res = await orca.plugin.request('collab.pull', {
-            ...deps.getLoc(),
-            mode,
-            discardDirtyOverlap: opts?.discardDirtyOverlap
-          })
+          const res = await orca.plugin.request(
+            'collab.pull',
+            stripUndefinedDeep({
+              ...deps.getLoc(),
+              mode,
+              ...(opts?.discardDirtyOverlap !== undefined ? { discardDirtyOverlap: opts.discardDirtyOverlap } : {})
+            })
+          )
           applyCollabStatus(res.status)
           return res as {
             ok: boolean
@@ -784,7 +821,7 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
       ignoreModal = createIgnoreModal({
         onLoadState: () => orca.plugin.request('collab.ignoreGet', deps.getLoc()),
         onSaveScope: async (params) => {
-          const res = await orca.plugin.request('collab.ignoreSave', { ...deps.getLoc(), ...params })
+          const res = await orca.plugin.request('collab.ignoreSave', stripUndefinedDeep({ ...deps.getLoc(), ...params }))
           applyCollabStatus(res.status)
           return res
         },
@@ -803,10 +840,13 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
     if (askAgentModal) return askAgentModal
     askAgentModal = createAskAgentModal({
       onSubmit: async (payload) => {
-        const res = await orca.plugin.request('agent.ask', {
-          sessionId: deps.getSessionId(),
-          ...payload
-        })
+        const res = await orca.plugin.request(
+          'agent.ask',
+          stripUndefinedDeep({
+            sessionId: deps.getSessionId(),
+            ...payload
+          })
+        )
         deps.showToast(res.message || 'Sent request to agent', res.ok ? 'success' : 'error')
       }
     })
@@ -951,9 +991,14 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
       askAgentModal?.refreshLocale?.()
     },
     destroy() {
+      destroyed = true
       if (trackedSyncTimer !== null) {
         window.clearTimeout(trackedSyncTimer)
         trackedSyncTimer = null
+      }
+      if (collabRetryTimer !== null) {
+        window.clearTimeout(collabRetryTimer)
+        collabRetryTimer = null
       }
       collabBadge.destroy()
       reviewRail?.destroy()

@@ -3,7 +3,17 @@ import type { PluginPanelEvents } from 'orca'
 import { checkAndRefreshLocale, onLocaleChange, uiText } from '../i18n/index'
 import { computeVenueBudgetStatus, detectVenueBudget, type VenueBudgetStatus } from '../latex/venues'
 import type { BeamerPresenterController } from '../ui/beamer-presenter'
-import type { BuildSnapshot, CollabStatus, Issue, Loc, OutlineEntry, ProjectData, ProjectFileEntry, ReviewState } from '../protocol'
+import {
+  stripUndefinedDeep,
+  type BuildSnapshot,
+  type CollabStatus,
+  type Issue,
+  type Loc,
+  type OutlineEntry,
+  type ProjectData,
+  type ProjectFileEntry,
+  type ReviewState
+} from '../protocol'
 import {
   createPdfPane,
   type OutlineHeatmapMeta,
@@ -389,6 +399,7 @@ export interface ManagedPdfPaneDeps {
   onWelcomeAskAgent: () => void
   onPauseAutoCompile: () => void
   onConfigureSshCompile: () => void
+  onEnableRemoteCompile?: () => Promise<void> | void
 }
 
 export interface ManagedSidebarDeps {
@@ -436,7 +447,7 @@ export function mountManagedFileSidebar(deps: ManagedSidebarDeps): FileSidebarCo
       await deps.onFilesUpdated()
     },
     onUpdateTreePrefs: async (prefs) => {
-      await orca.plugin.request('project.setTreePrefs', { ...deps.getLoc(), ...prefs })
+      await orca.plugin.request('project.setTreePrefs', stripUndefinedDeep({ ...deps.getLoc(), ...prefs }))
     },
     onClose: () => {
       sidebar.setOpen(false)
@@ -617,7 +628,8 @@ export function mountManagedPdfPane(deps: ManagedPdfPaneDeps): PdfPaneController
     onWelcomeToggleMode: deps.onWelcomeToggleMode,
     onWelcomeAskAgent: deps.onWelcomeAskAgent,
     onPauseAutoCompile: deps.onPauseAutoCompile,
-    onConfigureSshCompile: deps.onConfigureSshCompile
+    onConfigureSshCompile: deps.onConfigureSshCompile,
+    onEnableRemoteCompile: deps.onEnableRemoteCompile
   })
   deps.pdfSlotEl.replaceChildren(pane.element)
   pane.setToolsFound?.(deps.getToolsFound())

@@ -1317,7 +1317,7 @@ process.exit(0);
           workspaces: [{ id: 'ws-r1', kind: 'folder', name: 'remote-paper', path: '/remote/paper', branch: null, hostId: 'ssh:box-1' }],
           truncated: false
         },
-        'workspace.readContext': { workspaceId: 'ws-r1', displayName: 'remote-paper' }
+        'workspace.readContext': { workspaceId: 'ws-r1', displayName: 'remote-paper', branch: 'main', terminals: [] }
       }
     })
     const wOff = await mountWorker(workerMain, { host: hostOff })
@@ -1350,7 +1350,7 @@ process.exit(0);
           ],
           truncated: false
         },
-        'workspace.readContext': { workspaceId: 'ws-r1', displayName: 'focused-paper' }
+        'workspace.readContext': { workspaceId: 'ws-r1', displayName: 'focused-paper', branch: 'main', terminals: [] }
       }
     })
     const wOn = await mountWorker(workerMain, { host: hostOn })
@@ -1359,6 +1359,149 @@ process.exit(0);
       const rawCalls = await fs.readFile(sshCallsFile, 'utf8').catch(() => '')
       assert.ok(rawCalls.includes('box-1'), 'focused remote workspace should be probed when opted in')
       assert.equal(rawCalls.includes('box-unmapped'), false, 'unfocused unmapped remote workspace must not be auto-SSHed')
+    } finally {
+      await wOn.deactivate()
+    }
+  } finally {
+    process.env.PATH = origPath
+    await fs.rm(sshTmp, { recursive: true, force: true })
+  }
+})
+
+test('paired-environment focused workspace matching avoids scanning sibling worktrees and tex.locate respects remoteCompile opt-in', async () => {
+  // 1. Pure matcher unit checks
+  assert.equal(
+    workerMain.stripEnvironmentWorkspacePrefix('environment:env-dali:wt-paper::/home/user/paper'),
+    'wt-paper::/home/user/paper'
+  )
+  assert.equal(workerMain.stripEnvironmentWorkspacePrefix('wt-local'), 'wt-local')
+  assert.equal(
+    workerMain.workspaceIdMatches('environment:env-dali:wt-paper::/home/user/paper', 'wt-paper::/home/user/paper'),
+    true
+  )
+  assert.equal(
+    workerMain.workspaceIdMatches('wt-paper::/home/user/paper', 'environment:env-dali:wt-paper::/home/user/paper'),
+    true
+  )
+  assert.equal(workerMain.workspaceIdMatches('environment:env-dali:wt-a', 'wt-b'), false)
+
+  const usable = [
+    { id: 'environment:env-dali:wt-code::/home/user/other-repo', kind: 'worktree' as const, name: 'main', path: '/home/user/other-repo', branch: 'main', hostId: 'runtime:env-dali' },
+    { id: 'environment:env-dali:wt-paper::/home/user/paper-repo', kind: 'worktree' as const, name: 'main', path: '/home/user/paper-repo', branch: 'main', hostId: 'runtime:env-dali' }
+  ]
+  // Even though both worktrees have name='main' and branch='main', paired ID stripping matches the exact paper worktree first
+  const focused = workerMain.matchFocusedWorkspace(usable, {
+    workspaceId: 'wt-paper::/home/user/paper-repo',
+    displayName: 'main',
+    branch: 'main'
+  })
+  assert.equal(focused?.path, '/home/user/paper-repo')
+
+  // Embedded ::/path matching works even if the repo prefix differs
+  const focusedByEmbeddedPath = workerMain.matchFocusedWorkspace(usable, {
+    workspaceId: 'other-id::/home/user/paper-repo',
+    displayName: 'main',
+    branch: 'main'
+  })
+  assert.equal(focusedByEmbeddedPath?.path, '/home/user/paper-repo')
+
+  // 2. End-to-end worker check: tex.locate respects remoteCompile: false (zero SSH calls),
+  //    and with remoteCompile: true stops after matching the focused paired workspace instead of scanning siblings
+  const sshTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-ssh-paired-'))
+  const fakeBin = path.join(sshTmp, 'bin')
+  const sshCallsFile = path.join(sshTmp, 'ssh-calls.log')
+  const sampleTex = '\\documentclass{article}\n\\begin{document}Paired host test\\end{document}\n'
+  const { createHash } = await import('node:crypto')
+  const sampleSha = createHash('sha256').update(sampleTex).digest('hex')
+  await fs.mkdir(fakeBin, { recursive: true })
+  await fs.writeFile(
+    path.join(fakeBin, 'ssh'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const stdin = fs.readFileSync(0, 'utf8');
+let req = null;
+try {
+  const firstLine = stdin.split(/\\r?\\n/)[0].trim();
+  req = JSON.parse(Buffer.from(firstLine, 'base64').toString('utf8'));
+} catch {}
+fs.appendFileSync(${JSON.stringify(sshCallsFile)}, JSON.stringify({ argv: process.argv.slice(2), req }) + '\\n');
+if (req && req.op === 'locate' && Array.isArray(req.workspaceRoots) && req.workspaceRoots.includes('/home/user/paper-repo')) {
+  process.stdout.write(JSON.stringify({ ok: true, results: [{ exact: [{ file: '/home/user/paper-repo/main.tex' }], scored: [] }] }) + '\\n');
+} else {
+  process.stdout.write(JSON.stringify({ ok: true, results: [{ exact: [], scored: [] }] }) + '\\n');
+}
+process.exit(0);
+`,
+    { mode: 0o755 }
+  )
+
+  const origPath = process.env.PATH ?? ''
+  process.env.PATH = `${fakeBin}${path.delimiter}${origPath}`
+  try {
+    // 2a. tex.locate with remoteCompile: false must never spawn SSH
+    const hostOff = mockHost({
+      capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own'],
+      settings: { autoCompile: false, remoteCompile: false },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'environment:env-dali:wt-paper', kind: 'worktree', name: 'main', path: '/home/user/paper-repo', branch: 'main', hostId: 'ssh:dali' }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': { workspaceId: 'wt-paper', displayName: 'main', branch: 'main', terminals: [] }
+      }
+    })
+    const wOff = await mountWorker(workerMain, { host: hostOff })
+    try {
+      const resOff = (await wOff.request('tex.locate', {
+        sha256: sampleSha,
+        bytes: Buffer.byteLength(sampleTex, 'utf8'),
+        text: sampleTex
+      })) as { location: unknown }
+      assert.equal(resOff.location, null)
+      const callsExists = await fs.access(sshCallsFile).then(() => true).catch(() => false)
+      assert.equal(callsExists, false, 'tex.locate must never spawn SSH when remoteCompile is false')
+    } finally {
+      await wOff.deactivate()
+    }
+
+    // 2b. tex.locate with remoteCompile: true matches focused paired worktree FIRST and does not probe sibling worktrees
+    const hostOn = mockHost({
+      capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own'],
+      settings: {
+        autoCompile: false,
+        remoteCompile: true,
+        remoteHostMap: JSON.stringify({ dali: 'dali-ts' })
+      },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'environment:env-dali:wt-other-1', kind: 'worktree', name: 'main', path: '/home/user/other-1', branch: 'main', hostId: 'ssh:dali' },
+            { id: 'environment:env-dali:wt-other-2', kind: 'worktree', name: 'main', path: '/home/user/other-2', branch: 'main', hostId: 'ssh:dali' },
+            { id: 'environment:env-dali:wt-paper', kind: 'worktree', name: 'main', path: '/home/user/paper-repo', branch: 'main', hostId: 'ssh:dali' }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': { workspaceId: 'wt-paper', displayName: 'main', branch: 'main', terminals: [] }
+      }
+    })
+    const wOn = await mountWorker(workerMain, { host: hostOn })
+    try {
+      const resOn = (await wOn.request('tex.locate', {
+        sha256: sampleSha,
+        bytes: Buffer.byteLength(sampleTex, 'utf8'),
+        text: sampleTex
+      })) as { location: { root: string; file: string; workspaceId: string } | null }
+      assert.equal(resOn.location?.root, '/home/user/paper-repo')
+      assert.equal(resOn.location?.file, 'main.tex')
+      const logText = await fs.readFile(sshCallsFile, 'utf8')
+      assert.equal(
+        logText.includes('/home/user/other-1'),
+        false,
+        `must not scan sibling worktree 1 when focused paired worktree matches; calls=${logText}`
+      )
+      assert.equal(logText.includes('/home/user/other-2'), false, 'must not scan sibling worktree 2 when focused paired worktree matches')
     } finally {
       await wOn.deactivate()
     }

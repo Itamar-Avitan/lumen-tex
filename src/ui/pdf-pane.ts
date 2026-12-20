@@ -94,6 +94,7 @@ export interface PdfPaneOptions {
   onWelcomeAskAgent?: () => void
   onPauseAutoCompile?: () => void
   onConfigureSshCompile?: () => void
+  onEnableRemoteCompile?: () => Promise<void> | void
   initialLayoutMode?: PdfLayoutMode
   initialZoomMode?: PdfZoomMode
   onLayoutModeChange?: (mode: PdfLayoutMode) => void
@@ -109,6 +110,7 @@ export interface PdfPaneController {
   setVisible(visible: boolean): void
   isVisible(): boolean
   setEmpty(title: string, subtitle?: string): void
+  setRemoteCompileDisabled?(disabled: boolean, detail?: string): void
   setDetectedEngineInfo(info: string): void
   setToolsFound?(found: boolean): void
   showToast(message: string): void
@@ -602,7 +604,50 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
   welcomeTips.append(tipModeBtn, tipSyncBtn, tipAgentBtn)
   welcomeCard.append(welcomeHead, welcomeEngineEl, welcomeCompileBtn, zeroTexCtas, welcomeTips)
 
-  emptyEl.append(emptyTitle, emptySub, welcomeCard)
+  // Opt-in Remote SSH card (shown when a remote workspace is opened while remoteCompile is off)
+  const remoteDisabledCard = document.createElement('div')
+  remoteDisabledCard.className = 'lt-remote-optin-card'
+  remoteDisabledCard.setAttribute('role', 'region')
+  remoteDisabledCard.setAttribute('aria-label', uiText('sshSetupTitle'))
+  remoteDisabledCard.hidden = true
+
+  const remoteHead = document.createElement('div')
+  remoteHead.className = 'lt-welcome-head'
+  const remoteTitleWrap = document.createElement('span')
+  remoteTitleWrap.className = 'lt-remote-optin-title'
+  const remoteTitleText = document.createTextNode(uiText('sshSetupTitle'))
+  remoteTitleWrap.append(createIcon('wrench'), remoteTitleText)
+  remoteHead.append(remoteTitleWrap)
+
+  const remoteBodyEl = document.createElement('p')
+  remoteBodyEl.className = 'lt-remote-optin-body lt-muted'
+  remoteBodyEl.textContent = uiText('sshSetupIntro')
+
+  const remoteActions = document.createElement('div')
+  remoteActions.className = 'lt-remote-optin-actions'
+
+  const remoteEnableBtn = document.createElement('button')
+  remoteEnableBtn.type = 'button'
+  remoteEnableBtn.className = 'lt-btn lt-primary-btn lt-remote-enable-btn'
+  remoteEnableBtn.textContent = uiText('sshSetupEnableBtn')
+  remoteEnableBtn.addEventListener('click', () => {
+    if (remoteEnableBtn.disabled) return
+    remoteEnableBtn.disabled = true
+    Promise.resolve(options.onEnableRemoteCompile?.()).finally(() => {
+      remoteEnableBtn.disabled = false
+    })
+  })
+
+  const remoteConfigBtn = document.createElement('button')
+  remoteConfigBtn.type = 'button'
+  remoteConfigBtn.className = 'lt-btn lt-btn-sm lt-remote-config-btn'
+  remoteConfigBtn.textContent = uiText('configureSshCompile')
+  remoteConfigBtn.addEventListener('click', () => options.onConfigureSshCompile?.())
+
+  remoteActions.append(remoteEnableBtn, remoteConfigBtn)
+  remoteDisabledCard.append(remoteHead, remoteBodyEl, remoteActions)
+
+  emptyEl.append(emptyTitle, emptySub, welcomeCard, remoteDisabledCard)
   scroller.append(emptyEl)
 
   if (typeof orca !== 'undefined' && orca.storage) {
@@ -2178,7 +2223,24 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
       emptyEl.hidden = false
       emptyTitle.textContent = title
       emptySub.textContent = subtitle
+      remoteDisabledCard.hidden = true
       welcomeCard.hidden = welcomeDismissed && zeroTexCtas.hidden
+    },
+
+    setRemoteCompileDisabled(disabled, detail = '') {
+      if (disabled) {
+        if (view.pdf) return
+        emptyEl.hidden = false
+        emptyTitle.textContent = uiText('remoteSshLabel')
+        emptySub.textContent = detail
+        welcomeCard.hidden = true
+        remoteDisabledCard.hidden = false
+      } else {
+        remoteDisabledCard.hidden = true
+        if (!view.pdf) {
+          welcomeCard.hidden = welcomeDismissed && zeroTexCtas.hidden
+        }
+      }
     },
 
     setDetectedEngineInfo(info) {
@@ -2527,6 +2589,11 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
       tipModeBtn.textContent = uiText('welcomeTipToggleMode', { keys: formatShortcut('toggle-mode') })
       tipSyncBtn.textContent = uiText('welcomeTipSyncTex')
       tipAgentBtn.textContent = uiText('welcomeTipReviewAgent')
+      remoteDisabledCard.setAttribute('aria-label', uiText('sshSetupTitle'))
+      remoteTitleText.textContent = uiText('sshSetupTitle')
+      remoteBodyEl.textContent = uiText('sshSetupIntro')
+      remoteEnableBtn.textContent = uiText('sshSetupEnableBtn')
+      remoteConfigBtn.textContent = uiText('configureSshCompile')
       if (view.lastWords > 0) wordsSpan.textContent = uiPlural('words', view.lastWords)
       applyReaderModeUi()
       updateLabels()

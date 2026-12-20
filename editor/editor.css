@@ -5655,8 +5655,9 @@ html.dark .lt-rail-avatar {
   white-space: nowrap;
 }
 
-/* ---- First-Run Welcome Card */
-.lt-welcome-card {
+/* ---- First-Run Welcome Card & Remote SSH Opt-In Card */
+.lt-welcome-card,
+.lt-remote-optin-card {
   max-width: 400px;
   margin: 18px auto 0;
   padding: 14px 16px;
@@ -5929,6 +5930,26 @@ html.dark .lt-rail-avatar {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.lt-remote-optin-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lt-remote-optin-body {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.lt-remote-optin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
 }
 
 .lt-inline-retry-btn {

@@ -2,6 +2,17 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.2.3] - 2026-12-20
+
+### Added
+- **Actionable Remote SSH opt-in card**: Opening a remote `.tex` file while `remoteCompile` is off (the default) now renders a clean opt-in card in the PDF pane with a 1-click **Enable Remote SSH Compile** CTA (which explicitly enables `remoteCompile` and immediately attaches/compiles) and a **Configure Remote SSH…** shortcut to `SshSetupModal`, plus automatic re-attach if `remoteCompile` is turned on in Orca Settings.
+
+### Fixed
+- **Paired-environment focused workspace matching (`worker/main.ts`)**: Normalized paired-environment worktree IDs (`environment:<envId>:<wtId>`) and embedded `::/path` IDs when matching `workspace.readContext`, eliminating redundant multi-worktree SSH scans on paired remote hosts; also enforced the same `remoteCompile` opt-in and no-fanout guard in `tex.locate`.
+- **Strict JSON RPC payloads**: Stripped `undefined` own properties across all editor-to-worker `orca.plugin.request` calls (`stripUndefinedDeep`, `getLoc`, `ImageStore`, `PictureStore`, `review-wiring`, `editor-wiring`, `template-export`, `layout`), resolving `Error: input: Invalid input` failures on strict JSON schema validation when loading figures, pictures, reviews, or agent/GitHub actions.
+- **Boot-time SSH race in `ImageStore`**: Gated `ImageStore` / `PictureStore` lookups while `latex.attach` is in flight (`beginAttach()` / `finishAttach()`), preventing premature `tex.locate` timeouts and duplicate SSH work on remote hosts.
+- **Resilient remote attach & collaboration chip detection**: Parallelized post-attach hydration (`tex.tools`, `project.listFiles`, `project.getTreePrefs`, `review.load`, `collab.detect`) via `Promise.allSettled` with 45s SSH-safe timeouts and automatic 1-shot retry on transient `collab.detect` errors so Overleaf/GitHub collaboration status reliably appears on remote workspaces.
+
 ## [1.2.2] - 2026-12-20
 
 ### Changed
