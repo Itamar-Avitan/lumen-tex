@@ -1,7 +1,8 @@
-// Unified single-window 3-zone toolbar for Lumen TeX:
-// Left: Visual | Code, Editing | Suggesting, CollabBadge, Host badge
-// Center: LaTeX formatting (visible in Visual mode, wraps cleanly & collapses to More formatting on narrow viewports)
-// Right: Files, Errors, Review (always visible), Cite, Ask Agent, Word/Char stats, Agent Edits, Venue Budget, Save, Status, PDF, Compile, ⋯ Overflow
+// Unified 2-tier Studio Toolbar for Lumen TeX:
+// Row 1 (.lt-toolbar): Left: Visual | Code, Editing | Suggesting, CollabBadge, Host badge
+//                      Right: Agent Edits, Venue Budget, Save, Status, PDF, Compile, ⋯ Overflow
+// Row 2 (.lt-editor-bar, aligned flush with .lt-pdf-header):
+//                      Left: Files, Issues, Review | Center (Visual): B, I, Σ, Ω, + | Right: Word stats, Cite, Ask Agent
 import { uiPlural, uiText } from '../i18n/index'
 import { LATEX_SYMBOLS, type SymbolCategory } from '../latex/symbols'
 import type { VenueBudgetStatus } from '../latex/venues'
@@ -159,7 +160,9 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   editingRadio.className = 'lt-seg-btn is-active'
   editingRadio.setAttribute('role', 'radio')
   editingRadio.setAttribute('aria-checked', 'true')
-  const editingText = document.createTextNode(uiText('editingMode'))
+  const editingText = document.createElement('span')
+  editingText.className = 'lt-seg-label'
+  editingText.textContent = uiText('editingMode')
   editingRadio.append(createIcon('suggest'), editingText)
 
   const suggestingRadio = document.createElement('button')
@@ -167,7 +170,9 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   suggestingRadio.className = 'lt-seg-btn'
   suggestingRadio.setAttribute('role', 'radio')
   suggestingRadio.setAttribute('aria-checked', 'false')
-  const suggestingText = document.createTextNode(uiText('suggestingMode'))
+  const suggestingText = document.createElement('span')
+  suggestingText.className = 'lt-seg-label'
+  suggestingText.textContent = uiText('suggestingMode')
   suggestingRadio.append(createIcon('suggesting'), suggestingText)
 
   editingRadio.addEventListener('click', () => {
@@ -266,7 +271,20 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   fmtButtons.push(fmtOverflowBtn)
 
   formatGroup.append(symbolBtn, insertWrap, fmtOverflowBtn)
-  editorBar.append(formatGroup)
+
+  const edbarPanels = document.createElement('div')
+  edbarPanels.className = 'lt-toolbar-group lt-edbar-panels'
+
+  const edbarFmtSep = document.createElement('span')
+  edbarFmtSep.className = 'lt-bar-sep lt-edbar-fmt-sep'
+  edbarFmtSep.setAttribute('aria-hidden', 'true')
+
+  const edbarSpacer = document.createElement('span')
+  edbarSpacer.className = 'lt-spacer'
+  edbarSpacer.setAttribute('aria-hidden', 'true')
+
+  const edbarActions = document.createElement('div')
+  edbarActions.className = 'lt-toolbar-group lt-edbar-actions'
 
   // ---- Portaled Floating Menus & Popovers
   const insertMenu = document.createElement('div')
@@ -656,59 +674,66 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     requestAnimationFrame(() => tableCells[0]?.focus())
   }
 
-  // ---- Zone 3 (Right): Surface Files, Errors, Review (always visible), Cite, Ask Agent, Word/Char stats, Contextual items, PDF, Compile, ⋯
+  // ---- Editor Sub-Bar controls: Files, Issues, Review, Cite, Ask Agent, Word/Char stats
+  // ---- Top Studio Bar Right Zone: Agent Edits, Venue Budget, Save, Status, PDF, Compile, ⋯
   const rightZone = document.createElement('div')
   rightZone.className = 'lt-toolbar-zone lt-toolbar-right'
 
-  // Surfaced: Files
+  // Surfaced in Editor Sub-Bar: Files
   const filesBtn = document.createElement('button')
   filesBtn.type = 'button'
   filesBtn.className = 'lt-btn lt-toggle-btn lt-files-btn'
   filesBtn.setAttribute('aria-pressed', 'false')
-  const filesBtnLabel = document.createTextNode(uiText('filesBtnLabel'))
+  const filesBtnLabel = document.createElement('span')
+  filesBtnLabel.className = 'lt-btn-label'
+  filesBtnLabel.textContent = uiText('filesBtnLabel')
   filesBtn.append(createIcon('files'), filesBtnLabel)
   filesBtn.addEventListener('click', () => options.onToggleFiles())
 
-  // Surfaced: Errors
+  // Surfaced in Editor Sub-Bar: Errors / Issues
   const errorsBtn = document.createElement('button')
   errorsBtn.type = 'button'
   errorsBtn.className = 'lt-btn lt-toggle-btn lt-errors-btn'
   errorsBtn.setAttribute('aria-pressed', 'false')
   const errorsLabel = document.createElement('span')
+  errorsLabel.className = 'lt-btn-label'
   const errorsCountBadge = document.createElement('span')
   errorsCountBadge.className = 'lt-pill-count'
   errorsCountBadge.hidden = true
   errorsBtn.append(createIcon('errors'), errorsLabel, errorsCountBadge)
   errorsBtn.addEventListener('click', () => options.onToggleDiagnostics())
 
-  // Surfaced: Review (ALWAYS visible — never hidden when count === 0)
+  // Surfaced in Editor Sub-Bar: Review (ALWAYS visible — never hidden when count === 0)
   const reviewBtn = document.createElement('button')
   reviewBtn.type = 'button'
   reviewBtn.className = 'lt-btn lt-toggle-btn lt-review-btn'
   reviewBtn.setAttribute('aria-pressed', 'false')
   const reviewLabel = document.createElement('span')
+  reviewLabel.className = 'lt-btn-label'
   const reviewCount = document.createElement('span')
   reviewCount.className = 'lt-pill-count'
   reviewCount.hidden = true
   reviewBtn.append(createIcon('rail'), reviewLabel, reviewCount)
   reviewBtn.addEventListener('click', () => options.onToggleReview())
 
-  // Surfaced: Cite (matching assets/cover.png)
+  // Surfaced in Editor Sub-Bar: Cite
   const citeBtn = document.createElement('button')
   citeBtn.type = 'button'
   citeBtn.className = 'lt-btn lt-cite-btn'
   const citeLabel = document.createElement('span')
+  citeLabel.className = 'lt-btn-label'
   citeBtn.append(createIcon('book'), citeLabel)
   citeBtn.addEventListener('click', () => {
     if (options.onCite) options.onCite()
     else options.onOpenPalette?.()
   })
 
-  // Surfaced: Ask Agent (matching assets/cover.png)
+  // Surfaced in Editor Sub-Bar: Ask Agent
   const askAgentBtn = document.createElement('button')
   askAgentBtn.type = 'button'
   askAgentBtn.className = 'lt-btn lt-ask-agent-btn'
   const askAgentLabel = document.createElement('span')
+  askAgentLabel.className = 'lt-btn-label'
   askAgentBtn.append(createIcon('agent'), askAgentLabel)
   askAgentBtn.addEventListener('click', () => options.onAskAgent?.())
 
@@ -723,6 +748,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   agentEditsBtn.className = 'lt-btn lt-btn-sm lt-agent-edits-chip'
   agentEditsBtn.hidden = true
   const agentEditsLabel = document.createElement('span')
+  agentEditsLabel.className = 'lt-btn-label'
   agentEditsBtn.append(createIcon('agent'), agentEditsLabel)
   agentEditsBtn.addEventListener('click', () => options.onCycleAgentEdits?.())
 
@@ -905,7 +931,9 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   saveBtn.type = 'button'
   saveBtn.className = 'lt-btn lt-save-btn'
   saveBtn.hidden = true
-  const saveBtnText = document.createTextNode(uiText('saveBtnLabel'))
+  const saveBtnText = document.createElement('span')
+  saveBtnText.className = 'lt-btn-label'
+  saveBtnText.textContent = uiText('saveBtnLabel')
   saveBtn.append(createIcon('save'), saveBtnText)
   saveBtn.addEventListener('click', () => options.onSave?.())
 
@@ -925,9 +953,11 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   // PDF toggle
   const pdfBtn = document.createElement('button')
   pdfBtn.type = 'button'
-  pdfBtn.className = 'lt-btn lt-toggle-btn is-pressed'
+  pdfBtn.className = 'lt-btn lt-toggle-btn lt-pdf-btn is-pressed'
   pdfBtn.setAttribute('aria-pressed', 'true')
-  const pdfBtnText = document.createTextNode(uiText('pdfBtnLabel'))
+  const pdfBtnText = document.createElement('span')
+  pdfBtnText.className = 'lt-btn-label'
+  pdfBtnText.textContent = uiText('pdfBtnLabel')
   pdfBtn.append(createIcon('pdf'), pdfBtnText)
   pdfBtn.addEventListener('click', () => options.onTogglePdf())
 
@@ -1082,13 +1112,11 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   window.addEventListener('resize', onWindowScrollOrResize)
   window.addEventListener('scroll', onWindowScrollOrResize, true)
 
+  edbarPanels.append(filesBtn, errorsBtn, reviewBtn)
+  edbarActions.append(wordStatsPill, citeBtn, askAgentBtn)
+  editorBar.append(edbarPanels, edbarFmtSep, formatGroup, edbarSpacer, edbarActions)
+
   rightZone.append(
-    filesBtn,
-    errorsBtn,
-    reviewBtn,
-    citeBtn,
-    askAgentBtn,
-    wordStatsPill,
     agentEditsBtn,
     venueWrap,
     saveBtn,
@@ -1125,8 +1153,10 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
 
     editModeGroup.setAttribute('aria-label', uiText('suggestingMode'))
     editingRadio.title = uiText('editingMode')
+    editingRadio.setAttribute('aria-label', uiText('editingMode'))
     editingText.textContent = uiText('editingMode')
     suggestingRadio.title = uiText('suggestingModeToggle', { keys: formatShortcut('toggle-suggesting') })
+    suggestingRadio.setAttribute('aria-label', uiText('suggestingMode'))
     suggestingText.textContent = uiText('suggestingMode')
 
     editorBar.setAttribute('aria-label', uiText('editorControlsAriaLabel'))
@@ -1156,16 +1186,22 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
 
     filesBtnLabel.textContent = uiText('filesBtnLabel')
     filesBtn.title = uiText('toggleFiles')
+    filesBtn.setAttribute('aria-label', uiText('toggleFiles'))
     errorsLabel.textContent = uiText('buildIssuesTab')
     errorsBtn.title = uiText('toggleErrorsDrawer')
+    errorsBtn.setAttribute('aria-label', uiText('toggleErrorsDrawer'))
     reviewLabel.textContent = uiText('review')
     reviewBtn.title = uiText('toggleReviewRail')
+    reviewBtn.setAttribute('aria-label', uiText('toggleReviewRail'))
     citeLabel.textContent = uiText('cite')
     citeBtn.title = uiText('paletteCiteAnything')
+    citeBtn.setAttribute('aria-label', uiText('paletteCiteAnything'))
     askAgentLabel.textContent = uiText('askAgent')
     askAgentBtn.title = `${uiText('askAgent')} (${formatShortcut('ask-agent')})`
+    askAgentBtn.setAttribute('aria-label', uiText('askAgent'))
 
     agentEditsBtn.title = uiText('agentEditsTooltip')
+    agentEditsBtn.setAttribute('aria-label', uiText('agentEditsTooltip'))
     budgetPopover.setAttribute('aria-label', uiText('budgetEditAriaLabel'))
     budgetInput.setAttribute('aria-label', uiText('budgetLimitAriaLabel'))
     budgetUnit.setAttribute('aria-label', uiText('budgetUnitAriaLabel'))
@@ -1177,10 +1213,12 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     budgetResetBtn.textContent = uiText('budgetResetAuto')
 
     saveBtnText.textContent = uiText('saveBtnLabel')
+    saveBtn.setAttribute('aria-label', uiText('saveBtnLabel'))
     setDirty(lastDirty, lastDirtyFile)
 
     pdfBtnText.textContent = uiText('pdfBtnLabel')
     pdfBtn.title = uiText('togglePdf', { keys: formatShortcut('toggle-pdf') })
+    pdfBtn.setAttribute('aria-label', uiText('pdfBtnLabel'))
     compileBtn.title = uiText('compileLatexTitle', { keys: formatShortcut('compile') })
 
     moreBtn.title = uiText('toolbarMoreTitle')
@@ -1319,6 +1357,8 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     statusPill.className = `lt-status-pill is-${status}`
     statusText.textContent = label
     statusPill.title = title
+    // Avoid showing duplicate "Compiling..." right beside the active purple Compile button
+    statusPill.hidden = status === 'compiling'
   }
 
   applyLocaleStrings()
@@ -1347,8 +1387,10 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
         closeSymbolPopover()
         closeTablePopover()
       }
-      // Center formatting bar is visible in Visual mode only
-      editorBar.hidden = !isVisualMode
+      // Formatting tools belong to Visual mode; keep Editor Sub-Bar visible in Code mode
+      // so Files, Issues, Review, Cite, Ask Agent, and the PDF-header seam stay aligned.
+      formatGroup.hidden = !isVisualMode
+      edbarFmtSep.hidden = !isVisualMode
     },
 
     setSuggesting(on, opts = {}) {

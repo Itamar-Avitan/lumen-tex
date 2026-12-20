@@ -460,12 +460,16 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
           case 'collab.detect':
             return {
               projectDir: '/tmp/lumen-harness',
-              tier: 'overleaf',
-              tierLabel: 'Overleaf',
+              effective: 'overleaf',
+              detected: 'overleaf',
+              override: 'auto',
+              provider: 'overleaf',
               readiness: 'ready',
-              ahead: 1,
-              behind: 0,
-              branch: 'master'
+              remote: 'overleaf',
+              branch: 'main',
+              remoteBranch: 'master',
+              inMerge: false,
+              sync: { ahead: 1, behind: 0, fetchedAt: Date.now() }
             };
           case 'latex.preflight':
             return {
@@ -1278,7 +1282,95 @@ with sync_playwright() as p:
                 close_files.click()
                 page.wait_for_timeout(120)
 
-    # ---- 3c. Milestone 4 UI assertions: 900px toolbar, 340px narrow PDF header, 2-Up & Fit Page, spellcheck & word stats, modal Tab trap & Escape
+    # ---- 3c. Milestone 4 UI assertions: zero-overlap toolbar/editor-bar across widths, 340px narrow PDF header, 2-Up & Fit Page, spellcheck & word stats, modal Tab trap & Escape
+    zero_overlap_js = """() => {
+      function checkBar(sel) {
+        const bar = document.querySelector(sel);
+        if (!bar) return { ok: false, reason: 'missing ' + sel };
+        const barRect = bar.getBoundingClientRect();
+        const items = Array.from(bar.querySelectorAll('button, .lt-host-badge, .lt-word-stats-pill')).filter((el) => {
+          if (el.hidden || el.closest('[hidden]')) return false;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0.5 && r.height > 0.5;
+        });
+        const overlaps = [];
+        const clipped = [];
+        for (let i = 0; i < items.length; i++) {
+          const a = items[i].getBoundingClientRect();
+          if (a.left < barRect.left - 1 || a.right > barRect.right + 1) {
+            clipped.push({ text: (items[i].textContent || items[i].title || '').trim(), left: Math.round(a.left), right: Math.round(a.right), barRight: Math.round(barRect.right) });
+          }
+          for (let j = i + 1; j < items.length; j++) {
+            const b = items[j].getBoundingClientRect();
+            const hit = !(a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5);
+            if (hit) {
+              overlaps.push({
+                a: (items[i].textContent || items[i].className).trim().slice(0, 32),
+                b: (items[j].textContent || items[j].className).trim().slice(0, 32)
+              });
+            }
+          }
+        }
+        return {
+          ok: overlaps.length === 0 && clipped.length === 0 && bar.scrollWidth <= bar.clientWidth + 2,
+          barWidth: Math.round(barRect.width),
+          scrollWidth: bar.scrollWidth,
+          itemCount: items.length,
+          overlaps,
+          clipped
+        };
+      }
+      const mathSvg = document.querySelector('.lt-editor-bar .lt-format-group button[aria-label*="math" i] svg, .lt-editor-bar .lt-format-group .lt-fmt-primary-btn:nth-child(3) svg')?.innerHTML || '';
+      const symSvg = document.querySelector('.lt-editor-bar .lt-symbol-btn svg')?.innerHTML || '';
+      return {
+        toolbar: checkBar('.lt-toolbar'),
+        editorBar: checkBar('.lt-editor-bar'),
+        distinctMathAndSymbolIcons: Boolean(mathSvg && symSvg && mathSvg !== symSvg)
+      };
+    }"""
+
+    # Test worst-case toolbar & editor-bar overlap across realistic Orca pane widths (1440, 1280, 1050, 900, 760)
+    # including active Overleaf badge, SSH host badge, agent edit chip, and venue budget
+    page.evaluate("""() => {
+      const host = document.querySelector('.lt-host-badge');
+      if (host) { host.hidden = false; host.textContent = 'SSH: dali-ts'; }
+      const ag = document.querySelector('.lt-agent-edits-chip');
+      if (ag) { ag.hidden = false; const lbl = ag.querySelector('.lt-btn-label'); if (lbl) lbl.textContent = '1 agent edit'; }
+    }""")
+    overlap_failures = []
+    for vw, vh in [(1440, 820), (1280, 800), (1050, 720), (900, 700), (760, 700)]:
+        page.set_viewport_size({"width": vw, "height": vh})
+        page.wait_for_timeout(150)
+        res = page.evaluate(zero_overlap_js)
+        if not (res["toolbar"]["ok"] and res["editorBar"]["ok"] and res["distinctMathAndSymbolIcons"]):
+            overlap_failures.append({"width": vw, "result": res})
+        if vw == 1050:
+            # Capture dark 1050px screenshot matching real Orca split pane for visual review
+            page.evaluate("""() => {
+              window.__lumenHarness.setTheme('dark');
+              const s = document.documentElement.style;
+              s.setProperty('--orca-background', '#1e1f29');
+              s.setProperty('--orca-foreground', '#e6edf3');
+              s.setProperty('--orca-card', '#262736');
+              s.setProperty('--orca-card-foreground', '#e6edf3');
+              s.setProperty('--orca-border', '#3a3c52');
+              s.setProperty('--orca-muted-foreground', '#9aa0b8');
+              s.setProperty('--orca-accent', '#2f3144');
+              s.setProperty('--orca-popover', '#262736');
+              s.setProperty('--orca-popover-foreground', '#e6edf3');
+              s.setProperty('--orca-primary', '#a78bfa');
+              s.setProperty('--orca-primary-foreground', '#1a1625');
+            }""")
+            page.wait_for_timeout(120)
+            shot_1050_dark = os.path.join(out_dir, "harness-1050-dark-toolbar.png")
+            page.screenshot(path=shot_1050_dark)
+            results["screenshots"].append(shot_1050_dark)
+            page.evaluate("window.__lumenHarness.setTheme('light'); document.documentElement.removeAttribute('style');")
+            page.wait_for_timeout(100)
+    record("toolbar_and_editorbar_zero_overlap_all_widths", len(overlap_failures) == 0, json.dumps(overlap_failures))
+
     page.set_viewport_size({"width": 900, "height": 700})
     page.wait_for_timeout(150)
     tb_900 = page.evaluate("""() => {

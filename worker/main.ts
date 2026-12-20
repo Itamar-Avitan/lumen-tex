@@ -48,8 +48,8 @@ import { syncForwardBatch, syncForwardBufferBatch } from './tex/synctex'
 import { detectTools, type DetectedTools } from './tex/tools'
 import {
   createTransport,
+  isWorkspaceInHostMap,
   listAllRemoteWorkspaces,
-  sshTargetId,
   type CompileDocumentResult,
   type CompileTransport,
   type EngineName,
@@ -57,6 +57,7 @@ import {
   type SshTransport,
   type WorkspaceEntry
 } from './transport/index'
+import { isWslUncPath } from './transport/ssh-resolve'
 
 const MAX_CHAINED_REBUILDS = 3
 const WAIT_MS = 25_000
@@ -190,9 +191,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const [texBinDir, remoteHostMap, remoteCompile] = await Promise.all([
       setting('texBinDir', ''),
       setting('remoteHostMap', '{}'),
-      setting('remoteCompile', true)
+      setting('remoteCompile', false)
     ])
-    return { texBinDir, remoteHostMap, remoteCompile }
+    return { texBinDir, remoteHostMap, remoteCompile: remoteCompile === true }
   }
 
   let toolInfo: DetectedTools = await detectTools(await setting('texBinDir', ''))
@@ -236,29 +237,36 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     focused: WorkspaceEntry | null
     all: WorkspaceEntry[]
     settings: { texBinDir: string; remoteHostMap: string; remoteCompile: boolean }
+    remoteWorkspacesSkipped: boolean
   }> {
     const transportSettings = await readTransportSettings()
     if (!orca.host.has('workspace.list')) {
-      return { focused: null, all: [], settings: transportSettings }
+      return { focused: null, all: [], settings: transportSettings, remoteWorkspacesSkipped: false }
     }
-    const [discovered, context] = await Promise.all([
-      listAllRemoteWorkspaces(orca.host as Parameters<typeof listAllRemoteWorkspaces>[0], {
-        log: (msg) => orca.log(msg)
-      }),
+    const useRemoteCompile = transportSettings.remoteCompile === true
+    const [context, rawHostRes, discovered] = await Promise.all([
       orca.host.has('workspace.readContext')
         ? orca.host.call('workspace.readContext', {}).catch(() => null)
+        : Promise.resolve(null),
+      useRemoteCompile
+        ? Promise.resolve(null)
+        : orca.host.call('workspace.list', {}).catch(() => ({ workspaces: [] as WorkspaceEntry[] })),
+      useRemoteCompile
+        ? listAllRemoteWorkspaces(orca.host as Parameters<typeof listAllRemoteWorkspaces>[0], {
+            log: (msg) => orca.log(msg)
+          })
         : Promise.resolve(null)
     ])
 
-    const useRemoteCompile = transportSettings.remoteCompile !== false
     const usable: WorkspaceEntry[] = []
+    let remoteWorkspacesSkipped = false
 
-    for (const ws of discovered.local ?? []) {
-      usable.push(ws as WorkspaceEntry)
-    }
-    for (const ws of discovered.remote ?? []) {
-      const remotePath = path.posix.normalize(String(ws.path).replace(/\\/g, '/'))
-      if (useRemoteCompile) {
+    if (useRemoteCompile && discovered) {
+      for (const ws of discovered.local ?? []) {
+        usable.push(ws as WorkspaceEntry)
+      }
+      for (const ws of discovered.remote ?? []) {
+        const remotePath = path.posix.normalize(String(ws.path).replace(/\\/g, '/'))
         usable.push({
           ...(ws as WorkspaceEntry),
           path: remotePath,
@@ -270,18 +278,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             endpoints: ws.endpoints
           }
         })
-      } else if (sshTargetId(ws.hostId)) {
-        usable.push({
-          ...(ws as WorkspaceEntry),
-          path: remotePath,
-          remote: {
-            hostId: ws.hostId ?? '',
-            path: remotePath,
-            environmentId: ws.environmentId,
-            environmentName: ws.environmentName,
-            endpoints: ws.endpoints
-          }
-        })
+      }
+    } else {
+      const hostRows = ((rawHostRes as { workspaces?: WorkspaceEntry[] } | null)?.workspaces ?? []) as WorkspaceEntry[]
+      for (const ws of hostRows) {
+        if (!ws) continue
+        if (!ws.hostId || ws.hostId === 'local') {
+          if (isWslUncPath(ws.path)) continue
+          usable.push(ws)
+        } else {
+          remoteWorkspacesSkipped = true
+        }
       }
     }
 
@@ -297,7 +304,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const rank = (ws: WorkspaceEntry) => (ws === focused ? 0 : isRemoteWorkspace(ws) ? 2 : 1)
     usable.sort((a, b) => rank(a) - rank(b))
-    return { focused, all: usable, settings: transportSettings }
+    return { focused, all: usable, settings: transportSettings, remoteWorkspacesSkipped }
   }
 
   async function locate(text: string): Promise<{
@@ -305,7 +312,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     candidates: LocateCandidate[]
     problems: string[]
   }> {
-    const { focused, all, settings: transportSettings } = await workspaces()
+    const { focused, all, settings: transportSettings, remoteWorkspacesSkipped } = await workspaces()
     const bytes = Buffer.byteLength(text, 'utf8')
     const sha256 = sha256Hex(text)
     const exact: Array<{ file: string; workspace: WorkspaceEntry; transport: CompileTransport }> = []
@@ -338,9 +345,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     for (const workspace of all) {
-      if (isRemoteWorkspace(workspace) && workspace !== focused) {
-        for (const other of all) {
-          if (isRemoteWorkspace(other)) void locateInWorkspace(other)
+      // Never fan out SSH connections across unrelated remote workspaces during file lookup:
+      // only probe remote workspaces when remoteCompile is explicitly enabled AND the workspace
+      // is either currently focused or explicitly mapped in remoteHostMap.
+      if (isRemoteWorkspace(workspace)) {
+        if (transportSettings.remoteCompile !== true) continue
+        if (workspace !== focused && !isWorkspaceInHostMap(workspace, transportSettings.remoteHostMap)) {
+          continue
         }
       }
       const res = await locateInWorkspace(workspace)
@@ -351,6 +362,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
       if (exact.length > 0 && workspace === focused) break
+    }
+    if (remoteWorkspacesSkipped && exact.length === 0 && scored.length === 0) {
+      problems.push(
+        'Remote SSH compilation is disabled by default. Enable "Remote · Compile on remote SSH host" (remoteCompile) in Lumen TeX settings to connect to remote SSH workspaces.'
+      )
     }
 
     const describe = ({ file, workspace }: { file: string; workspace: WorkspaceEntry }): LocateCandidate => {
@@ -3109,8 +3125,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const settingsSub = orca.settings.onDidChange(async ({ key }) => {
     try {
       const transportSettings = await readTransportSettings()
-      if (key === 'texBinDir') {
-        toolInfo = await detectTools(transportSettings.texBinDir)
+      if (key === 'texBinDir' || key === 'remoteCompile' || key === 'remoteHostMap') {
+        if (key === 'texBinDir') toolInfo = await detectTools(transportSettings.texBinDir)
         remoteToolsCache.clear()
       }
       if (key === 'githubSync' || key === 'githubPollSeconds') {

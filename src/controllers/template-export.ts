@@ -458,7 +458,7 @@ export function createTemplateExportController(deps: TemplateExportDeps): Templa
   }
 
   async function configureSshCompile(): Promise<void> {
-    let remoteCompileEnabled = true
+    let remoteCompileEnabled = false
     let remoteHostMap: string | Record<string, unknown> | null = '{}'
     if (typeof orca !== 'undefined' && orca.settings?.get) {
       try {

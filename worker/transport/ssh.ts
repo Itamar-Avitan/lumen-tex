@@ -31,7 +31,7 @@ import {
   type SshProcessTracker,
   type SshTargetSpec
 } from './ssh-connection'
-import { resolveSshTarget, type OrcaProfileSshState } from './ssh-resolve'
+import { resolveSshTarget } from './ssh-resolve'
 
 const posix = path.posix
 const MAX_SYNCTEX_GUNZIP_BYTES = 64 * 1024 * 1024
@@ -153,10 +153,8 @@ export interface SshTransportDeps {
   target?: SshTargetSpec | null
   runHelper?: typeof runSshHelper
   helperSrc?: string | null
-  orcaDataDirs?: string[]
   sshConfigPath?: string
   readFile?: (p: string, enc?: BufferEncoding) => Promise<string>
-  readProfileState?: (() => Promise<OrcaProfileSshState>) | null
   controlDir?: string | null
   spawnImpl?: typeof import('node:child_process').spawn
   sshBinary?: string
@@ -221,10 +219,8 @@ export class SshTransport implements CompileTransport {
       environmentName: ws?.remote?.environmentName ?? ws?.environmentName ?? ws?.environment ?? null,
       endpoints: ws?.remote?.endpoints ?? ws?.endpoints ?? [],
       remoteHostMapSetting: hostMapSetting,
-      orcaDataDirs: this.deps.orcaDataDirs,
       sshConfigPath: this.deps.sshConfigPath,
-      readFile: this.deps.readFile,
-      readProfileState: this.deps.readProfileState
+      readFile: this.deps.readFile
     })
     this.resolvedTarget = target
     this.resolvedHostMap = hostMapSetting

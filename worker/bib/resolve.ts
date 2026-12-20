@@ -13,7 +13,7 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 12_000
 const MAX_BIB_RESPONSE_BYTES = 2 * 1024 * 1024
-const USER_AGENT = 'LumenTeX/1.2.0 (https://github.com/Itamar-Avitan/lumen-tex)'
+const USER_AGENT = 'LumenTeX/1.2.1 (https://github.com/Itamar-Avitan/lumen-tex)'
 
 const TITLE_STOPWORDS = new Set([
   'a', 'an', 'the', 'on', 'of', 'in', 'for', 'to', 'with', 'and', 'or', 'by', 'from', 'via', 'towards', 'toward', 'using', 'into'

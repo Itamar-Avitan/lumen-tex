@@ -2,6 +2,16 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.2.1] - 2026-12-20
+
+### Security & Store Compliance
+- **Removed Orca private profile database/file reads**: Removed all direct reads of Orca's `profile-state.db`, `orca-data.json`, and `orca-profile-index.json` (and the `node:sqlite` import) from `worker/transport/ssh-resolve.ts`.
+- **Explicit opt-in Remote SSH compilation**: Changed `remoteCompile` default from `true` to `false` in `orca-plugin.json` and `worker/main.ts`, gated `SshTransport` creation strictly on `remoteCompile === true`, and removed automatic SSH fan-out across unrelated remote workspaces during file lookup (`locate()`).
+- **External filesystem disclosure**: Documented all local and opt-in remote external filesystem reads/writes (`~/.cache/lumen-tex` / OS cache dirs, `~/.ssh/config` after opt-in, and remote `~/.cache/lumen-tex/helper-*.py`, `remote-builds/`, `remote-locks/`) under **Permissions & Data** in `README.md`.
+
+### Fixed
+- **Toolbar layout & visual clarity**: Reorganized into a clean 2-tier layout (calm Top Studio Bar for document mode, collaboration, and build controls; aligned Editor Action Sub-Bar for `Files`, `Issues`, `Review`, Visual formatting, `Cite`, and `Ask Agent`) with container-query responsive compaction and zero-overlap guarantees across narrow and wide panes; gave the Symbol Picker a distinct `Ω` icon (vs `Σ` for Inline Math); hid the duplicate `"Compiling..."` status pill while compiling.
+
 ## [1.2.0] - 2026-12-20
 
 ### Added

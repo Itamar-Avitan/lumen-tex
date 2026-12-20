@@ -2,7 +2,7 @@
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
 // SSH target resolution, ~/.ssh/config parsing, and paired/SSH workspace discovery.
 import { spawn } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { readdir, readFile as fsReadFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -57,131 +57,6 @@ export function runtimeTargetId(hostId: string | null | undefined): string | nul
   } catch {
     return null
   }
-}
-
-export function orcaDataDirs(
-  platform: NodeJS.Platform = process.platform,
-  env: NodeJS.ProcessEnv = process.env,
-  home: string = os.homedir()
-): string[] {
-  const bases =
-    platform === 'win32'
-      ? [env.APPDATA, env.USERPROFILE && path.join(env.USERPROFILE, 'AppData', 'Roaming')]
-      : platform === 'darwin'
-        ? [path.join(home, 'Library', 'Application Support')]
-        : [env.XDG_CONFIG_HOME, path.join(home, '.config')]
-  const dirs: string[] = []
-  for (const base of bases) {
-    if (!base) continue
-    for (const name of ['orca', 'Orca']) {
-      const dir = path.join(base, name)
-      if (!dirs.includes(dir)) dirs.push(dir)
-    }
-  }
-  return dirs
-}
-
-async function readJsonSafe(file: string, readFn: (p: string, enc: BufferEncoding) => Promise<string> = fsReadFile): Promise<Record<string, unknown> | null> {
-  try {
-    return JSON.parse(await readFn(file, 'utf8')) as Record<string, unknown>
-  } catch {
-    return null
-  }
-}
-
-async function readProfileDbDocuments(file: string, domains: string[]): Promise<Record<string, unknown> | null> {
-  if (!existsSync(file)) return null
-  let db: { prepare: (q: string) => { get: (d: string) => { payload: string } | undefined }; close: () => void } | undefined
-  try {
-    const sqlite = await import('node:sqlite')
-    db = new sqlite.DatabaseSync(file, { readOnly: true }) as unknown as typeof db
-    const out: Record<string, unknown> = {}
-    const stmt = db!.prepare('SELECT payload FROM profile_state_documents WHERE domain = ?')
-    for (const domain of domains) {
-      const row = stmt.get(domain)
-      if (row) {
-        try {
-          out[domain] = JSON.parse(row.payload)
-        } catch {
-          out[domain] = null
-        }
-      }
-    }
-    return out
-  } catch {
-    return null
-  } finally {
-    try {
-      db?.close()
-    } catch {
-      // Ignore
-    }
-  }
-}
-
-export interface OrcaProfileSshState {
-  targets: Map<string, SshTargetSpec>
-  tombstones: Array<{ host?: string; configHost?: string; username?: string }>
-  deletedAliases: Set<string>
-}
-
-export async function readOrcaProfileSshState(
-  dirs: string[] = orcaDataDirs(),
-  readFn: (p: string, enc: BufferEncoding) => Promise<string> = fsReadFile
-): Promise<OrcaProfileSshState> {
-  const targets = new Map<string, SshTargetSpec>()
-  const tombstones: Array<{ host?: string; configHost?: string; username?: string }> = []
-  const deletedAliases = new Set<string>()
-  const seenDirs = new Set<string>()
-  for (const dir of dirs) {
-    let realDir = dir
-    try {
-      if (existsSync(dir)) realDir = realpathSync(dir)
-    } catch {
-      // Ignore
-    }
-    if (seenDirs.has(realDir)) continue
-    seenDirs.add(realDir)
-    const index = await readJsonSafe(path.join(dir, 'orca-profile-index.json'), readFn)
-    const profile = typeof index?.activeProfileId === 'string' ? index.activeProfileId : 'local-default'
-    const profileDir = path.join(dir, 'profiles', profile)
-    const dbDocs = await readProfileDbDocuments(path.join(profileDir, 'profile-state.db'), [
-      'sshTargets',
-      'removedSshTargetTombstones',
-      'deletedSshConfigAliases'
-    ])
-    const jsonProfile = dbDocs ? null : await readJsonSafe(path.join(profileDir, 'orca-data.json'), readFn)
-    const jsonRoot = dbDocs || jsonProfile ? null : await readJsonSafe(path.join(dir, 'orca-data.json'), readFn)
-
-    const rawTargets = dbDocs?.sshTargets ?? jsonProfile?.sshTargets ?? jsonRoot?.sshTargets
-    if (Array.isArray(rawTargets)) {
-      for (const target of rawTargets) {
-        if (target && typeof (target as SshTargetSpec).id === 'string' && !targets.has((target as SshTargetSpec).id!)) {
-          targets.set((target as SshTargetSpec).id!, target as SshTargetSpec)
-        }
-      }
-    }
-    const rawTombstones =
-      dbDocs?.removedSshTargetTombstones ?? jsonProfile?.removedSshTargetTombstones ?? jsonRoot?.removedSshTargetTombstones
-    if (Array.isArray(rawTombstones)) {
-      for (const t of rawTombstones) {
-        if (t && typeof t === 'object') tombstones.push(t as { host?: string; configHost?: string; username?: string })
-      }
-    }
-    const rawDeleted =
-      dbDocs?.deletedSshConfigAliases ?? jsonProfile?.deletedSshConfigAliases ?? jsonRoot?.deletedSshConfigAliases
-    if (Array.isArray(rawDeleted)) {
-      for (const alias of rawDeleted) {
-        if (typeof alias === 'string' && alias) deletedAliases.add(alias)
-      }
-    }
-  }
-  return { targets, tombstones, deletedAliases }
-}
-
-export async function readSshTargets(dirs: string[] = orcaDataDirs()): Promise<Map<string, SshTargetSpec>> {
-  const { targets } = await readOrcaProfileSshState(dirs)
-  return targets
 }
 
 const expandTilde = (value: string, home = os.homedir()): string => {
@@ -416,18 +291,18 @@ export async function parseSshConfig(
 export function orcaCliCandidates({
   platform = process.platform,
   env = process.env,
-  home = os.homedir(),
-  dirs = orcaDataDirs(platform, env, home)
+  home = os.homedir()
 }: {
   platform?: NodeJS.Platform
   env?: NodeJS.ProcessEnv
   home?: string
-  dirs?: string[]
 } = {}): string[] {
   const pathDirs = String(env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean)
   if (platform === 'linux') {
+    const xdgBase = env.XDG_CONFIG_HOME || path.join(home, '.config')
     return [
-      ...dirs.map((dir) => path.join(dir, 'linux-orca-cli-shim', 'orca')),
+      path.join(xdgBase, 'orca', 'linux-orca-cli-shim', 'orca'),
+      path.join(xdgBase, 'Orca', 'linux-orca-cli-shim', 'orca'),
       ...pathDirs.map((dir) => path.join(dir, 'orca-ide')),
       path.join(home, '.local', 'bin', 'orca-ide')
     ]
@@ -711,7 +586,7 @@ function parseTargetSpec(spec: unknown, fallbackLabel: string): SshTargetSpec | 
   return null
 }
 
-function parseHostMap(remoteHostMapSetting: unknown): Record<string, unknown> {
+export function parseHostMap(remoteHostMapSetting: unknown): Record<string, unknown> {
   if (!remoteHostMapSetting) return {}
   if (typeof remoteHostMapSetting === 'object' && !Array.isArray(remoteHostMapSetting)) {
     return remoteHostMapSetting as Record<string, unknown>
@@ -727,42 +602,52 @@ function parseHostMap(remoteHostMapSetting: unknown): Record<string, unknown> {
   return {}
 }
 
+export function isWorkspaceInHostMap(
+  ws: {
+    hostId?: string | null
+    environmentName?: string | null
+    environment?: string | null
+    name?: string | null
+    endpoints?: Array<string | { endpoint?: string; url?: string; host?: string }>
+  },
+  remoteHostMapSetting: unknown
+): boolean {
+  const hostMap = parseHostMap(remoteHostMapSetting)
+  if (Object.keys(hostMap).length === 0) return false
+  const sshId = sshTargetId(ws.hostId)
+  const rtId = runtimeTargetId(ws.hostId)
+  const endpointHosts = extractEndpointHostnames(ws.endpoints ?? [])
+  const keys = [ws.hostId, sshId, rtId, ws.environmentName, ws.environment, ws.name, ...endpointHosts].filter(
+    (x): x is string => Boolean(x)
+  )
+  return keys.some((k) => Object.prototype.hasOwnProperty.call(hostMap, k))
+}
+
 function scoreConfigBlock(
   block: SshConfigBlock,
   {
     endpointHosts,
     environmentName,
-    tombstones
+    sshId
   }: {
     endpointHosts: string[]
     environmentName: string | null
-    tombstones: Array<{ host?: string; configHost?: string; username?: string }>
+    sshId: string | null
   }
 ): number {
   const aliases = (block.aliases ?? [block.host]).map((a) => a.toLowerCase())
   const hostName = (block.hostName || '').toLowerCase()
   const envLower = (environmentName || '').toLowerCase()
+  const sshLower = (sshId || '').toLowerCase()
   const epLowers = endpointHosts.map((h) => h.toLowerCase())
   const shortEpHosts = epLowers.map((h) => h.split('.')[0])
 
   let score = 0
   if (hostName && epLowers.includes(hostName)) score += 100
   if (aliases.some((a) => epLowers.includes(a))) score += 90
+  if (sshLower && aliases.includes(sshLower)) score += 90
   if (envLower && aliases.includes(envLower)) score += 85
-  for (const t of tombstones) {
-    const tHost = (t.host || '').toLowerCase()
-    const tConfig = (t.configHost || '').toLowerCase()
-    const tUser = (t.username || '').toLowerCase()
-    const tombstoneMatchesEndpoint = tHost && epLowers.includes(tHost)
-    const tombstoneMatchesEnv = envLower && (tConfig === envLower || tConfig.startsWith(`${envLower}-`) || tHost.startsWith(`${envLower}.`))
-    if (tombstoneMatchesEndpoint || tombstoneMatchesEnv) {
-      if (tConfig && aliases.includes(tConfig)) {
-        score += 60
-        if (tUser && block.user && block.user.toLowerCase() === tUser) score += 20
-      }
-    }
-  }
-  const tokens = [envLower, ...shortEpHosts].filter(Boolean)
+  const tokens = [sshLower, envLower, ...shortEpHosts].filter(Boolean)
   for (const tok of tokens) {
     if (aliases.some((a) => a === tok)) score += 40
     else if (aliases.some((a) => a.startsWith(`${tok}-`) || a.startsWith(`${tok}.`) || a.startsWith(`${tok}_`))) score += 25
@@ -778,19 +663,15 @@ export async function resolveSshTarget({
   environmentName = null,
   endpoints = [],
   remoteHostMapSetting = '{}',
-  orcaDataDirs: dirs = orcaDataDirs(),
   sshConfigPath = path.join(os.homedir(), '.ssh', 'config'),
-  readFile = (p: string) => fsReadFile(p, 'utf8'),
-  readProfileState = null
+  readFile = (p: string) => fsReadFile(p, 'utf8')
 }: {
   hostId?: string | null
   environmentName?: string | null
   endpoints?: Array<string | { endpoint?: string; url?: string; host?: string }>
   remoteHostMapSetting?: unknown
-  orcaDataDirs?: string[]
   sshConfigPath?: string
   readFile?: (p: string, enc?: BufferEncoding) => Promise<string>
-  readProfileState?: (() => Promise<OrcaProfileSshState>) | null
 } = {}): Promise<SshTargetSpec> {
   const endpointHosts = extractEndpointHostnames(endpoints)
   const hostMap = parseHostMap(remoteHostMapSetting)
@@ -804,36 +685,12 @@ export async function resolveSshTarget({
     }
   }
 
-  const profileState = readProfileState ? await readProfileState() : await readOrcaProfileSshState(dirs, readFile)
-  if (sshId && profileState.targets?.has(sshId)) {
-    const t = profileState.targets.get(sshId)!
-    return {
-      ...t,
-      destination: t.configHost || t.host || undefined,
-      source: 'orcaProfile',
-      fromSshConfig: t.source === 'ssh-config' && Boolean(t.configHost)
-    }
-  }
-  if (rtId && profileState.targets) {
-    for (const t of profileState.targets.values()) {
-      if (t.orcadFence?.environmentId === rtId) {
-        return {
-          ...t,
-          destination: t.configHost || t.host || undefined,
-          source: 'orcaProfile',
-          fromSshConfig: t.source === 'ssh-config' && Boolean(t.configHost)
-        }
-      }
-    }
-  }
-
   const configBlocks = sshConfigPath ? await parseSshConfig(sshConfigPath, { readFile }) : []
   if (configBlocks.length > 0) {
-    const tombstones = profileState.tombstones ?? []
     let best: SshConfigBlock | null = null
     let bestScore = 0
     for (const block of configBlocks) {
-      const s = scoreConfigBlock(block, { endpointHosts, environmentName, tombstones })
+      const s = scoreConfigBlock(block, { endpointHosts, environmentName, sshId })
       if (s > bestScore) {
         bestScore = s
         best = block

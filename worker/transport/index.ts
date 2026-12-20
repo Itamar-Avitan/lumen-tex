@@ -16,12 +16,11 @@ import {
 } from './ssh-connection'
 import {
   extractEndpointHostnames,
+  isWorkspaceInHostMap,
   listAllRemoteWorkspaces,
   orcaCliCandidates,
-  orcaDataDirs,
+  parseHostMap,
   parseSshConfig,
-  readOrcaProfileSshState,
-  readSshTargets,
   resolveSshTarget,
   runtimeTargetId,
   sshTargetId
@@ -255,7 +254,7 @@ export function createTransport(
       ...deps
     })
   }
-  if (settings?.remoteCompile === false) {
+  if (settings?.remoteCompile !== true) {
     return new LocalTransport({
       extraTexBinDir: String(settings?.texBinDir ?? deps.extraTexBinDir ?? ''),
       remoteFallback: true,
@@ -273,12 +272,11 @@ export {
   SshTransport,
   extractEndpointHostnames,
   findAgentSocket,
+  isWorkspaceInHostMap,
   listAllRemoteWorkspaces,
   orcaCliCandidates,
-  orcaDataDirs,
+  parseHostMap,
   parseSshConfig,
-  readOrcaProfileSshState,
-  readSshTargets,
   resolveControlPath,
   resolveSshTarget,
   runSshHelper,

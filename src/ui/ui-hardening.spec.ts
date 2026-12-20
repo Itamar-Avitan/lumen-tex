@@ -649,6 +649,21 @@ test(
     assert.equal(pill.hidden, false)
     assert.ok(pill.textContent.includes('1,234'))
 
+    // Status pill hides during compiling so "Compiling..." is not duplicated beside the Compile button
+    const statusPill = (toolbar.element as unknown as MockElement).querySelector('.lt-status-pill')!
+    toolbar.setCustomStatus('compiling', 'Compiling...')
+    assert.equal(statusPill.hidden, true)
+    toolbar.setCustomStatus('ok', '1.1 s · 2 pp')
+    assert.equal(statusPill.hidden, false)
+
+    // Code mode hides visual formatting buttons while keeping the Editor Sub-Bar (Files/Issues/Review/Cite/Ask Agent) visible
+    toolbar.setMode('code')
+    const fmtGroup = (toolbar.editorBar as unknown as MockElement).querySelector('.lt-format-group')!
+    assert.equal(toolbar.editorBar.hidden, false)
+    assert.equal(fmtGroup.hidden, true)
+    toolbar.setMode('visual')
+    assert.equal(fmtGroup.hidden, false)
+
     const moreBtn = (toolbar.element as unknown as MockElement).querySelector('.lt-more-btn')!
     moreBtn.click()
     const ovMenu = app.querySelector('.lt-overflow-menu')!

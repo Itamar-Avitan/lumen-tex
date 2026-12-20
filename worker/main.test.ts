@@ -8,7 +8,7 @@ import * as workerMain from './main'
 import { isReviewSidecarName } from './review/store'
 import { parseLog } from './tex/logparse'
 import { findRequirements } from './tex/requirements'
-import { LocalTransport, SshTransport } from './transport/index'
+import { createTransport, LocalTransport, resolveSshTarget, SshTransport } from './transport/index'
 
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-main-test-'))
 after(() => fs.rm(tmp, { recursive: true, force: true }))
@@ -1242,6 +1242,125 @@ process.stdin.on('end', () => {
       assert.match(rRo.message ?? '', /sudo tlmgr install -- booktabs/)
     } finally {
       await wRo.deactivate()
+    }
+  } finally {
+    process.env.PATH = origPath
+    await fs.rm(sshTmp, { recursive: true, force: true })
+  }
+})
+
+test('opt-in remote SSH: remoteCompile defaults to false, never auto-SSHs on file open, and never reads Orca profile DB', async () => {
+  // 1. Manifest defaults remoteCompile to false
+  const manifest = JSON.parse(await fs.readFile(path.resolve('orca-plugin.json'), 'utf8')) as {
+    contributes: { settings: Array<{ key: string; default: unknown }> }
+  }
+  const remoteCompileSetting = manifest.contributes.settings.find((s) => s.key === 'remoteCompile')
+  assert.ok(remoteCompileSetting, 'remoteCompile setting exists')
+  assert.equal(remoteCompileSetting.default, false)
+
+  // 2. ssh-resolve.ts contains zero reads of Orca private profile database/files
+  const resolveSrc = await fs.readFile(path.resolve('worker/transport/ssh-resolve.ts'), 'utf8')
+  for (const forbidden of ['profile-state.db', 'orca-data.json', 'orca-profile-index.json', 'node:sqlite', 'profile_state_documents']) {
+    assert.equal(resolveSrc.includes(forbidden), false, `ssh-resolve.ts must not reference ${forbidden}`)
+  }
+
+  // 3. createTransport only constructs SshTransport when remoteCompile === true
+  const ws = { id: 'ws-r', kind: 'folder' as const, name: 'paper', path: '/remote/paper', branch: null, hostId: 'ssh:dali-ts' }
+  assert.equal(createTransport(ws, {}).kind, 'local')
+  assert.equal(createTransport(ws, { remoteCompile: false }).kind, 'local')
+  assert.equal(createTransport(ws, { remoteCompile: true }).kind, 'ssh')
+
+  // 4. resolveSshTarget resolves explicit remoteHostMap and ~/.ssh/config alias (including sshId) without reading Orca profile files
+  const fromMap = await resolveSshTarget({
+    hostId: 'ssh:gpu-box',
+    remoteHostMapSetting: JSON.stringify({ 'gpu-box': 'my-gpu-alias' }),
+    sshConfigPath: ''
+  })
+  assert.equal(fromMap.destination, 'my-gpu-alias')
+  assert.equal(fromMap.source, 'remoteHostMap')
+
+  const fromConfig = await resolveSshTarget({
+    hostId: 'ssh:dali-ts',
+    remoteHostMapSetting: '{}',
+    sshConfigPath: '/mock/ssh/config',
+    readFile: async () => 'Host dali-ts\n  HostName 10.0.0.5\n  User researcher\n'
+  })
+  assert.equal(fromConfig.destination, 'dali-ts')
+  assert.equal(fromConfig.username, 'researcher')
+  assert.equal(fromConfig.source, 'sshConfig')
+
+  // 5. locate() never invokes ssh when remoteCompile is unset/false, and never fans out across unfocused unmapped remote workspaces when remoteCompile is true
+  const sshTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-ssh-optin-'))
+  const fakeBin = path.join(sshTmp, 'bin')
+  const sshCallsFile = path.join(sshTmp, 'ssh-calls.log')
+  await fs.mkdir(fakeBin, { recursive: true })
+  await fs.writeFile(
+    path.join(fakeBin, 'ssh'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(sshCallsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write(JSON.stringify({ exact: [], scored: [] }) + '\\n');
+process.exit(0);
+`,
+    { mode: 0o755 }
+  )
+
+  const origPath = process.env.PATH ?? ''
+  process.env.PATH = `${fakeBin}${path.delimiter}${origPath}`
+  try {
+    // 5a. Default (remoteCompile omitted -> false): zero SSH invocations even when focused workspace is remote
+    const hostOff = mockHost({
+      capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own'],
+      settings: { autoCompile: false },
+      results: {
+        'workspace.list': {
+          workspaces: [{ id: 'ws-r1', kind: 'folder', name: 'remote-paper', path: '/remote/paper', branch: null, hostId: 'ssh:box-1' }],
+          truncated: false
+        },
+        'workspace.readContext': { workspaceId: 'ws-r1', displayName: 'remote-paper' }
+      }
+    })
+    const wOff = await mountWorker(workerMain, { host: hostOff })
+    try {
+      const resOff = (await wOff.request('latex.attach', { text: '\\documentclass{article}\n\\begin{document}Hi\\end{document}\n' })) as {
+        sessionId: string | null
+        problems: string[]
+      }
+      assert.equal(resOff.sessionId, null)
+      assert.ok(resOff.problems.some((p) => /remoteCompile/i.test(p)))
+      const callsExists = await fs.access(sshCallsFile).then(() => true).catch(() => false)
+      assert.equal(callsExists, false, 'ssh must never be spawned when remoteCompile is off')
+    } finally {
+      await wOff.deactivate()
+    }
+
+    // 5b. Opt-in (remoteCompile: true): probes ONLY focused remote workspace, never fans out to unfocused unmapped remote workspace
+    const hostOn = mockHost({
+      capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own'],
+      settings: {
+        autoCompile: false,
+        remoteCompile: true,
+        remoteHostMap: JSON.stringify({ 'box-1': 'box-1' })
+      },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-r1', kind: 'folder', name: 'focused-paper', path: '/remote/p1', branch: null, hostId: 'ssh:box-1' },
+            { id: 'ws-r2', kind: 'folder', name: 'unfocused-paper', path: '/remote/p2', branch: null, hostId: 'ssh:box-unmapped' }
+          ],
+          truncated: false
+        },
+        'workspace.readContext': { workspaceId: 'ws-r1', displayName: 'focused-paper' }
+      }
+    })
+    const wOn = await mountWorker(workerMain, { host: hostOn })
+    try {
+      await wOn.request('latex.attach', { text: '\\documentclass{article}\n\\begin{document}Hi\\end{document}\n' })
+      const rawCalls = await fs.readFile(sshCallsFile, 'utf8').catch(() => '')
+      assert.ok(rawCalls.includes('box-1'), 'focused remote workspace should be probed when opted in')
+      assert.equal(rawCalls.includes('box-unmapped'), false, 'unfocused unmapped remote workspace must not be auto-SSHed')
+    } finally {
+      await wOn.deactivate()
     }
   } finally {
     process.env.PATH = origPath

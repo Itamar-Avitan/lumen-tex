@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "lumen-tex",
   "name": "Lumen TeX",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Local-first, zero-telemetry LaTeX editor with Visual/Code modes, live PDF, SyncTeX, review comments, and SSH compile.",
   "author": {
     "name": "Itamar Avitan",
@@ -248,9 +248,9 @@
       {
         "key": "remoteCompile",
         "title": "Remote · Compile on remote SSH host",
-        "description": "Run LaTeX directly on the remote SSH or paired host instead of copying files to compile locally.",
+        "description": "Opt-in: connect via SSH to compile and edit projects directly on remote SSH or paired hosts (reads ~/.ssh/config and caches helper scripts in remote ~/.cache/lumen-tex/). Disabled by default.",
         "type": "boolean",
-        "default": true
+        "default": false
       },
       {
         "key": "reviewAuthor",

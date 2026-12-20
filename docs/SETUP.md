@@ -47,8 +47,8 @@ If your papers live on a Linux server or GPU box with TeX Live already installed
    ```bash
    ssh your-server "command -v python3 pdflatex latexmk"
    ```
-3. Open your remote SSH or paired workspace in Orca and click any `.tex` file. Lumen TeX auto-detects the remote host, stages unsaved edits in a clean remote cache, and streams back the compiled PDF and SyncTeX coordinates.
-4. If Orca's host name doesn't match your `~/.ssh/config` alias, set **`Remote · Host SSH map`** (`remoteHostMap`) in Lumen TeX settings, for example:
+3. **Opt in to remote SSH compilation:** Remote SSH compilation is **off by default** (`remoteCompile: false`). Enable **`Remote · Compile on remote SSH host`** in Lumen TeX settings (or click **Configure Remote SSH…** in the editor) to allow Lumen TeX to read `~/.ssh/config`, open SSH connections for your focused or mapped remote workspace, and cache its helper script in remote `~/.cache/lumen-tex/`.
+4. Open your remote SSH or paired workspace in Orca and click any `.tex` file. If Orca's host name doesn't match your `~/.ssh/config` alias, set **`Remote · Host SSH map`** (`remoteHostMap`) in Lumen TeX settings, for example:
    ```json
    { "lab-gpu": "my-ssh-alias" }
    ```
