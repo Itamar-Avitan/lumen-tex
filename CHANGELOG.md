@@ -2,6 +2,11 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.2.2] - 2026-12-20
+
+### Changed
+- **Cover image**: Updated `assets/cover.png` to use strictly placeholder author and reference names (`A. Author`, `B. Coauthor`, `C. Researcher`).
+
 ## [1.2.1] - 2026-12-20
 
 ### Security & Store Compliance

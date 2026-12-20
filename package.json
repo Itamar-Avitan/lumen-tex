@@ -1,6 +1,6 @@
 {
   "name": "lumen-tex",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "private": true,
   "description": "Lumen TeX: unified single-window LaTeX editor and live PDF preview plugin for Orca.",
   "license": "MIT",
