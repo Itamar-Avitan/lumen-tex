@@ -1490,3 +1490,65 @@ test(
     }
   })
 )
+
+test(
+  'reviewDrawer Push Preflight dialog pins footer actions separately from scrollable body and submits on Cmd/Ctrl+Enter',
+  withMockDom(async ({ doc }) => {
+    setUiLocale('en')
+    const submitted: Array<{ paths: string[]; message: string; pushAfter: boolean }> = []
+    const drawer = createReviewDrawer({
+      onRefreshGitLog: async () => {},
+      onLoadGitDiff: async () => {},
+      onGenerateVisualDiffPdf: async () => {},
+      onRefreshOverleafStatus: async () => {},
+      onCommitAndPush: async (params) => {
+        submitted.push({ paths: params.paths, message: params.message, pushAfter: params.pushAfter })
+        return { ok: true }
+      }
+    })
+    doc.body.append(drawer.element as unknown as MockElement)
+
+    drawer.openPushPreflightDialog({
+      preflightId: 'pf-1',
+      expiresAt: Date.now() + 60_000,
+      target: { remote: 'origin', branch: 'main', kind: 'github' },
+      commits: 0,
+      behind: 0,
+      risk: 'none',
+      reasons: [],
+      files: [],
+      uncommitted: Array.from({ length: 12 }, (_, idx) => ({
+        rel: idx === 11 ? 'main.tex' : `figures/figure${idx + 1}.pdf`,
+        status: 'modified' as const,
+        staged: false,
+        unstaged: true
+      })),
+      affectedExternalThreads: []
+    })
+
+    const dialog = drawer.element.querySelector('.lt-push-preflight-dialog') as unknown as MockElement
+    const head = dialog.querySelector('.lt-drawer-dialog-head') as unknown as MockElement
+    const body = dialog.querySelector('.lt-drawer-dialog-body') as unknown as MockElement
+    const footer = dialog.querySelector('.lt-drawer-dialog-footer') as unknown as MockElement
+    assert.ok(dialog)
+    assert.ok(head, 'dialog must have a pinned header')
+    assert.ok(body, 'dialog must have a dedicated scrollable body')
+    assert.ok(footer, 'dialog must have a dedicated pinned footer')
+
+    const msgInput = body.querySelector('.lt-input') as unknown as MockElement
+    assert.ok(msgInput, 'commit message input lives in dialog body')
+
+    const footerBtns = Array.from(footer.querySelectorAll('button')) as unknown as MockElement[]
+    const commitAndPushBtn = footerBtns.find((b) => b.textContent.includes('Commit & Push'))
+    assert.ok(commitAndPushBtn, 'Commit & Push button must live in pinned footer')
+
+    // Cmd/Ctrl+Enter inside commit message input triggers Commit & Push
+    msgInput.dispatchEvent({ type: 'keydown', key: 'Enter', metaKey: true, ctrlKey: false })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(submitted.length, 1)
+    assert.equal(submitted[0].pushAfter, true)
+    assert.equal(submitted[0].paths.length, 12)
+
+    drawer.destroy()
+  })
+)

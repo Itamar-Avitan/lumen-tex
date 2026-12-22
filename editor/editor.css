@@ -2877,6 +2877,7 @@ html.dark .cm-rt-picture-img {
   border-left: 1px solid var(--lt-border);
   background: var(--lt-card);
   min-height: 0;
+  overflow: hidden;
 }
 
 .lt-tabs {
@@ -4218,6 +4219,8 @@ html.dark .lt-rail-avatar {
 
 .lt-wizard-body,
 .lt-ask-agent-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 12px;
   overflow-y: auto;
   display: flex;
@@ -4274,19 +4277,67 @@ html.dark .lt-rail-avatar {
 }
 
 .lt-drawer-dialog-host {
-  padding: 8px;
-  border-bottom: 1px solid var(--lt-border);
-  background: var(--lt-card);
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  padding: 10px 10px 56px;
+  background: color-mix(in srgb, var(--lt-card) 88%, transparent);
+  backdrop-filter: blur(2px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.lt-drawer-dialog-host[hidden] {
+  display: none;
+}
+
+@media (max-height: 520px) {
+  .lt-drawer-dialog-host {
+    padding: 8px;
+  }
 }
 
 .lt-drawer-dialog {
-  padding: 10px;
+  flex: 0 1 auto;
+  max-height: 100%;
+  min-height: 0;
   border: 1px solid var(--lt-border);
   border-radius: var(--lt-radius);
   background: var(--lt-bg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.lt-drawer-dialog-head {
+  flex: 0 0 auto;
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--lt-border);
+}
+
+.lt-drawer-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.lt-drawer-dialog-footer {
+  flex: 0 0 auto;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--lt-border);
+  background: var(--lt-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 /* Merge & Conflict Resolver modal */
@@ -4411,6 +4462,7 @@ html.dark .lt-rail-avatar {
 }
 
 .lt-merge-footer {
+  flex: 0 0 auto;
   padding: 10px 12px;
   border-top: 1px solid var(--lt-border);
   background: var(--lt-card);
@@ -4575,11 +4627,13 @@ html.dark .lt-rail-avatar {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 150px;
+  max-height: 180px;
   overflow-y: auto;
+  min-height: 0;
 }
 
 .lt-preflight-unc-row {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;

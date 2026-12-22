@@ -460,6 +460,7 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
           case 'collab.detect':
             return {
               projectDir: '/tmp/lumen-harness',
+              isGitRepo: true,
               effective: 'overleaf',
               detected: 'overleaf',
               override: 'auto',
@@ -469,7 +470,32 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
               branch: 'main',
               remoteBranch: 'master',
               inMerge: false,
+              capabilities: ['sync', 'push-preflight', 'overleaf-bridge'],
+              remotes: [{ name: 'overleaf', kind: 'overleaf', url: 'https://git.overleaf.com/0123456789abcdef01234567', displayUrl: 'git.overleaf.com/012345…' }],
+              overleaf: { projectId: '0123456789abcdef01234567', remoteName: 'overleaf', hasToken: true, protection: 'os-keyring' },
+              review: { layout: 'v2', sharing: 'private', tracked: false, uncommitted: 0 },
+              outbox: { pending: 0, needsPush: 0, failed: 0 },
+              setup: [],
               sync: { ahead: 1, behind: 0, fetchedAt: Date.now() }
+            };
+          case 'collab.pushPreflight':
+            return {
+              preflightId: 'pf-harness',
+              expiresAt: Date.now() + 60000,
+              target: { remote: 'overleaf', branch: 'master', kind: 'overleaf' },
+              commits: 0,
+              behind: 0,
+              risk: 'low',
+              reasons: ['12 modified files ready to commit and push.'],
+              files: [],
+              uncommitted: Array.from({ length: 12 }, (_, idx) => ({
+                rel: idx === 11 ? 'main.tex' : 'figures/figure' + (idx + 1) + '.pdf',
+                status: 'modified',
+                staged: false,
+                unstaged: true
+              })),
+              affectedExternalThreads: [],
+              blocked: null
             };
           case 'latex.preflight':
             return {
@@ -1707,6 +1733,59 @@ with sync_playwright() as p:
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(100)
     record("template_modal_multi_file_scaffold", scaffold_ok, json.dumps(scaffold_detail))
+
+    # 6c) Push Preflight dialog with 12 uncommitted files stays fully scrollable with Commit & Push reachable at 600px height
+    page.set_viewport_size({"width": 1280, "height": 600})
+    page.wait_for_timeout(120)
+    preflight_dialog_ok = False
+    preflight_dialog_detail = {}
+    collab_btn = page.locator(".lt-collab-pill")
+    if collab_btn.count() > 0:
+        collab_btn.first.click()
+        page.wait_for_timeout(150)
+        push_trigger = page.locator(".lt-collab-popover button", has_text="Push")
+        if push_trigger.count() > 0:
+            push_trigger.first.click()
+            page.wait_for_timeout(250)
+            preflight_dialog_detail = page.evaluate("""() => {
+              const dialog = document.querySelector('.lt-push-preflight-dialog');
+              const body = dialog?.querySelector('.lt-drawer-dialog-body');
+              const footer = dialog?.querySelector('.lt-drawer-dialog-footer');
+              const btns = Array.from(footer?.querySelectorAll('button') || []);
+              const commitPush = btns.find((b) => (b.textContent || '').includes('Commit & Push'));
+              const dr = dialog ? dialog.getBoundingClientRect() : null;
+              const fr = footer ? footer.getBoundingClientRect() : null;
+              const br = commitPush ? commitPush.getBoundingClientRect() : null;
+              return {
+                hasDialog: Boolean(dialog),
+                hasBody: Boolean(body),
+                hasFooter: Boolean(footer),
+                hasCommitPush: Boolean(commitPush),
+                viewportHeight: window.innerHeight,
+                dialogBottom: dr ? Math.round(dr.bottom) : null,
+                footerTop: fr ? Math.round(fr.top) : null,
+                footerBottom: fr ? Math.round(fr.bottom) : null,
+                btnTop: br ? Math.round(br.top) : null,
+                btnBottom: br ? Math.round(br.bottom) : null,
+                btnHeight: br ? Math.round(br.height) : null,
+                bodyOverflowY: body ? getComputedStyle(body).overflowY : null
+              };
+            }""")
+            shot_pf_dlg = os.path.join(out_dir, "harness-push-preflight-600.png")
+            page.screenshot(path=shot_pf_dlg)
+            results["screenshots"].append(shot_pf_dlg)
+            preflight_dialog_ok = (
+                bool(preflight_dialog_detail.get("hasCommitPush"))
+                and preflight_dialog_detail.get("btnTop", -1) >= 0
+                and preflight_dialog_detail.get("btnBottom", 9999) <= 600
+                and preflight_dialog_detail.get("btnHeight", 0) >= 20
+                and preflight_dialog_detail.get("bodyOverflowY") == "auto"
+            )
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(120)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.wait_for_timeout(100)
+    record("push_preflight_commit_and_push_reachable_600px", preflight_dialog_ok, json.dumps(preflight_dialog_detail))
 
     # 7) Zero raw {placeholder} leaks in rendered UI chrome
     placeholder_leaks = page.evaluate("""() => {

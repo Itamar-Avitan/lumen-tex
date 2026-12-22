@@ -2,6 +2,11 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.2.4] - 2026-12-22
+
+### Fixed
+- **Scrollable Review Drawer dialogs & pinned Commit & Push footer (`src/ui/review-drawer.ts`, `editor/editor.css`)**: Converted `.lt-drawer-dialog-host` into a full-drawer overlay (`position: absolute; inset: 0`) with a dedicated pinned header (`.lt-drawer-dialog-head`), independently scrollable body (`.lt-drawer-dialog-body`), and pinned bottom footer (`.lt-drawer-dialog-footer`) for both Push Preflight and GitHub Publish dialogs. Action buttons (**Cancel**, **Commit only**, **Commit & Push**) now stay visible and reachable at every viewport height regardless of how many uncommitted files are listed, clear of bottom-right host overlay controls, and `Cmd/Ctrl+Enter` in the commit message input triggers **Commit & Push**.
+
 ## [1.2.3] - 2026-12-20
 
 ### Added

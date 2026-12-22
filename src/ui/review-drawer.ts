@@ -516,6 +516,9 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   const dialogHost = document.createElement('div')
   dialogHost.className = 'lt-drawer-dialog-host'
   dialogHost.hidden = true
+  dialogHost.addEventListener('click', (e) => {
+    if (e.target === dialogHost) closeDialog()
+  })
 
   body.append(diffPane, githubPane, overleafPane)
   root.append(header, tabBar, body, dialogHost)
@@ -663,7 +666,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     dialog.setAttribute('aria-label', uiText('ghPublishToPr'))
 
     const dHead = document.createElement('div')
-    dHead.className = 'lt-row-between'
+    dHead.className = 'lt-row-between lt-drawer-dialog-head'
     const dTitle = document.createElement('strong')
     dTitle.textContent = uiText('ghPublishToPr')
     const dClose = document.createElement('button')
@@ -673,6 +676,9 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     dClose.append(createIcon('close'))
     dClose.addEventListener('click', closeDialog)
     dHead.append(dTitle, dClose)
+
+    const dBody = document.createElement('div')
+    dBody.className = 'lt-drawer-dialog-body'
 
     const threads = (items?.threads ?? reviewState.threads).filter((t) => t.source === 'local' && !t.external)
     const suggestions = (items?.suggestions ?? reviewState.suggestions).filter(
@@ -770,7 +776,11 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     })
 
     btnRow.append(cancelBtn, publishBtn)
-    dialog.append(dHead, list, modeRow, resultBox, btnRow)
+    const dFooter = document.createElement('div')
+    dFooter.className = 'lt-drawer-dialog-footer'
+    dFooter.append(resultBox, btnRow)
+    dBody.append(list, modeRow)
+    dialog.append(dHead, dBody, dFooter)
     dialogHost.append(dialog)
     dialogFocusTrap?.destroy()
     dialogFocusTrap = mountDialogFocusTrap(dialog, { onClose: closeDialog })
@@ -791,16 +801,29 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     dialog.setAttribute('aria-label', uiText('collabPushPreflightTitle'))
 
     const dHead = document.createElement('div')
-    dHead.className = 'lt-row-between'
+    dHead.className = 'lt-row-between lt-drawer-dialog-head'
     const dTitle = document.createElement('strong')
     dTitle.textContent = `${uiText('collabPushPreflightTitle')} (${preflight.target.remote}/${preflight.target.branch})`
+    const dHeadRight = document.createElement('div')
+    dHeadRight.className = 'lt-row-gap'
     const riskBadge = document.createElement('span')
     riskBadge.className = `lt-badge lt-badge-${
       preflight.risk === 'high' ? 'warning' : preflight.risk === 'low' ? 'accent' : 'ok'
     }`
     riskBadge.textContent = `Risk: ${preflight.risk}`
-    dHead.append(dTitle, riskBadge)
+    const dClose = document.createElement('button')
+    dClose.type = 'button'
+    dClose.className = 'lt-icon-btn'
+    dClose.setAttribute('aria-label', uiText('cancel'))
+    dClose.append(createIcon('close'))
+    dClose.addEventListener('click', closeDialog)
+    dHeadRight.append(riskBadge, dClose)
+    dHead.append(dTitle, dHeadRight)
     dialog.append(dHead)
+
+    const dBody = document.createElement('div')
+    dBody.className = 'lt-drawer-dialog-body'
+    dialog.append(dBody)
 
     const uncommitted = preflight.uncommitted ?? []
     const summary = document.createElement('div')
@@ -808,7 +831,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     summary.textContent =
       `${preflight.commits} commit(s) to push · ${preflight.behind} behind` +
       (uncommitted.length > 0 ? ` · ${uncommitted.length} uncommitted file(s)` : '')
-    dialog.append(summary)
+    dBody.append(summary)
 
     if (preflight.overleafExcluded && preflight.overleafExcluded.length > 0) {
       const exclRow = document.createElement('div')
@@ -828,14 +851,14 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
         })
         exclRow.append(editExclBtn)
       }
-      dialog.append(exclRow)
+      dBody.append(exclRow)
     }
 
     if (preflight.blocked) {
       const blockedBox = document.createElement('div')
       blockedBox.className = 'lt-inline-status is-failed'
       blockedBox.textContent = preflight.blocked
-      dialog.append(blockedBox)
+      dBody.append(blockedBox)
     }
 
     // Uncommitted local files section with checkboxes + commit message
@@ -943,8 +966,14 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
         userEditedMsg = true
         syncPushBtnState()
       })
+      msgInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && commitAndPushBtn && !commitAndPushBtn.disabled) {
+          e.preventDefault()
+          commitAndPushBtn.click()
+        }
+      })
       uncBox.append(msgInput)
-      dialog.append(uncBox)
+      dBody.append(uncBox)
     }
 
     const actionStatus = document.createElement('div')
@@ -959,7 +988,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
         li.textContent = reason
         reasonList.append(li)
       }
-      dialog.append(reasonList)
+      dBody.append(reasonList)
     }
 
     if (preflight.files.length > 0) {
@@ -971,7 +1000,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
         row.textContent = `${f.rel}: +${f.added} / -${f.deleted}${f.eolChurn ? ' (EOL churn)' : ''}`
         fileList.append(row)
       }
-      dialog.append(fileList)
+      dBody.append(fileList)
     }
 
     if (preflight.affectedExternalThreads.length > 0) {
@@ -980,7 +1009,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       affBox.textContent = `Affected external threads: ${preflight.affectedExternalThreads
         .map((t) => `${t.file}:${t.line}`)
         .join(', ')}`
-      dialog.append(affBox)
+      dBody.append(affBox)
     }
 
     let ackCheckbox: HTMLInputElement | null = null
@@ -992,7 +1021,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       cb.className = 'lt-push-ack-checkbox'
       ackCheckbox = cb
       ackLabel.append(cb, document.createTextNode(uiText('collabAcknowledgeRisk')))
-      dialog.append(ackLabel)
+      dBody.append(ackLabel)
     }
 
     const actions = document.createElement('div')
@@ -1106,7 +1135,10 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     if (commitOnlyBtn) actions.append(commitOnlyBtn)
     actions.append(pushAnywayBtn)
     if (commitAndPushBtn) actions.append(commitAndPushBtn)
-    dialog.append(actionStatus, actions)
+    const dFooter = document.createElement('div')
+    dFooter.className = 'lt-drawer-dialog-footer'
+    dFooter.append(actionStatus, actions)
+    dialog.append(dFooter)
     dialogHost.append(dialog)
     dialogFocusTrap?.destroy()
     dialogFocusTrap = mountDialogFocusTrap(dialog, { onClose: closeDialog })
