@@ -5,7 +5,7 @@ import { createAskAgentModal } from './ask-agent'
 import { createBeamerPresenter } from './beamer-presenter'
 import { createBundleModal } from './bundle-modal'
 import { createCiteModal } from './cite-modal'
-import { createCollabBadge } from './collab-badge'
+import { createCollabBadge, formatBadgeSummary } from './collab-badge'
 import { createCollabWizard } from './collab-wizard'
 import { createDiagnosticsDrawer } from './diagnostics-drawer'
 import { mountDialogFocusTrap } from './dialog-trap'
@@ -1552,3 +1552,42 @@ test(
     drawer.destroy()
   })
 )
+
+test('formatBadgeSummary displays ahead/behind arrows on GitHub pill alongside link PR or PR number', () => {
+  setUiLocale('en')
+  const base = {
+    projectDir: '/paper',
+    isRemoteWorkspace: false,
+    isGitRepo: true,
+    branch: 'main',
+    head: 'abc1234',
+    detected: 'shared' as const,
+    effective: 'shared' as const,
+    override: 'auto' as const,
+    provider: 'github' as const,
+    readiness: 'ready' as const,
+    reason: 'GitHub remote detected',
+    inMerge: false,
+    capabilities: ['sync' as const, 'pr-sync' as const],
+    remotes: [],
+    overleaf: null,
+    review: { layout: 'v2' as const, sharing: 'private' as const, tracked: false, uncommitted: 0 },
+    outbox: { pending: 0, needsPush: 0, failed: 0 },
+    setup: [],
+    checkedAt: Date.now()
+  }
+
+  const withLinkPr = formatBadgeSummary({
+    ...base,
+    github: { runner: 'local', ghFound: true, authed: true, login: 'user', pr: null, lastSyncAt: null, stale: false, rateLimit: null },
+    sync: { remote: 'origin', localBranch: 'main', remoteBranch: 'main', ahead: 2, behind: 1, fetchedAt: Date.now(), stale: false }
+  })
+  assert.match(withLinkPr.text, /GitHub · link PR · 2↑ 1↓/)
+
+  const syncedZero = formatBadgeSummary({
+    ...base,
+    github: { runner: 'local', ghFound: true, authed: true, login: 'user', pr: null, lastSyncAt: null, stale: false, rateLimit: null },
+    sync: { remote: 'origin', localBranch: 'main', remoteBranch: 'main', ahead: 0, behind: 0, fetchedAt: Date.now(), stale: false }
+  })
+  assert.equal(syncedZero.text.includes('↑'), false)
+})

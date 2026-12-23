@@ -2,6 +2,12 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.2.7] - 2026-12-23
+
+### Fixed
+- **Eliminated false full-document “Changed on disk” highlight on initial file open (`src/editor/setup.ts`, `src/main.ts`)**: Added `opts?: { skipLens?: boolean }` to `replaceText()` and passed `{ skipLens: true }` when hydrating the initial document from Orca at boot, so Agent Edit Lens only highlights real external or agent edits that happen after the file is opened.
+- **Show `↑`/`↓` ahead/behind counts on the GitHub toolbar pill (`src/ui/collab-badge.ts`)**: Displays unpushed (`↑`) and unpulled (`↓`) commit counts right on the GitHub status badge whenever non-zero, matching Overleaf and generic Git badges.
+
 ## [1.2.6] - 2026-12-23
 
 ### Added

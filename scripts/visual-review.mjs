@@ -691,7 +691,17 @@ with sync_playwright() as p:
     page.wait_for_selector(".cm-editor .cm-content", timeout=15000)
     page.wait_for_timeout(700)
 
-    # ---- 0. First-Run Welcome Card + Compile CTA check
+    # ---- 0. First-Run Welcome Card + Compile CTA check + zero false initial "Changed on disk" highlight
+    initial_lens = page.evaluate("""() => {
+      const lines = document.querySelectorAll('.cm-lt-agent-edit-line').length;
+      const chip = document.querySelector('.lt-agent-edits-chip');
+      return { highlightedLines: lines, chipHidden: Boolean(!chip || chip.hidden) };
+    }""")
+    record(
+        "zero_false_initial_load_agent_lens",
+        initial_lens["highlightedLines"] == 0 and initial_lens["chipHidden"],
+        json.dumps(initial_lens)
+    )
     welcome_info = page.evaluate("""() => {
       const card = document.querySelector('.lt-welcome-card');
       const engine = document.querySelector('.lt-welcome-engine')?.textContent || '';

@@ -254,3 +254,16 @@ test('focusModeExtension tracks focus state and computes active paragraph line b
   assert.deepEqual(activeParagraphLines(view.state, para2Offset), { start: 4, end: 5 })
   assert.deepEqual(activeParagraphLines(view.state, 0), { start: 1, end: 2 })
 })
+
+test('replaceText({ skipLens: true }) skips initial-load highlight while real subsequent outside edits still track', () => {
+  const view = createHeadlessView('')
+  replaceText(view, '\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n', { skipLens: true })
+  assert.equal(getOutsideEdits(view.state).length, 0)
+
+  // A real external edit afterwards MUST still be recorded by Agent Edit Lens
+  replaceText(view, '\\documentclass{article}\n\\begin{document}\nHello updated.\n\\end{document}\n')
+  const edits = getOutsideEdits(view.state)
+  assert.equal(edits.length, 1)
+  assert.equal(edits[0].oldText.trim(), 'Hello.')
+  assert.equal(edits[0].newText.trim(), 'Hello updated.')
+})

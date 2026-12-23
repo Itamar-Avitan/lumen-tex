@@ -68,7 +68,8 @@ export function formatBadgeSummary(status: CollabStatus): {
       } else {
         tone = 'warning'
       }
-    } else if (status.sync && (status.sync.ahead > 0 || status.sync.behind > 0)) {
+    }
+    if (status.sync && (status.sync.ahead > 0 || status.sync.behind > 0)) {
       text += ` · ${status.sync.ahead}↑ ${status.sync.behind}↓`
     }
     parts.push(text)

@@ -22,7 +22,7 @@ import {
 import { tags } from '@lezer/highlight'
 import { getShortcut } from '../shortcuts'
 import { uiText } from '../i18n/index'
-import { agentLensExtension, type AgentLensOptions } from './agent-lens'
+import { agentLensExtension, skipOutsideLens, type AgentLensOptions } from './agent-lens'
 import { analysisField } from './analysis'
 import { chipExtension } from './chip'
 import { flashLineExtension, insertDisplayMath, insertInlineMath, insertLink, toggleFormat } from './commands'
@@ -610,7 +610,7 @@ export function setReviewExtension(view: EditorView, ext: Extension): void {
  * Applies an outside version of the file, one change per run of changed lines, so the cursor,
  * the scroll position and undo history stay with the text that did not change.
  */
-export function replaceText(view: EditorView, text: string): void {
+export function replaceText(view: EditorView, text: string, opts?: { skipLens?: boolean }): void {
   const { state } = view
   const changes = outsideChanges(state.doc.toString(), text.replace(/\r\n/g, '\n')).map((c) => ({
     ...c,
@@ -619,7 +619,11 @@ export function replaceText(view: EditorView, text: string): void {
   if (changes.length === 0) return
   view.dispatch({
     changes,
-    annotations: [fromOutside.of(true), Transaction.addToHistory.of(false)],
+    annotations: [
+      fromOutside.of(true),
+      Transaction.addToHistory.of(false),
+      ...(opts?.skipLens ? [skipOutsideLens.of(true)] : [])
+    ],
     userEvent: 'outside'
   })
 }

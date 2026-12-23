@@ -772,7 +772,7 @@ export async function boot(): Promise<void> {
         replaceText(primaryView, nextText); fileSession.setPrimaryState(primaryView.state)
         editorWiring.updateWordStats(); scheduleOverlaySync(20)
       })
-      replaceText(primaryView, docSession.value); setReadOnly(primaryView, docSession.readOnly)
+      replaceText(primaryView, docSession.value, { skipLens: true }); setReadOnly(primaryView, docSession.readOnly)
       fileSession.setPrimaryState(primaryView.state)
 
       disposeLifecycle = bindHostLifecycleListeners({
