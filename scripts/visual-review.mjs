@@ -506,6 +506,69 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
               warnings: [{ id: 'w1', category: 'warning', rule: 'todo', file: 'main.tex', line: 19, message: 'Sample preflight warning' }],
               checkedAt: Date.now()
             };
+          case 'agent.targets':
+            return {
+              hostLabel: 'lab-station',
+              isRemoteEnvironment: true,
+              running: [
+                {
+                  targetKind: 'chat',
+                  sessionId: 'sess-demo-1',
+                  agent: 'claude',
+                  title: 'Manuscript review',
+                  state: 'done'
+                }
+              ],
+              installed: [
+                {
+                  id: 'claude',
+                  name: 'Claude',
+                  isDefault: true,
+                  models: [
+                    {
+                      id: 'claude-opus-5-6',
+                      label: 'Opus 5.6',
+                      isDefault: true,
+                      defaultEffort: 'medium',
+                      efforts: [
+                        { value: 'low', label: 'Low' },
+                        { value: 'medium', label: 'Medium' },
+                        { value: 'high', label: 'High' },
+                        { value: 'max', label: 'Max' }
+                      ]
+                    },
+                    {
+                      id: 'claude-fable-5-2',
+                      label: 'Fable 5.2',
+                      efforts: [
+                        { value: 'medium', label: 'Medium' },
+                        { value: 'high', label: 'High' }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  id: 'codex',
+                  name: 'Codex',
+                  models: [
+                    {
+                      id: 'gpt-6.3-astra',
+                      label: 'GPT-6.3-Astra',
+                      isDefault: true,
+                      defaultEffort: 'high',
+                      efforts: [
+                        { value: 'low', label: 'Low' },
+                        { value: 'high', label: 'High' },
+                        { value: 'xhigh', label: 'Extra high' }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            };
+          case 'agent.ask':
+            window.__lastAgentAskPayload = data;
+            return { ok: true, mode: data?.targetSessionId ? 'sent' : 'launched', terminalId: 'orca_session_id:demo', requestId: 'req-demo', message: 'Launched claude on lab-station.' };
           case 'latex.wait':
             return new Promise(() => {});
           case 'latex.update':
@@ -1854,6 +1917,67 @@ with sync_playwright() as p:
         and converted_after_click
     )
     record("plain_paste_default_and_optin_convert_pill", paste_ux_ok, json.dumps(pill_before_click))
+
+    # 6e) Ask an Agent modal: paired host badge, running chat + launch target, live Model & Effort pickers
+    ask_btn = page.locator(".lt-editor-bar button:has-text('Ask Agent')")
+    ask_modal_detail = {}
+    ask_modal_ok = False
+    if ask_btn.count() > 0:
+        ask_btn.first.click()
+        page.wait_for_timeout(260)
+        initial_state = page.evaluate("""() => {
+          const dlg = document.querySelector('.lt-ask-agent-dialog');
+          const badge = dlg?.querySelector('.lt-ask-agent-host-badge');
+          const targetSel = dlg?.querySelector('.lt-ask-agent-target-select');
+          const modelRow = dlg?.querySelector('.lt-ask-agent-model-row');
+          return {
+            open: Boolean(dlg && !dlg.closest('.lt-ask-agent-backdrop')?.hidden),
+            hostBadge: badge && !badge.hidden ? badge.textContent : null,
+            initialTarget: targetSel ? targetSel.value : null,
+            modelRowHiddenOnRunning: Boolean(modelRow?.hidden)
+          };
+        }""")
+        page.select_option(".lt-ask-agent-target-select", "launch:claude")
+        page.wait_for_timeout(120)
+        page.select_option(".lt-ask-agent-model-row select[aria-label='Effort']", "high")
+        page.fill(".lt-ask-agent-dialog textarea", "Check equations for consistency")
+        page.wait_for_timeout(120)
+        shot_ask = os.path.join(out_dir, "harness-ask-agent-modal.png")
+        page.screenshot(path=shot_ask)
+        results["screenshots"].append(shot_ask)
+        launch_state = page.evaluate("""() => {
+          const dlg = document.querySelector('.lt-ask-agent-dialog');
+          const modelRow = dlg?.querySelector('.lt-ask-agent-model-row');
+          const modelSel = modelRow?.querySelector("select[aria-label='Model']");
+          const effortSel = modelRow?.querySelector("select[aria-label='Effort']");
+          const mr = modelRow ? modelRow.getBoundingClientRect() : null;
+          const dr = dlg ? dlg.getBoundingClientRect() : null;
+          return {
+            modelRowVisible: Boolean(modelRow && !modelRow.hidden),
+            modelOptions: modelSel ? modelSel.options.length : 0,
+            effortOptions: effortSel ? effortSel.options.length : 0,
+            effortVal: effortSel ? effortSel.value : null,
+            withinDialog: Boolean(mr && dr && mr.right <= dr.right + 1 && mr.bottom <= dr.bottom + 1)
+          };
+        }""")
+        page.click(".lt-ask-agent-dialog .lt-primary-btn")
+        page.wait_for_timeout(180)
+        submitted = page.evaluate("() => window.__lastAgentAskPayload || null")
+        ask_modal_detail = {"initial": initial_state, "launch": launch_state, "submitted": submitted}
+        ask_modal_ok = (
+            bool(initial_state.get("open"))
+            and initial_state.get("hostBadge") == "lab-station"
+            and bool(initial_state.get("modelRowHiddenOnRunning"))
+            and bool(launch_state.get("modelRowVisible"))
+            and launch_state.get("modelOptions", 0) >= 3
+            and launch_state.get("effortOptions", 0) >= 4
+            and bool(launch_state.get("withinDialog"))
+            and isinstance(submitted, dict)
+            and submitted.get("agentKind") == "claude"
+            and submitted.get("model") == "claude-opus-5-6"
+            and submitted.get("effort") == "high"
+        )
+    record("ask_agent_modal_paired_host_and_model_effort", ask_modal_ok, json.dumps(ask_modal_detail))
 
     # 7) Zero raw {placeholder} leaks in rendered UI chrome
     placeholder_leaks = page.evaluate("""() => {

@@ -297,10 +297,13 @@ export function orcaCliCandidates({
   env?: NodeJS.ProcessEnv
   home?: string
 } = {}): string[] {
+  const explicit = typeof env.ORCA_CLI_COMMAND === 'string' ? env.ORCA_CLI_COMMAND.trim() : ''
   const pathDirs = String(env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean)
+  const prefix = explicit ? [explicit] : []
   if (platform === 'linux') {
     const xdgBase = env.XDG_CONFIG_HOME || path.join(home, '.config')
     return [
+      ...prefix,
       path.join(xdgBase, 'orca', 'linux-orca-cli-shim', 'orca'),
       path.join(xdgBase, 'Orca', 'linux-orca-cli-shim', 'orca'),
       ...pathDirs.map((dir) => path.join(dir, 'orca-ide')),
@@ -308,18 +311,69 @@ export function orcaCliCandidates({
     ]
   }
   if (platform === 'darwin') {
-    return ['/usr/local/bin/orca', path.join(home, '.local', 'bin', 'orca'), '/Applications/Orca.app/Contents/Resources/bin/orca']
+    return [
+      ...prefix,
+      '/usr/local/bin/orca',
+      path.join(home, '.local', 'bin', 'orca'),
+      '/Applications/Orca.app/Contents/Resources/bin/orca'
+    ]
   }
   if (platform === 'win32') {
     const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
-    return [...pathDirs.map((dir) => path.join(dir, 'orca.exe')), path.join(local, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')]
+    return [
+      ...prefix,
+      ...pathDirs.map((dir) => path.join(dir, 'orca.exe')),
+      path.join(local, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')
+    ]
   }
-  return []
+  return prefix
+}
+
+export function findOrcaCli(opts?: Parameters<typeof orcaCliCandidates>[0]): string | null {
+  for (const candidate of orcaCliCandidates(opts)) {
+    if (!candidate) continue
+    if (existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+/** Splits a synthetic paired-environment workspace ID (`environment:<envId>:<wtId>`) into parts. */
+export function parseEnvironmentWorkspaceId(id: string | null | undefined): {
+  environmentId: string | null
+  worktreeId: string | null
+} {
+  if (typeof id !== 'string') return { environmentId: null, worktreeId: null }
+  const trimmed = id.trim()
+  if (!trimmed) return { environmentId: null, worktreeId: null }
+  if (!trimmed.startsWith('environment:')) {
+    return { environmentId: null, worktreeId: trimmed }
+  }
+  const rest = trimmed.slice('environment:'.length)
+  const colonIdx = rest.indexOf(':')
+  if (colonIdx <= 0) return { environmentId: null, worktreeId: trimmed }
+  const environmentId = rest.slice(0, colonIdx).trim() || null
+  const worktreeId = rest.slice(colonIdx + 1).trim() || null
+  return { environmentId, worktreeId }
+}
+
+/** Builds a valid `--worktree <selector>` value for `orca agent launch` / `orca terminal create`. */
+export function worktreeSelectorForWorkspace(
+  rawWorktreeId: string | null | undefined,
+  projectDir?: string | null
+): string | null {
+  const id = typeof rawWorktreeId === 'string' ? rawWorktreeId.trim() : ''
+  if (id) {
+    if (/^(?:id|identity|folder|path|name|branch):/.test(id)) return id
+    if (id.includes('::')) return `id:${id}`
+  }
+  const dir = typeof projectDir === 'string' ? projectDir.trim() : ''
+  if (dir) return `path:${dir}`
+  return id ? `id:${id}` : null
 }
 
 function runCli(command: string, args: string[], { timeoutMs = 20_000 } = {}) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-    const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(command, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (chunk: Buffer) => {
@@ -340,16 +394,28 @@ function runCli(command: string, args: string[], { timeoutMs = 20_000 } = {}) {
   })
 }
 
-async function defaultExecCli(cli: string, args: string[]): Promise<Record<string, unknown>> {
-  const result = await runCli(cli, [...args, '--json'])
-  let answer: { ok?: boolean; result?: Record<string, unknown>; error?: { message?: string } }
+export async function execOrcaCliRaw(
+  args: string[],
+  opts: { cli?: string | null; timeoutMs?: number } = {}
+): Promise<unknown> {
+  const cli = opts.cli ?? findOrcaCli()
+  if (!cli) {
+    throw new Error('Orca CLI executable was not found on this machine.')
+  }
+  const result = await runCli(cli, [...args, '--json'], { timeoutMs: opts.timeoutMs ?? 20_000 })
+  let answer: { ok?: boolean; result?: unknown; error?: { message?: string } }
   try {
     answer = JSON.parse(result.stdout) as typeof answer
   } catch {
-    throw new Error(`orca ${args.join(' ')}: ${(result.stderr || result.stdout).trim().slice(-300) || `exit code ${result.code}`}`)
+    throw new Error(`orca ${args[0] ?? ''}: ${(result.stderr || result.stdout).trim().slice(-300) || `exit code ${result.code}`}`)
   }
-  if (!answer.ok) throw new Error(`orca ${args.join(' ')}: ${answer.error?.message ?? 'failed'}`)
-  return answer.result ?? {}
+  if (!answer.ok) throw new Error(answer.error?.message ?? `orca ${args[0] ?? ''} failed`)
+  return answer.result
+}
+
+async function defaultExecCli(cli: string, args: string[]): Promise<Record<string, unknown>> {
+  const res = await execOrcaCliRaw(args, { cli })
+  return res && typeof res === 'object' && !Array.isArray(res) ? (res as Record<string, unknown>) : {}
 }
 
 const normalizePosixPath = (p: string) => {

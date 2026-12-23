@@ -1036,3 +1036,73 @@ test('restoreSecondaryDrafts skips a missing or malformed draft without aborting
   assert.equal(restored.editorState.doc.toString(), 'Recovered valid unsaved text')
   ctrl.dispose()
 })
+
+test('saveActiveFile({ ifDirty: true }) skips clean files and deduplicates concurrent Mod-S + editor.flush saves', async () => {
+  const storage = makeMemoryStorage()
+  let activeState = EditorState.create({ doc: 'Primary' })
+  let writeCount = 0
+  const gate = deferred<ProjectWriteFileResult>()
+
+  let writeStarted!: () => void
+  const writeStartedP = new Promise<void>((res) => {
+    writeStarted = res
+  })
+
+  const ctrl = createFileSessionController({
+    storage,
+    async readFile(_sid, rel) {
+      return { rel, text: '@article{a, year={2025}}', sha256: 'sha-0', size: 24, mtimeMs: 1 }
+    },
+    async writeFile() {
+      writeCount += 1
+      writeStarted()
+      return gate.promise
+    },
+    createSecondaryState: ({ text }) => EditorState.create({ doc: text }),
+    getViewState: () => activeState,
+    setViewState: (s) => {
+      activeState = s
+    },
+    focusView: () => {},
+    applyMergedToActiveView: () => {},
+    applyMergedToBackgroundState: (s) => s,
+    flushPrimaryDocument: async () => {},
+    onPrimaryChange: () => {},
+    onDirtyChanged: () => {},
+    onFileSwitched: () => {},
+    onOverlaySyncNeeded: () => {},
+    onAfterSecondarySave: async () => {},
+    onToast: () => {},
+    getEditableProjectRels: () => new Set(['main.tex', 'references.bib']),
+    messages: { fileMerged: (f) => f, fileMergeConflict: (f) => f, saveFailed: (f, d) => `${f}:${d}` },
+    conflictMarker: CONFLICT_OUTSIDE
+  })
+
+  ctrl.setPrimaryState(activeState)
+  ctrl.setLocation({
+    sessionId: 's1',
+    hostId: 'ssh:remote',
+    workspaceId: 'environment:e1:repo::/paper',
+    projectDir: '/paper',
+    primaryRelPath: 'main.tex'
+  })
+
+  await ctrl.switchToFile('references.bib')
+  // Clean secondary file -> ifDirty: true must NOT call writeFile
+  await ctrl.saveActiveFile({ ifDirty: true })
+  assert.equal(writeCount, 0)
+
+  // Dirty secondary file -> two back-to-back calls (e.g. Mod-S + editor.flush) must only write ONCE
+  activeState = activeState.update({ changes: { from: 0, to: activeState.doc.length, insert: '@article{b, year={2026}}' } }).state
+  ctrl.noteLocalEdit('references.bib', () => activeState.doc.toString())
+
+  const p1 = ctrl.saveActiveFile({ ifDirty: true })
+  const p2 = ctrl.saveActiveFile({ ifDirty: true })
+  await writeStartedP
+  gate.resolve({ ok: true, rel: 'references.bib', sha256: 'sha-1', size: 24, mtimeMs: 2 })
+  await Promise.all([p1, p2])
+
+  assert.equal(writeCount, 1)
+  assert.equal(ctrl.getSecondary('references.bib')?.dirty, false)
+  ctrl.dispose()
+})

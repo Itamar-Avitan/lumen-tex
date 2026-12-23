@@ -5,7 +5,17 @@ import * as path from 'node:path'
 import { after, test } from 'node:test'
 import { mockHost, mountWorker } from 'orca/testing'
 import { LocalTransport, type CompileTransport } from '../transport/index'
-import { buildAgentAskPrompt } from './ask'
+import {
+  buildAgentAskPrompt,
+  clearAgentCatalogCache,
+  discoverAgentTargets,
+  executeAgentAsk,
+  sanitizeCliToken
+} from './ask'
+import {
+  parseEnvironmentWorkspaceId,
+  worktreeSelectorForWorkspace
+} from '../transport/ssh-resolve'
 import {
   clampStatusBarPayload,
   handleAgentToolAfter,
@@ -318,4 +328,286 @@ test('Milestone 1 Agent: signals 0-parsed malformed and empty suggestion files c
   assert.equal(collected.errors.length, 2)
   assert.equal(collected.errors[0].file, 'invalid_items.json')
   assert.equal(collected.errors[1].file, 'oversized.json')
+})
+
+test('paired-environment agent.targets discovers remote chats/terminals, installed agents, models, and efforts', async () => {
+  clearAgentCatalogCache()
+  const cliCalls: string[][] = []
+  const host = mockHost({
+    capabilities: ['workspace:read', 'agent:read', 'agent:launch', 'terminal:send'],
+    results: {
+      'agents.list': {
+        agents: [{ terminalId: 'local-term-should-not-appear', agent: 'claude', title: 'Local', state: 'working' }]
+      }
+    }
+  })
+
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        registerAgentHandlers(orca, {
+          getActiveProjectDirs: () => [],
+          resolveSessionWorkspace: async () => ({
+            workspaceId: 'environment:env-42:repo-1::/home/researcher/paper',
+            environmentId: 'env-42',
+            environmentName: 'lab-station',
+            projectDir: '/home/researcher/paper'
+          }),
+          execOrcaCli: async (args) => {
+            cliCalls.push(args)
+            if (args[0] === 'agent' && args[1] === 'list') {
+              return {
+                agents: [
+                  {
+                    orcaSessionId: 'chat-match-1',
+                    kind: 'chat',
+                    agent: 'claude',
+                    state: 'done',
+                    worktreeId: 'repo-1::/home/researcher/paper',
+                    title: 'Paper review'
+                  },
+                  {
+                    orcaSessionId: 'chat-other-project',
+                    kind: 'chat',
+                    agent: 'claude',
+                    state: 'working',
+                    worktreeId: 'repo-9::/home/researcher/other',
+                    title: 'Unrelated project'
+                  },
+                  {
+                    terminalHandle: 'term_match_2',
+                    kind: 'terminal',
+                    agent: 'codex',
+                    state: 'waiting',
+                    worktreeId: 'repo-1::/home/researcher/paper',
+                    title: 'Codex CLI'
+                  }
+                ]
+              }
+            }
+            if (args[0] === 'agent' && args[1] === 'installed') {
+              return {
+                agents: [
+                  { id: 'claude', name: 'Claude', default: true },
+                  { id: 'codex', name: 'Codex', default: false }
+                ]
+              }
+            }
+            if (args[0] === 'agent' && args[1] === 'models') {
+              return [
+                {
+                  agent: 'claude',
+                  models: [
+                    {
+                      id: 'claude-opus-5-6',
+                      label: 'Opus 5.6',
+                      isDefault: true,
+                      defaultEffort: 'medium',
+                      efforts: [
+                        { value: 'low', label: 'Low' },
+                        { value: 'medium', label: 'Medium' },
+                        { value: 'high', label: 'High' }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+            return {}
+          }
+        })
+      }
+    },
+    { host }
+  )
+
+  try {
+    const res = (await worker.request('agent.targets', { sessionId: 's-remote' })) as {
+      hostLabel?: string
+      isRemoteEnvironment: boolean
+      running: Array<{ targetKind: string; sessionId?: string; terminalId?: string; title: string }>
+      installed: Array<{ id: string; models: Array<{ id: string; efforts: Array<{ value: string }> }> }>
+    }
+
+    assert.equal(res.isRemoteEnvironment, true)
+    assert.equal(res.hostLabel, 'lab-station')
+    // Must only include matching workspace agents (chat + terminal) and NEVER query local host agents.list
+    assert.equal(res.running.length, 2)
+    assert.equal(res.running[0].targetKind, 'chat')
+    assert.equal(res.running[0].sessionId, 'chat-match-1')
+    assert.equal(res.running[1].targetKind, 'terminal')
+    assert.equal(res.running[1].terminalId, 'term_match_2')
+    assert.equal(host.callsOf('agents.list').length, 0)
+
+    assert.equal(res.installed.length, 2)
+    assert.equal(res.installed[0].id, 'claude')
+    assert.equal(res.installed[0].models[0].id, 'claude-opus-5-6')
+    assert.deepEqual(
+      res.installed[0].models[0].efforts.map((e) => e.value),
+      ['low', 'medium', 'high']
+    )
+    assert.ok(cliCalls.every((c) => c.includes('--environment') && c.includes('env-42')))
+  } finally {
+    await worker.deactivate()
+    clearAgentCatalogCache()
+  }
+})
+
+test('executeAgentAsk routes paired-environment launch/chat/terminal and local model/effort through Orca CLI safely', async () => {
+  const cliCalls: string[][] = []
+  const host = mockHost({
+    capabilities: ['workspace:read', 'agent:launch', 'terminal:send'],
+    results: {
+      'agent.launch': { terminalId: 'local-host-term' },
+      'terminal.sendText': { accepted: true }
+    }
+  })
+
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        registerAgentHandlers(orca, {
+          getActiveProjectDirs: () => [],
+          resolveSessionWorkspace: async (sid) =>
+            sid === 's-remote'
+              ? {
+                  workspaceId: 'environment:env-42:repo-1::/home/researcher/paper',
+                  environmentId: 'env-42',
+                  environmentName: 'lab-station',
+                  projectDir: '/home/researcher/paper'
+                }
+              : {
+                  workspaceId: 'local-repo::/Users/researcher/paper',
+                  projectDir: '/Users/researcher/paper'
+                },
+          execOrcaCli: async (args) => {
+            cliCalls.push(args)
+            if (args[0] === 'agent' && args[1] === 'launch') {
+              return { launch: { outcome: { kind: 'chat', handle: 'orca_session_id:new-chat-1' } } }
+            }
+            return { ok: true }
+          }
+        })
+      }
+    },
+    { host }
+  )
+
+  try {
+    // 1. Paired remote launch with model + effort
+    const remoteLaunch = (await worker.request('agent.ask', {
+      sessionId: 's-remote',
+      file: 'references.bib',
+      startLine: 1,
+      endLine: 40,
+      selectedText: '@article{a}',
+      prompt: 'Fix citations',
+      agentKind: 'claude',
+      model: 'claude-opus-5-6',
+      effort: 'high'
+    })) as { ok: boolean; mode: string; terminalId: string; message?: string }
+
+    assert.equal(remoteLaunch.ok, true)
+    assert.equal(remoteLaunch.mode, 'launched')
+    assert.equal(remoteLaunch.terminalId, 'orca_session_id:new-chat-1')
+    assert.match(remoteLaunch.message ?? '', /lab-station/)
+    assert.equal(host.callsOf('agent.launch').length, 0)
+    assert.deepEqual(cliCalls[0].slice(0, 10), [
+      'agent',
+      'launch',
+      '--environment',
+      'env-42',
+      '--worktree',
+      'id:repo-1::/home/researcher/paper',
+      '--agent',
+      'claude',
+      '--model',
+      'claude-opus-5-6'
+    ])
+    assert.deepEqual(cliCalls[0].slice(10, 13), ['--effort', 'high', '--prompt'])
+
+    // 2. Paired remote send to running chat
+    const chatSend = (await worker.request('agent.ask', {
+      sessionId: 's-remote',
+      file: 'main.tex',
+      startLine: 5,
+      endLine: 8,
+      selectedText: 'Draft',
+      prompt: 'Tighten',
+      targetSessionId: 'sess-9'
+    })) as { ok: boolean; mode: string; terminalId: string }
+    assert.equal(chatSend.ok, true)
+    assert.equal(chatSend.mode, 'sent')
+    assert.equal(chatSend.terminalId, 'orca_session_id:sess-9')
+    assert.deepEqual(cliCalls[1].slice(0, 5), ['agent', 'send', '--environment', 'env-42', 'orca_session_id:sess-9'])
+
+    // 3. Paired remote send to running terminal
+    const termSend = (await worker.request('agent.ask', {
+      sessionId: 's-remote',
+      file: 'main.tex',
+      startLine: 5,
+      endLine: 8,
+      selectedText: 'Draft',
+      prompt: 'Tighten',
+      targetTerminalId: 'term_7'
+    })) as { ok: boolean; mode: string; terminalId: string }
+    assert.equal(termSend.ok, true)
+    assert.equal(termSend.mode, 'sent')
+    assert.deepEqual(cliCalls[2].slice(0, 6), ['terminal', 'send', '--environment', 'env-42', '--terminal', 'term_7'])
+    assert.equal(cliCalls[2][cliCalls[2].length - 1], '--enter')
+
+    // 4. Local workspace WITH explicit model + effort uses CLI without --environment
+    const localModelLaunch = (await worker.request('agent.ask', {
+      sessionId: 's-local',
+      file: 'main.tex',
+      startLine: 1,
+      endLine: 2,
+      selectedText: 'Hi',
+      prompt: 'Review',
+      agentKind: 'codex',
+      model: 'gpt-6.3-astra',
+      effort: 'xhigh'
+    })) as { ok: boolean; terminalId: string }
+    assert.equal(localModelLaunch.ok, true)
+    assert.deepEqual(cliCalls[3].slice(0, 10), [
+      'agent',
+      'launch',
+      '--worktree',
+      'id:local-repo::/Users/researcher/paper',
+      '--agent',
+      'codex',
+      '--model',
+      'gpt-6.3-astra',
+      '--effort',
+      'xhigh'
+    ])
+
+    // 5. Rejects flag-injection inputs cleanly
+    assert.equal(sanitizeCliToken('--evil'), null)
+    assert.equal(sanitizeCliToken('foo\nbar'), null)
+    const badChat = (await worker.request('agent.ask', {
+      sessionId: 's-remote',
+      file: 'main.tex',
+      startLine: 1,
+      endLine: 1,
+      selectedText: 'x',
+      prompt: 'y',
+      targetSessionId: '--inject'
+    })) as { ok: boolean }
+    assert.equal(badChat.ok, false)
+
+    // 6. Helper parsing checks
+    assert.deepEqual(parseEnvironmentWorkspaceId('environment:env-1:wt-id::/a/b'), {
+      environmentId: 'env-1',
+      worktreeId: 'wt-id::/a/b'
+    })
+    assert.equal(worktreeSelectorForWorkspace('wt-id::/a/b', '/a/b'), 'id:wt-id::/a/b')
+    assert.equal(worktreeSelectorForWorkspace('folder:abc', '/a/b'), 'folder:abc')
+    assert.equal(worktreeSelectorForWorkspace(null, '/a/b'), 'path:/a/b')
+
+    void discoverAgentTargets
+    void executeAgentAsk
+  } finally {
+    await worker.deactivate()
+  }
 })

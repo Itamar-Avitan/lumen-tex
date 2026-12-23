@@ -651,6 +651,42 @@ export interface GitDiffFile {
   }>
 }
 
+export interface AgentModelEffortChoice {
+  value: string
+  label: string
+}
+
+export interface AgentModelChoice {
+  id: string
+  label: string
+  isDefault?: boolean
+  defaultEffort?: string
+  efforts: AgentModelEffortChoice[]
+}
+
+export interface InstalledAgentChoice {
+  id: string
+  name: string
+  isDefault?: boolean
+  models: AgentModelChoice[]
+}
+
+export interface RunningAgentChoice {
+  targetKind: 'terminal' | 'chat'
+  terminalId?: string
+  sessionId?: string
+  agent: string
+  title: string
+  state: string
+}
+
+export interface AgentTargetsResult {
+  hostLabel?: string
+  isRemoteEnvironment: boolean
+  running: RunningAgentChoice[]
+  installed: InstalledAgentChoice[]
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'text.put': {
@@ -1143,6 +1179,15 @@ declare module 'orca' {
         message?: string
       }
     }
+    'agent.targets': {
+      input: {
+        sessionId?: string
+        workspaceId?: string
+        projectDir?: string
+        refresh?: boolean
+      }
+      output: AgentTargetsResult
+    }
     'agent.ask': {
       input: {
         sessionId: string
@@ -1152,7 +1197,10 @@ declare module 'orca' {
         selectedText: string
         prompt: string
         targetTerminalId?: string
+        targetSessionId?: string
         agentKind?: string
+        model?: string
+        effort?: string
         venue?: string
       }
       output: { ok: boolean; mode: 'launched' | 'sent'; terminalId: string; requestId: string; message?: string }

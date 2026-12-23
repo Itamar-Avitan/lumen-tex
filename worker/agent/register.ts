@@ -3,7 +3,7 @@ import * as path from 'node:path'
 import type { JsonValue, OrcaWorkerApi, PluginHooks } from 'orca/worker'
 import type { PluginPanelEvents } from 'orca'
 import { isInside, isInsidePosix } from '../tex/paths'
-import { executeAgentAsk, type AgentAskDeps } from './ask'
+import { discoverAgentTargets, executeAgentAsk, type AgentAskDeps } from './ask'
 
 export const STATUS_BAR_ITEM_ID = 'lumen-build-status'
 export const MAX_STATUS_TEXT_LEN = 64
@@ -172,6 +172,12 @@ export function registerAgentHandlers(orca: OrcaWorkerApi, deps: AgentHandlerDep
   } catch {
     // Hook may not be available in minimal test hosts
   }
+
+  disposables.push(
+    orca.panels.handle('agent.targets', async (input) => {
+      return discoverAgentTargets(orca, deps, input ?? {})
+    })
+  )
 
   disposables.push(
     orca.panels.handle('agent.ask', async (input) => {

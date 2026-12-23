@@ -139,7 +139,7 @@ export interface FileSessionController {
   listSecondaries(): ReadonlyMap<string, SecondarySession>
   noteLocalEdit(rel: string, getText: () => string): void
   switchToFile(rel: string): Promise<boolean>
-  saveActiveFile(opts?: { compilePrimary?: boolean }): Promise<void>
+  saveActiveFile(opts?: { compilePrimary?: boolean; ifDirty?: boolean }): Promise<void>
   restoreSecondaryDrafts(): Promise<void>
   reconcileExternalFileUpdate(rel: string, text: string, sha256: string, opts?: { mode?: 'merge' | 'replace' }): void
   snapshotActiveState(): void
@@ -399,8 +399,9 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     return true
   }
 
-  async function saveSecondaryFileSerialized(sec: SecondarySession): Promise<void> {
+  async function saveSecondaryFileSerialized(sec: SecondarySession, opts: { ifDirty?: boolean } = {}): Promise<void> {
     if (destroyed || !loc.sessionId) return
+    if (opts.ifDirty && !sec.dirty && currentBufferText(sec.rel) === sec.baseText) return
     const sessionId = loc.sessionId
     const projectDirAtStart = loc.projectDir
     const hostIdAtStart = loc.hostId
@@ -495,11 +496,11 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     }
   }
 
-  function enqueueSecondarySave(sec: SecondarySession): Promise<void> {
+  function enqueueSecondarySave(sec: SecondarySession, opts: { ifDirty?: boolean } = {}): Promise<void> {
     const prev = saveQueues.get(sec.rel) ?? Promise.resolve()
     const next = prev
       .catch(() => undefined)
-      .then(() => saveSecondaryFileSerialized(sec))
+      .then(() => saveSecondaryFileSerialized(sec, opts))
       .finally(() => {
         if (saveQueues.get(sec.rel) === next) saveQueues.delete(sec.rel)
       })
@@ -507,7 +508,7 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     return next
   }
 
-  async function saveActiveFile(opts: { compilePrimary?: boolean } = {}): Promise<void> {
+  async function saveActiveFile(opts: { compilePrimary?: boolean; ifDirty?: boolean } = {}): Promise<void> {
     if (destroyed) return
     if (activeRel === loc.primaryRelPath) {
       try {
@@ -522,7 +523,8 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     }
     const sec = secondaryFiles.get(activeRel)
     if (!sec || !loc.sessionId) return
-    await enqueueSecondarySave(sec)
+    if (opts.ifDirty && !sec.dirty && currentBufferText(sec.rel) === sec.baseText) return
+    await enqueueSecondarySave(sec, { ifDirty: opts.ifDirty })
   }
 
   async function restoreSecondaryDrafts(): Promise<void> {

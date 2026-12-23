@@ -393,7 +393,7 @@ export async function boot(): Promise<void> {
       fileSidebar.setActiveFile(rel); reviewWiring.syncReviewToEditor(); reviewWiring.syncTrackedInActiveView(); editorWiring.updateWordStats()
     },
     onOverlaySyncNeeded: (delayMs) => scheduleOverlaySync(delayMs),
-    onAfterSecondarySave: async ({ rel }) => { await pushOverlaysToWorker(); showToast(uiText('savedFile', { path: rel }), 'success') },
+    onAfterSecondarySave: async ({ rel }) => { showToast(uiText('savedFile', { path: rel }), 'success'); void pushOverlaysToWorker() },
     onToast: (msg) => showToast(msg, 'info'), getEditableProjectRels: () => editableProjectRels,
     messages: { fileMerged: (file) => uiText('fileMerged', { file }), fileMergeConflict: (file) => uiText('fileMergeConflict', { file }), saveFailed: (f, d) => `${f}: ${d}` },
     conflictMarker: CONFLICT_OUTSIDE
@@ -436,7 +436,7 @@ export async function boot(): Promise<void> {
   }
 
   async function saveActiveFile(): Promise<void> {
-    if (activeRel && activeRel !== primaryRel) { await fileSession.saveActiveFile(); return }
+    if (activeRel && activeRel !== primaryRel) { await fileSession.saveActiveFile({ ifDirty: true }); return }
     if (docSession) { docSession.change(primaryView.state.doc.toString()); await docSession.flush(); showToast(uiText('saved'), 'success') }
   }
 
@@ -789,7 +789,10 @@ export async function boot(): Promise<void> {
         },
         onFlush: async () => {
           if (docSession) await docSession.flush().catch(() => undefined)
-          if (activeRel && activeRel !== primaryRel) await fileSession.saveActiveFile().catch(() => undefined)
+          if (activeRel && activeRel !== primaryRel) {
+            // Never block Orca's short editor.flush timeout on remote SSH secondary-file saves.
+            void fileSession.saveActiveFile({ ifDirty: true }).catch(() => undefined)
+          }
         },
         onBuildChanged: (snap) => void buildSync.handleSnapshot(snap),
         onReviewChanged: (ev) => reviewCollab.handleReviewChanged(ev),

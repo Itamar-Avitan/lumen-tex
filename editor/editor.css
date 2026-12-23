@@ -5184,11 +5184,64 @@ html.dark .lt-rail-avatar {
   gap: 6px;
 }
 
+.lt-ask-agent-host-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  margin-left: 6px;
+  border-radius: 999px;
+  border: 1px solid var(--lt-border);
+  background: var(--lt-card);
+  color: var(--lt-muted);
+  font-family: var(--lt-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
 .lt-ask-agent-target-row {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.lt-ask-agent-target-select {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.lt-ask-agent-model-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lt-ask-agent-model-row[hidden] {
+  display: none;
+}
+
+.lt-ask-agent-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lt-ask-agent-field[hidden] {
+  display: none;
+}
+
+.lt-ask-agent-field-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--lt-muted);
+}
+
+@media (max-width: 440px) {
+  .lt-ask-agent-model-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* ---- Preflight Tab (#8) & Issues List */

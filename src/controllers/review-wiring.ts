@@ -839,13 +839,24 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
   function ensureAskAgentModal(): AskAgentController {
     if (askAgentModal) return askAgentModal
     askAgentModal = createAskAgentModal({
+      loadTargets: () =>
+        orca.plugin.request(
+          'agent.targets',
+          stripUndefinedDeep({
+            sessionId: deps.getSessionId() || undefined,
+            workspaceId: deps.getLoc().workspaceId || undefined,
+            projectDir: deps.getProjectDir() || undefined
+          }),
+          { timeoutMs: 25_000 }
+        ),
       onSubmit: async (payload) => {
         const res = await orca.plugin.request(
           'agent.ask',
           stripUndefinedDeep({
             sessionId: deps.getSessionId(),
             ...payload
-          })
+          }),
+          { timeoutMs: 35_000 }
         )
         deps.showToast(res.message || 'Sent request to agent', res.ok ? 'success' : 'error')
       }

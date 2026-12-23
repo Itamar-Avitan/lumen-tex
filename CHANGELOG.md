@@ -2,6 +2,15 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.2.6] - 2026-12-23
+
+### Added
+- **Paired remote environment support for Ask an Agent and `tlmgr` (`worker/agent/ask.ts`, `worker/main.ts`)**: Ask an Agent now discovers running chat/terminal sessions, installed agents, and available models/efforts on the active paired Orca environment via `--environment <envId>` (`shell: false`), displays a host badge in the modal header, and dispatches launches/messages (`orca agent launch`, `orca agent send`, `orca terminal send`) and package installs (`orca terminal create`) directly on the remote host instead of failing with `no workspace has this id`.
+- **Live Model & Reasoning Effort pickers in Ask an Agent (`src/ui/ask-agent.ts`, `src/i18n/*.ts`)**: When launching a new agent, users can choose from live host-reported models and reasoning efforts (with automatic default-model resolution when overriding effort alone, per-host session memory, and full 11-locale parity).
+
+### Fixed
+- **Remote secondary-file Save no longer times out Orca `editor.flush` (`src/main.ts`, `src/controllers/file-session.ts`, `src/controllers/commands.ts`)**: `editor.flush` now awaits only the primary document session while triggering dirty secondary-file saves (`references.bib`, chapters, etc.) asynchronously, skips no-op saves when clean (`ifDirty: true`), deduplicates concurrent `Mod-S` + `editor.flush` triggers, and runs post-save overlay sync in the background — eliminating false `Couldn't save the latest changes from Lumen TeX.` / `Failed to save the file` banners on remote SSH workspaces.
+
 ## [1.2.5] - 2026-12-23
 
 ### Changed

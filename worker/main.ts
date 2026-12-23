@@ -48,8 +48,11 @@ import { syncForwardBatch, syncForwardBufferBatch } from './tex/synctex'
 import { detectTools, type DetectedTools } from './tex/tools'
 import {
   createTransport,
+  execOrcaCliRaw,
   isWorkspaceInHostMap,
   listAllRemoteWorkspaces,
+  parseEnvironmentWorkspaceId,
+  worktreeSelectorForWorkspace,
   type CompileDocumentResult,
   type CompileTransport,
   type EngineName,
@@ -2860,9 +2863,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     resolveSessionWorkspace: async (sessionId) => {
       const session = sessions.get(sessionId)
       if (!session) return null
+      const ws = session.build.workspace
       return {
         projectDir: session.build.projectDir,
-        workspaceId: session.build.workspace?.id ?? null
+        workspaceId: ws?.id ?? null,
+        environmentId: ws?.remote?.environmentId ?? ws?.environmentId ?? null,
+        environmentName: ws?.remote?.environmentName ?? ws?.environmentName ?? ws?.environment ?? null
       }
     },
     recordRequestMeta: (requestId, meta) => {
@@ -3161,6 +3167,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         message: `Open a workspace to run \`${command}\` automatically, or run it manually.`
       }
     }
+    const parsedWs = parseEnvironmentWorkspaceId(workspaceId)
+    const envId = target.workspace?.remote?.environmentId ?? target.workspace?.environmentId ?? parsedWs.environmentId
+    const sudoNote =
+      effectiveTools?.tex.userWritable === false
+        ? ` (Note: TeX distribution is not user-writable; you may need \`sudo ${command}\`.)`
+        : ''
+    if (envId) {
+      const selector = worktreeSelectorForWorkspace(parsedWs.worktreeId, target.projectDir)
+      if (!selector) {
+        return {
+          ok: false,
+          message: `Open a workspace to run \`${command}\` automatically, or run it manually.`
+        }
+      }
+      const createdRaw = (await execOrcaCliRaw(
+        ['terminal', 'create', '--environment', envId, '--worktree', selector, '--title', `tlmgr install ${pkg}`, '--command', command],
+        { timeoutMs: 25_000 }
+      )) as { terminal?: { handle?: string }; terminalId?: string } | null
+      const terminalId = createdRaw?.terminal?.handle ?? createdRaw?.terminalId ?? ''
+      return {
+        ok: true,
+        ...(terminalId ? { terminalId } : {}),
+        message: `${command}${sudoNote}`
+      }
+    }
     if (!orca.host.has('terminal.create')) {
       return {
         ok: false,
@@ -3168,14 +3199,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     const res = await orca.host.call('terminal.create', {
-      workspaceId,
+      workspaceId: parsedWs.worktreeId ?? workspaceId,
       title: `tlmgr install ${pkg}`,
       command
     })
-    const sudoNote =
-      effectiveTools?.tex.userWritable === false
-        ? ` (Note: TeX distribution is not user-writable; you may need \`sudo ${command}\`.)`
-        : ''
     return {
       ok: true,
       terminalId: res.terminalId,

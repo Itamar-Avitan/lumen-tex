@@ -331,6 +331,7 @@ export function createKeyboardController(deps: CommandsDeps): () => void {
 
     if (matchesShortcut(e, 'save')) {
       e.preventDefault()
+      e.stopPropagation()
       void deps.saveActiveFile()
       return
     }

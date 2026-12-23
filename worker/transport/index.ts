@@ -15,15 +15,19 @@ import {
   type SshTargetSpec
 } from './ssh-connection'
 import {
+  execOrcaCliRaw,
   extractEndpointHostnames,
+  findOrcaCli,
   isWorkspaceInHostMap,
   listAllRemoteWorkspaces,
   orcaCliCandidates,
+  parseEnvironmentWorkspaceId,
   parseHostMap,
   parseSshConfig,
   resolveSshTarget,
   runtimeTargetId,
-  sshTargetId
+  sshTargetId,
+  worktreeSelectorForWorkspace
 } from './ssh-resolve'
 
 export type EngineName = 'pdflatex' | 'xelatex' | 'lualatex'
@@ -270,11 +274,14 @@ export {
   LocalTransport,
   STATIC_REMOTE_CMD,
   SshTransport,
+  execOrcaCliRaw,
   extractEndpointHostnames,
   findAgentSocket,
+  findOrcaCli,
   isWorkspaceInHostMap,
   listAllRemoteWorkspaces,
   orcaCliCandidates,
+  parseEnvironmentWorkspaceId,
   parseHostMap,
   parseSshConfig,
   resolveControlPath,
@@ -284,5 +291,6 @@ export {
   sshArgs,
   sshTargetId,
   validateSshValue,
+  worktreeSelectorForWorkspace,
   type SshTargetSpec
 }
