@@ -69,7 +69,7 @@ export async function boot(): Promise<void> {
   appEl.replaceChildren()
 
   const {
-    shellEl, workbenchEl, mainSplitEl, sidebarSlotEl, editorPaneEl,
+    shellEl, workbenchEl, mainSplitEl, sidebarSlotEl, editorPaneEl, editorHostEl,
     secondaryBannerEl, secondaryEditorHostEl, primaryEditorHostEl,
     dividerEl, pdfSlotEl, railSlotEl, drawerSlotEl, toastHostEl
   } = createWorkbenchDom()
@@ -210,6 +210,8 @@ export async function boot(): Promise<void> {
     getSessionId: () => sessionId, getLoc, getLocation: () => currentLocation,
     getCitations: () => lastProjectData?.citations ?? [],
     getBibFiles: () => lastProjectData?.files.bib ?? [],
+    getPackages: () => lastProjectData?.packages ?? [],
+    pastePillHostEl: editorHostEl,
     getActiveRel: () => activeRel || primaryRel, getActiveView: activeViewNow,
     getPrimaryView: () => primaryView, getSecondaryView: () => secondaryView,
     getToolbar: () => toolbar, getImageStore: () => imageStore, isTexFile,
@@ -291,7 +293,8 @@ export async function boot(): Promise<void> {
   const buildSharedExtensions = (isPrimary: boolean) =>
     buildSharedEditorExtensions({
       isPrimary, imageStore, pictureStore, onSyncForward: () => void syncForward(), onSecondaryActivity: () => {},
-      onSmartPaste: (v, t) => editorWiring.handleSmartPasteText(v, t),
+      onPlainPaste: (v, from, to, t) => editorWiring.handlePlainPaste(v, from, to, t),
+      onPlainPasteDismiss: () => editorWiring.dismissPastePill(),
       onDropFiles: (_v, f, p) => editorWiring.handleDroppedImages(f, p)
     })
 
@@ -311,6 +314,7 @@ export async function boot(): Promise<void> {
       isSuggesting: () => suggestingMode, setSuggestingMode,
       openReviewComposer: (m) => reviewWiring.openReviewComposer(m),
       openCiteModal: (o) => editorWiring.openCiteModal(o),
+      onSmartConvertSelection: (v, from, to, t) => { void editorWiring.convertSelectionWithSmartPaste(v, from, to, t) },
       openAskAgentForSelection: () => reviewWiring.openAskAgentForSelection(),
       syncForward, jumpToTarget: (t) => editorWiring.jumpToTarget(t),
       getMenuContainer: () => shellEl,
@@ -376,6 +380,7 @@ export async function boot(): Promise<void> {
     onPrimaryChange: (text) => { if (docSession) docSession.change(text) },
     onDirtyChanged: (dirtyRels, activeDirty, rel) => { fileSidebar.setDirtyFiles(dirtyRels); toolbar.setDirty(activeDirty, activeDirty ? rel : undefined) },
     onFileSwitched: (rel) => {
+      editorWiring.dismissPastePill()
       activeRel = rel
       if (projectKey) writeProjectSession(projectKey, { activeRel: rel })
       const view = activeViewNow(), tex = isTexFile(rel)

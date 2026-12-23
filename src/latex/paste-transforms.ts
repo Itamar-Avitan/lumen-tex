@@ -213,9 +213,97 @@ function parseMarkdownPipeTable(text: string): ParsedTable | null {
   return { delimiter: '|', rows: normalized, alignments }
 }
 
+const BIBTEX_ENTRY_RE =
+  /(?:^|\n)\s*@(?:article|book|booklet|conference|inbook|incollection|inproceedings|manual|mastersthesis|misc|phdthesis|proceedings|techreport|unpublished|online|dataset|software|patent|report|thesis|collection|string|preamble|comment)\s*[{(]/i
+const BIBTEX_FIELD_LINE_RE =
+  /^\s*(?:author|title|journal|booktitle|year|volume|number|pages|publisher|doi|url|eprint|archiveprefix|isbn|issn|month|note|editor|series|address|organization|school|institution|howpublished)\s*=\s*[{"\d]/i
+const ALREADY_LATEX_RE = /\\(?:begin|end|section|subsection|textbf|textit|texttt|cite|ref|usepackage|documentclass)\b/
+
+/** Returns true when `text` looks like one or more BibTeX entries or BibTeX field blocks. */
+export function isBibtexPaste(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  if (BIBTEX_ENTRY_RE.test(trimmed)) return true
+  const lines = trimmed.split(/\r?\n/)
+  let fieldMatches = 0
+  for (const line of lines) {
+    if (BIBTEX_FIELD_LINE_RE.test(line)) {
+      fieldMatches += 1
+      if (fieldMatches >= 2) return true
+    }
+  }
+  return false
+}
+
+function hasUnbalancedBraces(text: string): boolean {
+  let depth = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (ch === '\\' && i + 1 < text.length) {
+      i += 1
+      continue
+    }
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth < 0) return true
+    }
+  }
+  return depth !== 0
+}
+
+function isLikelyCsvTable(normalizedText: string, rows: string[][]): boolean {
+  if (rows.length < 2) return false
+  const trimmed = normalizedText.trim()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return false
+
+  const colCounts = rows.map((r) => r.length)
+  const maxCols = Math.max(...colCounts)
+  const minCols = Math.min(...colCounts)
+  if (maxCols < 2) return false
+  // CSV tables must have uniform column counts across rows (unlike BibTeX, code, or prose).
+  if (minCols !== maxCols) return false
+
+  // Reject trailing-comma lists/objects/BibTeX where rows end in empty trailing cells.
+  const trailingEmptyRows = rows.filter((r) => r[r.length - 1] === '').length
+  if (maxCols === 2 && trailingEmptyRows > 0) return false
+  if (trailingEmptyRows > rows.length / 2) return false
+
+  // Reject code/BibTeX blocks with unbalanced braces inside cells.
+  for (const row of rows) {
+    for (const cell of row) {
+      if (hasUnbalancedBraces(cell)) return false
+    }
+  }
+
+  // Reject 2-column prose paragraphs whose first row ends with sentence punctuation and has no numeric cells.
+  const hasAnyNumber = rows.slice(1).some((r) => r.some((c) => NUMERIC_CELL_RE.test(c.trim())))
+  if (maxCols === 2 && !hasAnyNumber && /[.?!]$/.test(rows[0][rows[0].length - 1] ?? '')) {
+    return false
+  }
+
+  // Reject prose blocks where most cells look like long multi-word sentences with no numeric values.
+  if (!hasAnyNumber) {
+    let totalCells = 0
+    let longProseCells = 0
+    for (const row of rows) {
+      for (const cell of row) {
+        totalCells += 1
+        if (cell.length > 60 && cell.trim().split(/\s+/).length >= 8) {
+          longProseCells += 1
+        }
+      }
+    }
+    if (totalCells > 0 && longProseCells / totalCells > 0.5) return false
+  }
+
+  return true
+}
+
 /** Parses pasted TSV, Markdown pipe table, or RFC-4180 CSV text when it forms a consistent table (>=2 rows, >=2 cols). */
 export function parseDelimitedTable(text: string): ParsedTable | null {
   const normalizedText = text.replace(/\r\n?/g, '\n')
+  if (isBibtexPaste(normalizedText) || ALREADY_LATEX_RE.test(normalizedText)) return null
   const rawLines = normalizedText
     .split('\n')
     .filter((l) => l.trim().length > 0)
@@ -249,7 +337,7 @@ export function parseDelimitedTable(text: string): ParsedTable | null {
 
   if (normalizedText.includes(',')) {
     const csvRows = parseCsvWholeText(normalizedText)
-    if (csvRows) {
+    if (csvRows && isLikelyCsvTable(normalizedText, csvRows)) {
       return normalizeRows(csvRows, ',')
     }
   }
@@ -410,11 +498,9 @@ export function addBooktabsPackage(docText: string): { from: number; to: number;
   return { from: 0, to: 0, insert: '\\usepackage{booktabs}\n' }
 }
 
-const ALREADY_LATEX_RE = /\\(?:begin|end|section|subsection|textbf|textit|texttt|cite|ref|usepackage)\b/
-
 export function isMarkdownPaste(text: string): boolean {
   const trimmed = text.trim()
-  if (!trimmed || ALREADY_LATEX_RE.test(trimmed)) return false
+  if (!trimmed || ALREADY_LATEX_RE.test(trimmed) || isBibtexPaste(trimmed)) return false
   if (isPlainUrl(trimmed)) return false
   if (detectCitationIdentifier(trimmed)) return false
 
@@ -682,6 +768,7 @@ export type SmartPasteMatch =
 
 /** Classifies pasted text and returns the best smart-paste candidate, or null if plain text. */
 export function detectSmartPaste(text: string, packages: readonly string[] = []): SmartPasteMatch | null {
+  if (!text.trim() || isBibtexPaste(text) || ALREADY_LATEX_RE.test(text)) return null
   const identifier = detectCitationIdentifier(text)
   if (identifier) {
     return { kind: 'citation', identifier }

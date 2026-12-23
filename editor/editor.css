@@ -6010,6 +6010,36 @@ html.dark .lt-rail-avatar {
   margin-left: 8px;
 }
 
+/* ---- Non-intrusive Smart Paste Action Pill (opt-in after regular plain Cmd+V) */
+.lt-paste-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: var(--lt-z-popover, 80);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  padding: 6px 8px 6px 11px;
+  border-radius: calc(var(--lt-radius) + 2px);
+  border: 1px solid var(--lt-border);
+  background: var(--lt-popover);
+  color: var(--lt-popover-fg);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+  font-size: 12px;
+}
+
+.lt-paste-pill-label {
+  color: var(--lt-muted);
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.lt-paste-convert-btn {
+  white-space: nowrap;
+}
+
 .lt-template-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));

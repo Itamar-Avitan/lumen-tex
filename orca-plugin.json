@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "lumen-tex",
   "name": "Lumen TeX",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Local-first, zero-telemetry LaTeX editor with Visual/Code modes, live PDF, SyncTeX, review comments, and SSH compile.",
   "author": {
     "name": "Itamar Avitan",

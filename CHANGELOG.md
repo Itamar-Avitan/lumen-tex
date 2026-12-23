@@ -2,6 +2,15 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.2.5] - 2026-12-23
+
+### Changed
+- **Plain regular paste by default (`Cmd+V` / `Ctrl+V`)**: Text pasted into the editor now always inserts raw plain text by default instead of silently rewriting it (pasted image files like screenshots continue saving into `figures/`).
+- **Opt-in Smart Paste action pill & right-click conversion (`.tex` files only)**: After pasting a table (TSV/CSV/Markdown), Markdown block, DOI/arXiv/OpenReview citation ID, or plain URL inside a `.tex` file, Lumen TeX shows a non-intrusive, dismissible action pill at the bottom of the editor pane to convert the pasted range in one undoable click (`Cmd+Z` restores plain text). Selecting matching text in a `.tex` file and right-clicking also exposes the same **Convert** action directly in the context menu.
+
+### Fixed
+- **Prevented BibTeX, JSON, LaTeX, and prose from being misclassified as CSV tables (`src/latex/paste-transforms.ts`)**: Added BibTeX entry/field guards (`isBibtexPaste`), raw LaTeX guards, uniform column-count checks, trailing-comma/unbalanced-brace rejection, and non-`.tex` file guards so pasting `@article{...}` entries into `references.bib` (or `.tex`) is never rewritten as a LaTeX table.
+
 ## [1.2.4] - 2026-12-22
 
 ### Fixed

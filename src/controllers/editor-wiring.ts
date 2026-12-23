@@ -8,11 +8,12 @@ import type { JumpTarget } from '../editor/jump-target'
 import { createEditor, isTexFile as editorIsTexFile, setMode, setSpellcheck, type Mode } from '../editor/setup'
 import { uiText } from '../i18n/index'
 import { imageName, isImageFile, type ImageStore } from '../images'
-import { addBooktabsPackage, detectSmartPaste, wrapImageAsFigure } from '../latex/paste-transforms'
+import { addBooktabsPackage, detectSmartPaste, wrapImageAsFigure, type SmartPasteMatch } from '../latex/paste-transforms'
 import type { CitationEntry, Issue, IssueQuickFix, Loc, TexLocation } from '../protocol'
 import type { AgentLensOptions } from '../editor/agent-lens'
-import type { EditorActionsHost } from '../editor/selection-actions'
+import { smartPasteActionLabel, type EditorActionsHost } from '../editor/selection-actions'
 import { createCiteModal, type CiteModalController, type CiteResolveOutput, type CrossrefSearchResult } from '../ui/cite-modal'
+import { createIcon } from '../ui/icons'
 import type { FormatAction, ToolbarController } from '../ui/toolbar'
 
 export function buildEditorActionsHost(opts: {
@@ -24,6 +25,7 @@ export function buildEditorActionsHost(opts: {
   setSuggestingMode: (next: boolean) => void
   openReviewComposer: (mode: 'comment' | 'suggestion') => void
   openCiteModal: (opts?: { initialQuery?: string }) => void
+  onSmartConvertSelection?: (view: EditorView, from: number, to: number, text: string) => void | Promise<void>
   openAskAgentForSelection: () => void
   syncForward: (line?: number) => Promise<void>
   jumpToTarget: (target: JumpTarget) => Promise<void>
@@ -39,6 +41,7 @@ export function buildEditorActionsHost(opts: {
       const initialQuery = selected && selected.length <= 120 && !selected.includes('\n') ? selected : undefined
       opts.openCiteModal({ initialQuery })
     },
+    onSmartConvertSelection: opts.onSmartConvertSelection,
     onAskAgent: () => opts.openAskAgentForSelection(),
     canJumpToPdf: () => ({ ok: opts.hasPdf(), reason: opts.hasPdf() ? undefined : uiText('noCompiledPdfYet') }),
     syncForward: (line) => opts.syncForward(line),
@@ -176,7 +179,8 @@ export function buildSharedEditorExtensions(opts: {
   pictureStore: import('../pictures').PictureStore
   onSyncForward: () => void
   onSecondaryActivity: (view: EditorView) => void
-  onSmartPaste?: (view: EditorView, text: string) => Promise<boolean>
+  onPlainPaste?: (view: EditorView, from: number, to: number, text: string) => void
+  onPlainPasteDismiss?: () => void
   onDropFiles?: (view: EditorView, files: File[], pasted: boolean) => Promise<void>
 }): Extension[] {
   return [
@@ -194,20 +198,7 @@ export function buildSharedEditorExtensions(opts: {
           void opts.onDropFiles(view, files, true)
           return true
         }
-        const text = clip.getData('text/plain')
-        if (text && opts.onSmartPaste && detectSmartPaste(text)) {
-          event.preventDefault()
-          void opts.onSmartPaste(view, text).then((handled) => {
-            if (!handled && view.dom.isConnected) {
-              const sel = view.state.selection.main
-              view.dispatch({
-                changes: { from: sel.from, to: sel.to, insert: text },
-                userEvent: 'input.paste'
-              })
-            }
-          })
-          return true
-        }
+        // Always let plain text paste run natively as regular paste.
         return false
       },
       drop(event, view) {
@@ -222,6 +213,30 @@ export function buildSharedEditorExtensions(opts: {
     EditorView.updateListener.of((update) => {
       if (!opts.isPrimary && (update.selectionSet || update.viewportChanged)) {
         opts.onSecondaryActivity(update.view)
+      }
+      if (update.docChanged) {
+        const pasteTr = update.transactions.find(
+          (tr) => tr.isUserEvent('input.paste') && !tr.isUserEvent('input.paste.smart')
+        )
+        if (pasteTr && !update.state.readOnly && opts.onPlainPaste) {
+          let rangeCount = 0
+          let pastedFrom = 0
+          let pastedTo = 0
+          pasteTr.changes.iterChanges((_fromA, _toA, fromB, toB) => {
+            if (toB > fromB) {
+              rangeCount += 1
+              pastedFrom = fromB
+              pastedTo = toB
+            }
+          })
+          if (rangeCount === 1 && pastedTo > pastedFrom) {
+            opts.onPlainPaste(update.view, pastedFrom, pastedTo, update.state.doc.sliceString(pastedFrom, pastedTo))
+          } else {
+            opts.onPlainPasteDismiss?.()
+          }
+        } else {
+          opts.onPlainPasteDismiss?.()
+        }
       }
     })
   ]
@@ -376,6 +391,8 @@ export interface EditorWiringDeps {
   getLocation: () => TexLocation | null
   getCitations?: () => readonly CitationEntry[]
   getBibFiles?: () => readonly string[]
+  getPackages?: () => readonly string[]
+  pastePillHostEl?: HTMLElement | null
   getActiveRel: () => string
   getActiveView: () => EditorView
   getPrimaryView: () => EditorView
@@ -402,6 +419,9 @@ export interface EditorWiringController {
   jumpToTarget(target: JumpTarget): Promise<void>
   openCiteModal(opts?: { initialQuery?: string }): void
   refreshCiteEntries(): void
+  handlePlainPaste(targetView: EditorView, from: number, to: number, text: string): void
+  dismissPastePill(): void
+  convertSelectionWithSmartPaste(targetView: EditorView, from: number, to: number, text: string): Promise<boolean>
   handleSmartPasteText(targetView: EditorView, text: string): Promise<boolean>
   handleDroppedImages(files: File[], pasted: boolean): Promise<void>
   insertImageReference(rel: string): Promise<void>
@@ -413,6 +433,8 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
   let spellcheckEnabled = true
   let citeModal: CiteModalController | null = null
   let zoteroAvailable = false
+  let activePastePill: HTMLElement | null = null
+  let pastePillTimer: number | null = null
 
   function insertCiteKeyIntoView(view: EditorView, key: string): void {
     const sel = view.state.selection.main
@@ -679,52 +701,171 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
     }
   }
 
-  async function handleSmartPasteText(targetView: EditorView, text: string): Promise<boolean> {
+  function dismissPastePill(): void {
+    if (pastePillTimer !== null) {
+      window.clearTimeout(pastePillTimer)
+      pastePillTimer = null
+    }
+    if (activePastePill) {
+      activePastePill.remove()
+      activePastePill = null
+    }
+  }
+
+  async function applySmartConversionToRange(
+    targetView: EditorView,
+    from: number,
+    to: number,
+    expectedText: string,
+    precomputed?: SmartPasteMatch
+  ): Promise<boolean> {
+    if (!deps.isTexFile(deps.getActiveRel()) || targetView.state.readOnly) return false
     try {
-      const smart = detectSmartPaste(text)
+      const smart = precomputed ?? detectSmartPaste(expectedText, deps.getPackages?.() ?? [])
       if (!smart) return false
+      const matchesRange = () =>
+        from >= 0 &&
+        to <= targetView.state.doc.length &&
+        targetView.state.doc.sliceString(from, to) === expectedText
+
+      if (!matchesRange()) return false
+
       if (smart.kind === 'citation') {
         try {
           const res = await resolveBibIdentifier(smart.identifier.raw)
           const key = (res?.key || res?.duplicateOf || '').trim()
-          if (res?.ok !== false && key) {
-            insertCiteKeyIntoView(targetView, key)
+          if (res?.ok !== false && key && targetView.dom.isConnected && matchesRange()) {
+            const citeText = `\\cite{${key}}`
+            targetView.dispatch({
+              changes: { from, to, insert: citeText },
+              selection: { anchor: from + citeText.length },
+              userEvent: 'input.paste.smart'
+            })
+            targetView.focus()
+            updateWordStats()
             return true
           }
         } catch {
-          // Fall back to opening citation picker or raw text paste
+          // Leave plain pasted text intact and notify below
         }
+        deps.showToast(uiText('citeResolveFailed', { message: smart.identifier.id }), 'info')
         return false
       }
+
       const insertedText =
         smart.kind === 'table' || smart.kind === 'markdown' ? smart.latex : smart.urlLatex
-      const sel = targetView.state.selection.main
-      targetView.dispatch({
-        changes: { from: sel.from, to: sel.to, insert: insertedText },
-        userEvent: 'input.paste.smart'
-      })
+      const changes: Array<{ from: number; to: number; insert: string }> = []
       if (smart.kind === 'table' && smart.latex.includes('\\toprule')) {
-        const fullDoc = targetView.state.doc.toString()
-        const withPkg = addBooktabsPackage(fullDoc)
-        if (withPkg) {
-          targetView.dispatch({
-            changes: { from: withPkg.from, to: withPkg.to, insert: withPkg.insert },
-            userEvent: 'input.paste.smart'
-          })
+        const withPkg = addBooktabsPackage(targetView.state.doc.toString())
+        if (withPkg && withPkg.to <= from) {
+          changes.push({ from: withPkg.from, to: withPkg.to, insert: withPkg.insert })
         }
       }
-      deps.showToast(
-        smart.kind === 'table'
-          ? uiText('pasteBooktabsTable')
-          : smart.kind === 'markdown'
-            ? uiText('pasteMarkdownToLatex')
-            : uiText('pasteWrapUrl'),
-        'info'
-      )
+      changes.push({ from, to, insert: insertedText })
+      targetView.dispatch({
+        changes,
+        userEvent: 'input.paste.smart'
+      })
+      targetView.focus()
+      deps.showToast(smartPasteActionLabel(smart.kind), 'info')
       return true
     } catch {
       return false
     }
+  }
+
+  function handlePlainPaste(targetView: EditorView, from: number, to: number, text: string): void {
+    dismissPastePill()
+    if (!deps.isTexFile(deps.getActiveRel()) || targetView.state.readOnly) return
+    const host = deps.pastePillHostEl
+    if (!host) return
+    const smart = detectSmartPaste(text, deps.getPackages?.() ?? [])
+    if (!smart) return
+
+    const pill = document.createElement('div')
+    pill.className = 'lt-paste-pill'
+    pill.setAttribute('role', 'status')
+    pill.setAttribute('aria-live', 'polite')
+
+    const label = document.createElement('span')
+    label.className = 'lt-paste-pill-label'
+    label.textContent = `${uiText('pasteLabel')}:`
+
+    const convertBtn = document.createElement('button')
+    convertBtn.type = 'button'
+    convertBtn.className = 'lt-btn lt-btn-sm lt-primary-btn lt-paste-convert-btn'
+    convertBtn.textContent = smartPasteActionLabel(smart.kind)
+    convertBtn.addEventListener('mousedown', (e) => e.preventDefault())
+    convertBtn.addEventListener('click', () => {
+      if (convertBtn.disabled) return
+      convertBtn.disabled = true
+      void applySmartConversionToRange(targetView, from, to, text, smart).finally(() => {
+        dismissPastePill()
+      })
+    })
+
+    const dismissBtn = document.createElement('button')
+    dismissBtn.type = 'button'
+    dismissBtn.className = 'lt-icon-btn lt-paste-dismiss-btn'
+    dismissBtn.title = uiText('closeLabel')
+    dismissBtn.setAttribute('aria-label', uiText('closeLabel'))
+    dismissBtn.append(createIcon('close'))
+    dismissBtn.addEventListener('mousedown', (e) => e.preventDefault())
+    dismissBtn.addEventListener('click', () => {
+      dismissPastePill()
+      targetView.focus()
+    })
+
+    const scheduleAutoDismiss = () => {
+      if (pastePillTimer !== null) window.clearTimeout(pastePillTimer)
+      pastePillTimer = window.setTimeout(() => {
+        if (activePastePill === pill) dismissPastePill()
+      }, 9000)
+    }
+    const pauseAutoDismiss = () => {
+      if (pastePillTimer !== null) {
+        window.clearTimeout(pastePillTimer)
+        pastePillTimer = null
+      }
+    }
+
+    pill.addEventListener('mouseenter', pauseAutoDismiss)
+    pill.addEventListener('mouseleave', scheduleAutoDismiss)
+    pill.addEventListener('focusin', pauseAutoDismiss)
+    pill.addEventListener('focusout', scheduleAutoDismiss)
+    pill.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        dismissPastePill()
+        targetView.focus()
+      }
+    })
+
+    pill.append(label, convertBtn, dismissBtn)
+    host.append(pill)
+    activePastePill = pill
+    scheduleAutoDismiss()
+  }
+
+  async function convertSelectionWithSmartPaste(
+    targetView: EditorView,
+    from: number,
+    to: number,
+    text: string
+  ): Promise<boolean> {
+    dismissPastePill()
+    return applySmartConversionToRange(targetView, from, to, text)
+  }
+
+  async function handleSmartPasteText(targetView: EditorView, text: string): Promise<boolean> {
+    if (!deps.isTexFile(deps.getActiveRel()) || targetView.state.readOnly) return false
+    const sel = targetView.state.selection.main
+    targetView.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: text },
+      selection: { anchor: sel.from + text.length },
+      userEvent: 'input.paste.smart'
+    })
+    return applySmartConversionToRange(targetView, sel.from, sel.from + text.length, text)
   }
 
   async function insertImageReference(rel: string): Promise<void> {
@@ -777,6 +918,9 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
     refreshCiteEntries() {
       citeModal?.setEntries(deps.getCitations?.() ?? [])
     },
+    handlePlainPaste,
+    dismissPastePill,
+    convertSelectionWithSmartPaste,
     handleSmartPasteText,
     handleDroppedImages,
     insertImageReference,
@@ -784,6 +928,7 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
       citeModal?.refreshLocale()
     },
     destroy() {
+      dismissPastePill()
       citeModal?.destroy()
       citeModal = null
     }

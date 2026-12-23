@@ -254,3 +254,69 @@ test('mousedown observer clears pointerDown and detaches window listeners on poi
     ;(globalThis as { window?: unknown }).window = prevWin
   }
 })
+
+test('context menu offers smart-convert for selected table/URL in .tex files and omits it in .bib files or on BibTeX', () => {
+  setUiLocale('en')
+  const tableDoc = 'Model,Acc\nOurs,95.2\nBase,89.0'
+  const invoked: Array<{ from: number; to: number; text: string }> = []
+
+  const texState = EditorState.create({
+    doc: tableDoc,
+    selection: { anchor: 0, head: tableDoc.length },
+    extensions: [
+      selectionActionsExtension({
+        isTexFile: () => true,
+        onSmartConvertSelection: (_view, from, to, text) => {
+          invoked.push({ from, to, text })
+        }
+      })
+    ]
+  })
+  const texView = { state: texState } as unknown as EditorView
+  const texItems = buildEditorContextMenuItems(texView, 0)
+  const convertItem = texItems.find((i) => !('kind' in i && i.kind === 'separator') && 'id' in i && i.id === 'smart-convert')
+  assert.ok(convertItem && 'onSelect' in convertItem, 'smart-convert item should appear for CSV selection in .tex file')
+  assert.ok('label' in convertItem && convertItem.label.includes('booktabs'))
+  convertItem.onSelect()
+  assert.equal(invoked.length, 1)
+  assert.equal(invoked[0].text, tableDoc)
+
+  // Non-.tex file (e.g. references.bib) must NEVER offer smart-convert
+  const bibState = EditorState.create({
+    doc: tableDoc,
+    selection: { anchor: 0, head: tableDoc.length },
+    extensions: [
+      selectionActionsExtension({
+        isTexFile: () => false,
+        onSmartConvertSelection: () => {
+          throw new Error('must not be offered in .bib')
+        }
+      })
+    ]
+  })
+  const bibItems = buildEditorContextMenuItems({ state: bibState } as unknown as EditorView, 0)
+  assert.equal(
+    bibItems.some((i) => 'id' in i && i.id === 'smart-convert'),
+    false,
+    'smart-convert must not appear in .bib files'
+  )
+
+  // BibTeX text selected inside a .tex file must also NOT offer smart-convert
+  const bibtexDoc = '@article{a2025,\n  title = {A, B},\n  author = {Doe, Jane},\n  year = {2025}\n}'
+  const bibtexInTexState = EditorState.create({
+    doc: bibtexDoc,
+    selection: { anchor: 0, head: bibtexDoc.length },
+    extensions: [
+      selectionActionsExtension({
+        isTexFile: () => true,
+        onSmartConvertSelection: () => {}
+      })
+    ]
+  })
+  const bibtexInTexItems = buildEditorContextMenuItems({ state: bibtexInTexState } as unknown as EditorView, 0)
+  assert.equal(
+    bibtexInTexItems.some((i) => 'id' in i && i.id === 'smart-convert'),
+    false,
+    'BibTeX selection must not trigger smart-convert'
+  )
+})

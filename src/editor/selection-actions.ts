@@ -4,6 +4,7 @@ import { type EditorState, type Extension, Facet, Prec, type SelectionRange, Sta
 import { EditorView, type Tooltip, ViewPlugin, keymap, showTooltip } from '@codemirror/view'
 import { canReadClipboardText, copyTextToClipboard } from '../clipboard'
 import { uiText } from '../i18n/index'
+import { detectSmartPaste, type SmartPasteMatch } from '../latex/paste-transforms'
 import { formatKeys, formatShortcut } from '../shortcuts'
 import { type ContextMenuHandle, type ContextMenuItem, openContextMenu } from '../ui/context-menu'
 import { createIcon } from '../ui/icons'
@@ -11,9 +12,23 @@ import { type JumpTarget, describeJumpTarget, jumpTargetAt } from './jump-target
 import { openComposer } from './review'
 import { resolveTracked, suggesting, trackedField } from './track-changes'
 
+export function smartPasteActionLabel(kind: SmartPasteMatch['kind']): string {
+  switch (kind) {
+    case 'table':
+      return uiText('pasteBooktabsTable')
+    case 'markdown':
+      return uiText('pasteMarkdownToLatex')
+    case 'citation':
+      return `${uiText('citeLookupBtn')} (\\cite{…})`
+    case 'url':
+      return uiText('pasteWrapUrl')
+  }
+}
+
 export interface EditorActionsHost {
   openComposer?: (mode: 'comment' | 'suggestion') => void
   onCite?: () => void
+  onSmartConvertSelection?: (view: EditorView, from: number, to: number, text: string) => void | Promise<void>
   onAskAgent?: () => void
   canJumpToPdf?: () => { ok: boolean; reason?: string }
   syncForward?: (line: number) => void | Promise<void>
@@ -312,6 +327,22 @@ export function buildEditorContextMenuItems(
         host?.onCite?.()
       }
     },
+    ...(() => {
+      if (readOnly || sel.empty || !isTex || !host?.onSmartConvertSelection) return []
+      const selectedText = view.state.sliceDoc(sel.from, sel.to)
+      const smart = detectSmartPaste(selectedText)
+      if (!smart) return []
+      return [
+        {
+          id: 'smart-convert',
+          label: smartPasteActionLabel(smart.kind),
+          onSelect: () => {
+            markExternalAction()
+            void host.onSmartConvertSelection?.(view, sel.from, sel.to, selectedText)
+          }
+        } as ContextMenuItem
+      ]
+    })(),
     {
       id: 'ask-agent',
       label: uiText('askAgent'),

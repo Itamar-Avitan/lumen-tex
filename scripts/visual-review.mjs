@@ -1787,6 +1787,74 @@ with sync_playwright() as p:
     page.wait_for_timeout(100)
     record("push_preflight_commit_and_push_reachable_600px", preflight_dialog_ok, json.dumps(preflight_dialog_detail))
 
+    # 6d) Plain paste by default + opt-in Smart Paste action pill in .tex (and BibTeX never triggers table conversion)
+    paste_ux_detail = page.evaluate("""() => {
+      const content = document.querySelector('.cm-editor .cm-content');
+      if (!content) return { error: 'no_editor' };
+      content.focus();
+      const bibtex = '@article{sample2025,\\n  title = {A, B},\\n  author = {Author, First and Coauthor, Second},\\n  year = {2025}\\n}';
+      const dtBib = new DataTransfer();
+      dtBib.setData('text/plain', bibtex);
+      content.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dtBib, bubbles: true, cancelable: true }));
+      const bibPill = document.querySelector('.lt-paste-pill');
+      return {
+        bibTriggeredPill: Boolean(bibPill)
+      };
+    }""")
+    # Now trigger a real TSV table paste via CodeMirror input.paste event by dispatching a paste event
+    table_paste_detail = page.evaluate("""() => {
+      const content = document.querySelector('.cm-editor .cm-content');
+      if (!content) return { error: 'no_editor' };
+      content.focus();
+      const tsv = 'Method\\tAcc\\nBaseline\\t88.2\\nOurs\\t93.4';
+      const dt = new DataTransfer();
+      dt.setData('text/plain', tsv);
+      content.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      return { dispatched: true };
+    }""")
+    page.wait_for_timeout(180)
+    pill_before_click = page.evaluate("""() => {
+      const pill = document.querySelector('.lt-paste-pill');
+      const btn = pill?.querySelector('.lt-paste-convert-btn');
+      const editorText = document.querySelector('.cm-editor .cm-content')?.textContent || '';
+      const r = pill ? pill.getBoundingClientRect() : null;
+      return {
+        hasPill: Boolean(pill),
+        btnText: btn ? btn.textContent : null,
+        plainPastedFirst: editorText.includes('Baseline') && !editorText.includes('\\\\begin{tabular}'),
+        pillTop: r ? Math.round(r.top) : null,
+        pillBottom: r ? Math.round(r.bottom) : null,
+        viewportHeight: window.innerHeight
+      };
+    }""")
+    shot_paste_pill = os.path.join(out_dir, "harness-paste-pill.png")
+    page.screenshot(path=shot_paste_pill)
+    results["screenshots"].append(shot_paste_pill)
+
+    converted_after_click = False
+    if pill_before_click.get("hasPill"):
+        page.click(".lt-paste-pill .lt-paste-convert-btn")
+        page.wait_for_timeout(200)
+        after_click = page.evaluate("""() => {
+          const pill = document.querySelector('.lt-paste-pill');
+          const editorText = document.querySelector('.cm-editor .cm-content')?.textContent || '';
+          return {
+            pillDismissed: !pill,
+            hasTabular: editorText.includes('\\\\begin{tabular}') || editorText.includes('Baseline & 88.2')
+          };
+        }""")
+        converted_after_click = bool(after_click.get("pillDismissed")) and bool(after_click.get("hasTabular"))
+        pill_before_click["afterClick"] = after_click
+    pill_before_click["bib"] = paste_ux_detail
+    paste_ux_ok = (
+        not paste_ux_detail.get("bibTriggeredPill")
+        and bool(pill_before_click.get("hasPill"))
+        and bool(pill_before_click.get("plainPastedFirst"))
+        and pill_before_click.get("pillBottom", 9999) <= 800
+        and converted_after_click
+    )
+    record("plain_paste_default_and_optin_convert_pill", paste_ux_ok, json.dumps(pill_before_click))
+
     # 7) Zero raw {placeholder} leaks in rendered UI chrome
     placeholder_leaks = page.evaluate("""() => {
       const re = /\\{(?:keys|path|fileCount|filename|ext|severity|location|message|name|count|n|page|total|host|used|limit|unit|state|file|line|pkg|cmd|author|time|m|start|end|label|agent|branch|base|target|id|ahead|behind|minutes|seconds|number|login|ratio|rows|cols)\\}/g;

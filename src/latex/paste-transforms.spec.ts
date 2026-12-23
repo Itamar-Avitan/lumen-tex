@@ -5,6 +5,7 @@ import {
   detectCitationIdentifier,
   detectSmartPaste,
   escapeLatexCell,
+  isBibtexPaste,
   isMarkdownPaste,
   isPlainUrl,
   isTabularPaste,
@@ -231,4 +232,58 @@ test('parseDelimitedTable, isTabularPaste, tabularToLatex, and detectSmartPaste 
     assert.ok(smart.latex.includes('\\begin{tabular}{lrc}'))
     assert.ok(smart.latex.includes('Model\\_A & 92.4\\% & best \\\\'))
   }
+})
+
+test('regression: BibTeX entries, JSON objects, raw LaTeX, and comma prose are never misclassified as CSV tables', () => {
+  const bibtexEntries = [
+    '@article{example2025disentangling,',
+    '  title   = {Disentangling signal and noise in neural',
+    '             responses through generative modeling},',
+    '  author  = {Author, First and Coauthor, Second and',
+    '             Researcher, Third},',
+    '  journal = {Journal of Computational Modeling},',
+    '  volume  = {21},',
+    '  number  = {7},',
+    '  pages   = {e1012092},',
+    '  year    = {2025},',
+    '  doi     = {10.1371/journal.example.1012092}',
+    '}',
+    '',
+    '@article{sample1886regression,',
+    '  title={Regression towards mediocrity in hereditary stature},',
+    '  author={Sample, Alex},',
+    '  journal={Journal of Applied Statistics},',
+    '  volume={15},',
+    '  pages={246--263},',
+    '  year={1886},',
+    '  doi={10.2307/2841583}',
+    '}'
+  ].join('\n')
+
+  assert.equal(isBibtexPaste(bibtexEntries), true)
+  assert.equal(isTabularPaste(bibtexEntries), false)
+  assert.equal(detectSmartPaste(bibtexEntries), null)
+
+  const partialBibFields = [
+    '  title = {A Study of Sparse Solvers},',
+    '  author = {Author, A. and Sample, B.},',
+    '  year = {2025},'
+  ].join('\n')
+  assert.equal(isBibtexPaste(partialBibFields), true)
+  assert.equal(detectSmartPaste(partialBibFields), null)
+
+  const jsonObject = '{\n  "alpha": 1,\n  "beta": 2\n}'
+  assert.equal(isTabularPaste(jsonObject), false)
+  assert.equal(detectSmartPaste(jsonObject), null)
+
+  const rawLatex = '\\begin{itemize}\n  \\item First, second\n  \\item Third, fourth\n\\end{itemize}'
+  assert.equal(isTabularPaste(rawLatex), false)
+  assert.equal(detectSmartPaste(rawLatex), null)
+
+  const proseWithCommas = [
+    'In this section, we evaluate our method across multiple benchmarks.',
+    'Next, we compare the convergence speed against standard baselines.'
+  ].join('\n')
+  assert.equal(isTabularPaste(proseWithCommas), false)
+  assert.equal(detectSmartPaste(proseWithCommas), null)
 })
