@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import * as path from 'node:path'
 import {
   VENUE_LIMITS,
@@ -564,7 +564,8 @@ export async function scanProject(build: {
   const citations: CitationEntry[] = []
   const bibFound: string[] = []
   for (const bib of bibFiles) {
-    const entries = await readBib(bib, read)
+    const overlaid = build.overlays.get(bib) ?? build.virtualOverlays?.get(bib)
+    const entries = await readBibCached(bib, overlaid)
     if (entries) {
       bibFound.push(bib)
       citations.push(...entries)
@@ -771,10 +772,44 @@ export function parseBibText(text: string, file?: string): CitationEntry[] {
   return entries
 }
 
-async function readBib(file: string, read: (f: string) => Promise<string | null>): Promise<CitationEntry[] | null> {
-  const text = await read(file)
-  if (text === null || text === undefined) return null
-  return parseBibText(text, file)
+const MAX_BIB_CACHE_ENTRIES = 64
+const bibDiskCache = new Map<string, { mtimeNs: bigint; size: bigint; entries: CitationEntry[] }>()
+const bibOverlayCache = new Map<string, { text: string; entries: CitationEntry[] }>()
+
+function setLruCache<K, V>(cache: Map<K, V>, key: K, val: V, max = MAX_BIB_CACHE_ENTRIES): void {
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, val)
+  while (cache.size > max) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+}
+
+async function readBibCached(file: string, overlaidText?: string): Promise<CitationEntry[] | null> {
+  if (overlaidText !== undefined) {
+    const cached = bibOverlayCache.get(file)
+    if (cached && cached.text === overlaidText) {
+      setLruCache(bibOverlayCache, file, cached)
+      return cached.entries.map((e) => ({ ...e }))
+    }
+    const entries = parseBibText(overlaidText, file)
+    setLruCache(bibOverlayCache, file, { text: overlaidText, entries })
+    return entries.map((e) => ({ ...e }))
+  }
+
+  const st = await stat(file, { bigint: true }).catch(() => null)
+  if (!st || !st.isFile()) return null
+  const cached = bibDiskCache.get(file)
+  if (cached && cached.mtimeNs === st.mtimeNs && cached.size === st.size) {
+    setLruCache(bibDiskCache, file, cached)
+    return cached.entries.map((e) => ({ ...e }))
+  }
+  const text = await readFile(file, 'utf8').catch(() => null)
+  if (text === null) return null
+  const entries = parseBibText(text, file)
+  setLruCache(bibDiskCache, file, { mtimeNs: st.mtimeNs, size: st.size, entries })
+  return entries.map((e) => ({ ...e }))
 }
 
 export function labelContext(text: string, index: number): string {

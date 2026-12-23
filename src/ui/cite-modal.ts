@@ -613,7 +613,7 @@ export function createCiteModal(options: CiteModalOptions): CiteModalController 
         selectedIndex = (selectedIndex - 1 + filtered.length) % filtered.length
         updateSelectionHighlight()
       }
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault()
       const q = searchInput.value.trim()
       if (options.onResolveIdentifier && looksLikeCitationIdentifier(q) && filtered.length === 0) {

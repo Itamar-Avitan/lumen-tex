@@ -176,8 +176,19 @@ export function forwardOnParsed(data: ParsedSynctex, file: string, line: number,
 
   for (const tag of tags) {
     const tagIdx = index.get(tag)
-    if (!tagIdx) continue
-    for (const recLine of tagIdx.lines) {
+    if (!tagIdx || tagIdx.lines.length === 0) continue
+    const lines = tagIdx.lines
+    let lo = 0
+    let hi = lines.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (lines[mid] < line) lo = mid + 1
+      else hi = mid
+    }
+    const candidates: number[] = []
+    if (lo > 0) candidates.push(lines[lo - 1])
+    if (lo < lines.length) candidates.push(lines[lo])
+    for (const recLine of candidates) {
       const distance = recLine >= line ? recLine - line : (line - recLine) * 1000
       if (best && distance > best.distance) continue
       const pageMap = tagIdx.byLine.get(recLine)!
@@ -306,20 +317,18 @@ export function inverseOnParsed(data: ParsedSynctex | null, page: number, x: num
     return { record, rw, height, dx, dy, isRealBox, isMarginNoise }
   })
 
+  let minInnerRw = Infinity
+  if (!colInfo.hasTwoColumns) {
+    for (const inner of measured) {
+      if (!inner.isMarginNoise && inner.record.kind !== 'k' && inner.dy <= 14 && inner.dx <= 64) {
+        if (inner.rw < minInnerRw) minInnerRw = inner.rw
+      }
+    }
+  }
+
   for (const m of measured) {
     const isWideCandidate = m.isRealBox && m.rw > wideThreshold
-    const hasFinerInner =
-      isWideCandidate &&
-      !colInfo.hasTwoColumns &&
-      measured.some(
-        (inner) =>
-          inner !== m &&
-          !inner.isMarginNoise &&
-          inner.record.kind !== 'k' &&
-          inner.dy <= 14 &&
-          inner.dx <= 64 &&
-          inner.rw < m.rw * 0.65
-      )
+    const hasFinerInner = isWideCandidate && !colInfo.hasTwoColumns && minInnerRw < m.rw * 0.65
     const isWideWrapper = isWideCandidate && (colInfo.hasTwoColumns || hasFinerInner)
     const inX = m.dx <= 4
     const inY = m.dy <= 4

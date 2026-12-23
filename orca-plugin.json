@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "lumen-tex",
   "name": "Lumen TeX",
-  "version": "1.2.7",
+  "version": "1.3.0",
   "description": "Local-first, zero-telemetry LaTeX editor with Visual/Code modes, live PDF, SyncTeX, review comments, and SSH compile.",
   "author": {
     "name": "Itamar Avitan",
@@ -196,6 +196,20 @@
         "description": "pdfLaTeX only. Saves the part before \\begin{document} as a format file and starts each build from it, so packages are not loaded again on every keystroke.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "fastLiveCompile",
+        "title": "Build · Fast direct pass while typing",
+        "description": "Skip latexmk startup overhead on live auto-compiles when auxiliary files already exist, still running BibTeX/Biber or extra passes whenever citations or references change. Explicit Compile always runs full latexmk.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "draftMode",
+        "title": "Build · Fast Draft mode (skip heavy figures)",
+        "description": "Replaces included figures with exact-size placeholder boxes during preview compiles for 2x–5x faster builds on figure-heavy papers. Never overwrites your remote PDF on upload.",
+        "type": "boolean",
+        "default": false
       },
       {
         "key": "outDir",

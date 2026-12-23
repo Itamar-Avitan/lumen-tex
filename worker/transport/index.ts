@@ -77,6 +77,8 @@ export interface CompileDocumentParams {
   ctx: TransportContext
   engine: EngineName
   useLatexmk: boolean
+  fastPass?: boolean
+  draftMode?: boolean
   shellEscape: boolean
   trustProjectLatexmkrc: boolean
   precompilePreamble: boolean
@@ -106,6 +108,7 @@ export interface CompileDocumentResult {
   engine: string
   usedLatexmk: boolean
   usedPreamble: boolean
+  draftMode?: boolean
   durationMs: number
   logTail: string
 }
@@ -173,6 +176,7 @@ export type HelperOp =
   | 'read_out_bbl'
   | 'git_diff_stat'
   | 'git_show_file'
+  | 'git_count_lines_batch'
   | 'git_fetch_commit'
   | 'review_tree_read'
   | 'review_tree_write'
@@ -199,6 +203,11 @@ export interface CompileTransport {
     file: string,
     maxBytes: number
   ): Promise<{ size: number; sha256: string; text: string } | null>
+  readFiles?(
+    workspace: WorkspaceEntry,
+    relPaths: string[],
+    maxBytes?: number
+  ): Promise<Record<string, string | null>>
   statInputs(
     workspace: WorkspaceEntry,
     relPaths: string[]

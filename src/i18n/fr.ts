@@ -783,7 +783,22 @@ export const fr: Translation = {
     collabOverleafTokenPlaceholder: 'Coller le jeton Git Overleaf…',
     collabSaveTokenBtn: 'Enregistrer le jeton',
     scaffoldKeptExistingNote: '{saved} (existants conservés : {files})',
-    scaffoldAllKeptNote: 'Fichiers de structure existants conservés : {files}'
+    scaffoldAllKeptNote: 'Fichiers de structure existants conservés : {files}',
+    backToPrimaryFile: 'Retour à {file}',
+    fileTabsLabel: 'Fichiers ouverts',
+    openFileInTab: 'Ouvrir un fichier dans un onglet…',
+    closeTab: 'Fermer l’onglet',
+    closeOtherTabs: 'Fermer les autres onglets',
+    unsavedTabPrompt: 'Enregistrer les modifications de {file} avant de fermer ?',
+    saveAndClose: 'Enregistrer et fermer',
+    discardChanges: 'Ignorer',
+    noOtherProjectFiles: 'Aucun fichier correspondant',
+    tabAlreadyOpen: 'Ouvert',
+    collabPullMergeCta: 'Pull / Fusionner…',
+    collabOpenSetupCta: 'Ouvrir la configuration…',
+    draftModeToggle: 'Mode brouillon rapide (figures en cadres)',
+    draftModeBadge: 'Brouillon',
+    draftModeBadgeTitle: 'Mode brouillon rapide actif (figures remplacées par des cadres ; envoi du PDF en pause). Cliquer pour désactiver.'
   },
 
   doc: {

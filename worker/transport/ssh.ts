@@ -5,7 +5,7 @@
 import { createHash, type BinaryLike } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import * as path from 'node:path'
-import { gunzipSync } from 'node:zlib'
+import { gunzipSync, inflateSync } from 'node:zlib'
 import type { Issue, ProjectData } from '../../src/protocol'
 import { parseLog } from '../tex/logparse'
 import { findRequirements } from '../tex/requirements'
@@ -25,8 +25,16 @@ import type {
   WorkspaceEntry
 } from './index'
 import {
+  buildPdfChunkIndex,
+  MAX_PDF_INFLATE_BYTES,
+  reconstructPdfDelta,
+  type PdfChunkIndex,
+  type PdfDeltaPayload
+} from './pdf-delta'
+import {
   createSshProcessTracker,
   disposeSshTracker,
+  PersistentSshClient,
   runSshHelper,
   type SshProcessTracker,
   type SshTargetSpec
@@ -51,11 +59,40 @@ export const IDEMPOTENT_HELPER_OPS: ReadonlySet<HelperOp> = new Set<HelperOp>([
   'read_files',
   'stat_binary',
   'read_binary',
+  'read_out_bbl',
   'git_log',
   'git_diff',
   'git_diff_stat',
   'git_show_file',
+  'git_count_lines_batch',
   'collab_probe',
+  'review_tree_read',
+  'agent_suggestions_read'
+])
+
+export const FAST_PERSISTENT_OPS: ReadonlySet<HelperOp> = new Set<HelperOp>([
+  'ping',
+  'probe_tools' as HelperOp,
+  'locate',
+  'list_tex',
+  'read_tex',
+  'stat_inputs',
+  'resolve_root',
+  'choose_engine',
+  'scan_project',
+  'list_files',
+  'read_file',
+  'read_files',
+  'stat_binary',
+  'read_binary',
+  'read_out_bbl',
+  'collab_probe',
+  'git_log',
+  'git_diff_stat',
+  'git_show_file',
+  'git_count_lines_batch',
+  'git_working_changes',
+  'git_ignore_read',
   'review_tree_read',
   'agent_suggestions_read'
 ])
@@ -182,6 +219,9 @@ export class SshTransport implements CompileTransport {
   private disposed = false
   private readonly activeAbortControllers = new Set<AbortController>()
   private readonly processTracker: SshProcessTracker = createSshProcessTracker()
+  private readonly persistentClient: PersistentSshClient = new PersistentSshClient(this.processTracker)
+  private readonly syncedOverlayShas = new Map<string, Map<string, string>>()
+  private readonly lastPdfCache = new Map<string, PdfChunkIndex>()
 
   constructor({
     workspace = null,
@@ -254,21 +294,30 @@ export class SshTransport implements CompileTransport {
     const onParentAbort = () => ac.abort()
     signal?.addEventListener('abort', onParentAbort, { once: true })
     try {
-      const res = await this.runHelperFn<T & { ok?: boolean; error?: string }>(
-        target,
-        helperSrc,
-        { op, ...payload },
-        {
-          signal: ac.signal,
-          timeoutMs,
-          controlDir: this.deps.controlDir,
-          spawnImpl: this.deps.spawnImpl,
-          sshBinary: this.deps.sshBinary,
-          env: this.deps.env,
-          idempotent: IDEMPOTENT_HELPER_OPS.has(op),
-          tracker: this.processTracker
-        }
-      )
+      const usePersistent = !this.deps.runHelper && !this.deps.spawnImpl && FAST_PERSISTENT_OPS.has(op)
+      const helperOpts = {
+        signal: ac.signal,
+        timeoutMs,
+        controlDir: this.deps.controlDir,
+        spawnImpl: this.deps.spawnImpl,
+        sshBinary: this.deps.sshBinary,
+        env: this.deps.env,
+        idempotent: IDEMPOTENT_HELPER_OPS.has(op),
+        tracker: this.processTracker
+      }
+      const res = usePersistent
+        ? await this.persistentClient.exec<T & { ok?: boolean; error?: string }>(
+            target,
+            helperSrc,
+            { op, ...payload },
+            helperOpts
+          )
+        : await this.runHelperFn<T & { ok?: boolean; error?: string }>(
+            target,
+            helperSrc,
+            { op, ...payload },
+            helperOpts
+          )
       if (!res || res.ok === false) {
         throw new Error(res?.error || `Remote helper operation "${op}" failed.`)
       }
@@ -414,19 +463,43 @@ export class SshTransport implements CompileTransport {
     return res.engine || 'pdflatex'
   }
 
-  private encodeOverlays(workspaceRoot: string, overlays: Map<string, string>) {
-    const encoded: Array<{ rel: string; contentB64: string }> = []
-    if (!overlays) return encoded
+  private encodeOverlays(
+    workspaceRoot: string,
+    overlays: Map<string, string>,
+    buildKey?: string,
+    allowCached = false
+  ): {
+    encoded: Array<{ rel: string; contentB64?: string; sha256?: string; cached?: boolean }>
+    nextShas: Map<string, string>
+  } {
+    const encoded: Array<{ rel: string; contentB64?: string; sha256?: string; cached?: boolean }> = []
+    const nextShas = new Map<string, string>()
+    if (!overlays) return { encoded, nextShas }
+    const cachedShas = allowCached && buildKey && !this.deps.runHelper ? this.syncedOverlayShas.get(buildKey) : undefined
     for (const [file, text] of overlays) {
       const cleanFile = posix.normalize(String(file).replace(/\\/g, '/'))
       const rel = posix.relative(workspaceRoot, cleanFile)
       if (!rel || rel.startsWith('..') || posix.isAbsolute(rel)) continue
-      encoded.push({
-        rel,
-        contentB64: Buffer.from(String(text), 'utf8').toString('base64')
-      })
+      const buf = Buffer.from(String(text), 'utf8')
+      const sha256 = sha256Hex(buf)
+      nextShas.set(rel, sha256)
+      if (cachedShas && cachedShas.get(rel) === sha256) {
+        encoded.push({ rel, sha256, cached: true })
+      } else {
+        encoded.push({ rel, contentB64: buf.toString('base64') })
+      }
     }
-    return encoded
+    return { encoded, nextShas }
+  }
+
+  private cachePdfBytes(buildCacheKey: string, bytes: Buffer, sha256: string): void {
+    this.lastPdfCache.delete(buildCacheKey)
+    this.lastPdfCache.set(buildCacheKey, buildPdfChunkIndex(bytes, sha256))
+    while (this.lastPdfCache.size > 8) {
+      const oldest = this.lastPdfCache.keys().next().value
+      if (oldest === undefined) break
+      this.lastPdfCache.delete(oldest)
+    }
   }
 
   private async processCompileResponse(
@@ -435,9 +508,16 @@ export class SshTransport implements CompileTransport {
       ctx,
       engine,
       shellEscape,
-      knownPdfSha256
-    }: { ctx: TransportContext; engine: EngineName; shellEscape: boolean; knownPdfSha256?: string | null }
-  ): Promise<CompileDocumentResult & { remotePaths: RemotePathOpts }> {
+      knownPdfSha256,
+      buildCacheKey
+    }: {
+      ctx: TransportContext
+      engine: EngineName
+      shellEscape: boolean
+      knownPdfSha256?: string | null
+      buildCacheKey?: string
+    }
+  ): Promise<CompileDocumentResult & { remotePaths: RemotePathOpts; deltaMismatch?: boolean }> {
     const mapOpts: RemotePathOpts = {
       rootDir: ctx.rootDir,
       overlayDir: res.overlayDir as string | undefined,
@@ -494,11 +574,36 @@ export class SshTransport implements CompileTransport {
     }
 
     const errorCount = issues.filter((issue) => issue.severity === 'error').length
-    const pdfBytes = res.pdfB64 ? Buffer.from(String(res.pdfB64), 'base64') : null
+    const expectedSha = typeof res.pdfSha256 === 'string' ? res.pdfSha256 : null
+    let pdfBytes: Buffer | null = null
+    let deltaMismatch = false
+    if (res.pdfDelta && typeof res.pdfDelta === 'object' && buildCacheKey) {
+      const cached = this.lastPdfCache.get(buildCacheKey)
+      if (cached) {
+        pdfBytes = reconstructPdfDelta(res.pdfDelta as PdfDeltaPayload, cached.chunks, expectedSha)
+      }
+      if (!pdfBytes) deltaMismatch = true
+    } else if (typeof res.pdfZlibB64 === 'string' && res.pdfZlibB64.length > 0) {
+      try {
+        const inflated = inflateSync(Buffer.from(res.pdfZlibB64, 'base64'), {
+          maxOutputLength: MAX_PDF_INFLATE_BYTES
+        })
+        if (!expectedSha || sha256Hex(inflated) === expectedSha) {
+          pdfBytes = inflated
+        } else {
+          deltaMismatch = true
+        }
+      } catch {
+        deltaMismatch = true
+      }
+    } else if (res.pdfB64) {
+      pdfBytes = Buffer.from(String(res.pdfB64), 'base64')
+    }
     const synctexGzBytes = res.synctexGzB64 ? Buffer.from(String(res.synctexGzB64), 'base64') : null
-    const pdfSha256 =
-      (typeof res.pdfSha256 === 'string' ? res.pdfSha256 : null) ??
-      (pdfBytes ? sha256Hex(pdfBytes) : null)
+    const pdfSha256 = expectedSha ?? (pdfBytes ? sha256Hex(pdfBytes) : null)
+    if (pdfBytes && pdfBytes.length > 0 && pdfSha256 && buildCacheKey) {
+      this.cachePdfBytes(buildCacheKey, pdfBytes, pdfSha256)
+    }
     const pdfUnchanged = Boolean(
       res.pdfUnchanged && knownPdfSha256 && pdfSha256 && pdfSha256 === knownPdfSha256
     )
@@ -525,9 +630,11 @@ export class SshTransport implements CompileTransport {
       engine,
       usedLatexmk: Boolean(res.usedLatexmk),
       usedPreamble: Boolean(res.usedPreamble),
+      draftMode: Boolean(res.draftMode),
       durationMs: (res.durationMs as number) ?? 0,
       logTail: (res.logTail as string) ?? logText.slice(-12 * 1024),
-      remotePaths: mapOpts
+      remotePaths: mapOpts,
+      ...(deltaMismatch ? { deltaMismatch: true } : {})
     }
   }
 
@@ -535,6 +642,8 @@ export class SshTransport implements CompileTransport {
     ctx,
     engine,
     useLatexmk = true,
+    fastPass = false,
+    draftMode = false,
     shellEscape = false,
     trustProjectLatexmkrc = false,
     precompilePreamble = true,
@@ -554,37 +663,86 @@ export class SshTransport implements CompileTransport {
       throw new Error('Main .tex file must reside inside the remote workspace.')
     }
     const mergedOverlays = mergePosixOverlays(overlays, virtualOverlays)
-    const encodedOverlays = this.encodeOverlays(workspaceRoot, mergedOverlays)
-    const payload = {
-      workspaceRoot,
-      mainTexRel,
-      hostKey: hostKey ?? workspace?.hostId ?? 'ssh',
-      engine,
-      extraTexBinDir: this.extraTexBinDir,
-      useLatexmk,
-      shellEscape,
-      trustProjectLatexmkrc,
-      precompilePreamble,
-      forceRebuild,
-      ...(knownPdfSha256 ? { knownPdfSha256 } : {}),
-      outDirRel: outSetting || '',
-      overlays: encodedOverlays
+    const effHostKey = hostKey ?? workspace?.hostId ?? 'ssh'
+    const buildCacheKey = `${effHostKey}\0${workspaceRoot}\0${mainTexRel}`
+    const runCompileExec = async (allowCached: boolean, allowDelta = true) => {
+      const { encoded, nextShas } = this.encodeOverlays(workspaceRoot, mergedOverlays, buildCacheKey, allowCached)
+      const cachedPdf = allowDelta ? this.lastPdfCache.get(buildCacheKey) : undefined
+      const knownPdfChunks =
+        cachedPdf && (!knownPdfSha256 || cachedPdf.sha256 === knownPdfSha256) ? cachedPdf.chunkIds : undefined
+      const payload = {
+        workspaceRoot,
+        mainTexRel,
+        hostKey: effHostKey,
+        engine,
+        extraTexBinDir: this.extraTexBinDir,
+        useLatexmk,
+        ...(fastPass ? { fastPass: true } : {}),
+        ...(draftMode ? { draftMode: true } : {}),
+        shellEscape,
+        trustProjectLatexmkrc,
+        precompilePreamble,
+        forceRebuild,
+        ...(knownPdfSha256 ? { knownPdfSha256 } : {}),
+        ...(knownPdfChunks && knownPdfChunks.length > 0 ? { knownPdfChunks } : {}),
+        outDirRel: outSetting || '',
+        overlays: encoded
+      }
+      const res = await this.execHelper<Record<string, unknown>>('compile', payload, {
+        signal,
+        timeoutMs: 240_000,
+        workspace: ctx.workspace
+      })
+      return { payload, res, nextShas }
     }
 
-    const res = await this.execHelper<Record<string, unknown>>('compile', payload, {
-      signal,
-      timeoutMs: 240_000,
-      workspace: ctx.workspace
+    let compileAttempt: {
+      payload: Record<string, unknown>
+      res: Record<string, unknown>
+      nextShas: Map<string, string>
+    }
+    try {
+      compileAttempt = await runCompileExec(true, true)
+    } catch (err) {
+      if (err instanceof Error && /overlay_cache_miss/.test(err.message)) {
+        this.syncedOverlayShas.delete(buildCacheKey)
+        compileAttempt = await runCompileExec(false, true)
+      } else {
+        throw err
+      }
+    }
+    this.syncedOverlayShas.set(buildCacheKey, compileAttempt.nextShas)
+    let { payload, res } = compileAttempt
+    let processed = await this.processCompileResponse(res, {
+      ctx,
+      engine,
+      shellEscape,
+      knownPdfSha256,
+      buildCacheKey
     })
-    const processed = await this.processCompileResponse(res, { ctx, engine, shellEscape, knownPdfSha256 })
+    if (processed.deltaMismatch) {
+      this.lastPdfCache.delete(buildCacheKey)
+      const fallbackAttempt = await runCompileExec(true, false)
+      payload = fallbackAttempt.payload
+      res = fallbackAttempt.res
+      processed = await this.processCompileResponse(res, {
+        ctx,
+        engine,
+        shellEscape,
+        knownPdfSha256,
+        buildCacheKey
+      })
+    }
 
     if (precompilePreamble && res.usedPreamble && res.preambleFresh && !res.preambleFallbackEvaluated) {
       const errors = processed.issues.filter((issue) => issue.severity === 'error').length
       if (errors > 0) {
+        const { encoded: fullOverlays } = this.encodeOverlays(workspaceRoot, mergedOverlays, buildCacheKey, false)
         const plainRes = await this.execHelper<Record<string, unknown>>(
           'compile',
           {
             ...payload,
+            overlays: fullOverlays,
             disablePreamble: true,
             ...(res.pdfBaseline && typeof res.pdfBaseline === 'object' ? { pdfBaseline: res.pdfBaseline } : {})
           },
@@ -594,7 +752,8 @@ export class SshTransport implements CompileTransport {
           ctx,
           engine,
           shellEscape,
-          knownPdfSha256
+          knownPdfSha256,
+          buildCacheKey
         })
         const plainErrors = plainProcessed.issues.filter((issue) => issue.severity === 'error').length
         if (plainErrors < errors) {
@@ -645,19 +804,35 @@ export class SshTransport implements CompileTransport {
     const workspaceRoot = workspace ? this.workspaceRoot(workspace) : build.rootDir
     const mainTexRel = posix.relative(workspaceRoot, posix.normalize(build.root))
     const mergedOverlays = mergePosixOverlays(build.overlays, build.virtualOverlays)
-    const encodedOverlays = this.encodeOverlays(workspaceRoot, mergedOverlays)
-    const res = await this.execHelper<{ project: ProjectData }>(
-      'scan_project',
-      {
-        workspaceRoot,
-        mainTexRel,
-        hostKey: workspace?.hostId ?? 'ssh',
-        outDirRel: build.outSetting || '',
-        overlays: encodedOverlays
-      },
-      { workspace }
-    )
-    return res.project
+    const effHostKey = workspace?.hostId ?? 'ssh'
+    const buildCacheKey = `${effHostKey}\0${workspaceRoot}\0${mainTexRel}`
+
+    const runScan = async (allowCached: boolean) => {
+      const { encoded } = this.encodeOverlays(workspaceRoot, mergedOverlays, buildCacheKey, allowCached)
+      return this.execHelper<{ project: ProjectData }>(
+        'scan_project',
+        {
+          workspaceRoot,
+          mainTexRel,
+          hostKey: effHostKey,
+          outDirRel: build.outSetting || '',
+          overlays: encoded
+        },
+        { workspace }
+      )
+    }
+
+    try {
+      const res = await runScan(true)
+      return res.project
+    } catch (err) {
+      if (err instanceof Error && /overlay_cache_miss/.test(err.message)) {
+        this.syncedOverlayShas.delete(buildCacheKey)
+        const res = await runScan(false)
+        return res.project
+      }
+      throw err
+    }
   }
 
   private loadSynctexFromBuild(build: SshBuildSynctexState): ParsedSynctex | null {

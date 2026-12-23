@@ -2099,3 +2099,196 @@ test('Cycle 2 fixes: precompilePreamble=true resolves ../shared overlays and Syn
     assert.ok(rOvBroken.issues.some((i) => i.severity === 'error' && /Undefined control sequence/i.test(i.message)))
   }
 })
+
+test('R2 L3: unsaved -> content-identical save skips latexmk -g, while reverting overlay to older disk mtime invalidates and reflects disk', async () => {
+  const l3Bin = path.join(tmp, 'l3-bin')
+  const l3Proj = path.join(tmp, 'l3-proj')
+  const l3Out = path.join(tmp, 'l3-out')
+  const l3Ov = path.join(tmp, 'l3-ov')
+  await fs.mkdir(l3Bin, { recursive: true })
+  await fs.mkdir(l3Proj, { recursive: true })
+  await fs.mkdir(l3Out, { recursive: true })
+
+  const mainPath = path.join(l3Proj, 'main.tex')
+  const ch1Path = path.join(l3Proj, 'ch1.tex')
+  await fs.writeFile(mainPath, '\\documentclass{article}\\begin{document}\\input{ch1}\\end{document}\n')
+  await fs.writeFile(ch1Path, 'DISK_ORIG\n')
+  const olderDate = new Date(1_700_000_050_000)
+  await fs.utimes(ch1Path, olderDate, olderDate)
+
+  const fakePdf = path.join(l3Bin, 'pdflatex')
+  await fs.writeFile(fakePdf, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+
+  const argsLog = path.join(tmp, 'l3-lmk-args.log')
+  const fakeLmk = path.join(l3Bin, 'latexmk')
+  await fs.writeFile(
+    fakeLmk,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> ${JSON.stringify(argsLog)}`,
+      'out="."',
+      'for a in "$@"; do case "$a" in -outdir=*) out="${a#-outdir=}" ;; esac; done',
+      'printf "%%PDF-1.4\\n%s\\n" "$(cat ch1.tex)" > "${out}/main.pdf"',
+      'echo "Output written on main.pdf." > "${out}/main.log"',
+      `printf 'PWD %s\\nINPUT %s/ch1.tex\\n' "$PWD" "$PWD" > "\${out}/main.fls"`,
+      `printf '# Fdb version 4\\n["pdflatex"] 1700000100 "main.tex" "%s/main.pdf" "main" 1700000100 0\\n  "%s/ch1.tex" 1700000100 10 000 ""\\n' "$out" "$PWD" > "\${out}/main.fdb_latexmk"`,
+      'exit 0'
+    ].join('\n'),
+    { mode: 0o755 }
+  )
+
+  const lt = new LocalTransport({
+    toolInfo: {
+      tools: { pdflatex: fakePdf, latexmk: fakeLmk },
+      tex: { kind: 'system', bin: l3Bin },
+      dirs: [l3Bin]
+    }
+  })
+  const ctx = {
+    workspace: null,
+    root: mainPath,
+    rootDir: l3Proj,
+    projectDir: l3Proj,
+    outDir: l3Out,
+    overlayDir: l3Ov
+  }
+
+  // 1. Initial disk compile
+  const r0 = await lt.compileDocument({
+    ctx,
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map(),
+    outSetting: ''
+  })
+  assert.equal(r0.ok, true)
+  assert.match(r0.pdfBytes?.toString('utf8') ?? '', /DISK_ORIG/)
+
+  // 2. Unsaved edit -> compile -> content-identical save -> MUST NOT pass -g and MUST normalize .fdb_latexmk/.fls!
+  const editedContent = 'UNSAVED_SAVED_SAME\n'
+  const r1 = await lt.compileDocument({
+    ctx,
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map([[ch1Path, editedContent]]),
+    outSetting: ''
+  })
+  assert.equal(r1.ok, true)
+  assert.match(r1.pdfBytes?.toString('utf8') ?? '', /UNSAVED_SAVED_SAME/)
+
+  // Save exact same bytes to disk and clear overlays
+  await fs.writeFile(ch1Path, editedContent)
+  const r2 = await lt.compileDocument({
+    ctx,
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map(),
+    outSetting: ''
+  })
+  assert.equal(r2.ok, true)
+  const linesAfterSave = (await fs.readFile(argsLog, 'utf8')).trim().split('\n')
+  const saveArgs = linesAfterSave[linesAfterSave.length - 1]
+  assert.equal(saveArgs.includes(' -g '), false, `Content-identical save must NOT pass -g: ${saveArgs}`)
+
+  // 3. Unsaved edit at newer mtime -> revert/discard overlay back to older disk mtime -> MUST trigger -g and reflect reverted content!
+  await fs.utimes(ch1Path, olderDate, olderDate)
+  await fs.writeFile(ch1Path, 'DISK_OLDER_REVERT_TARGET\n')
+  await fs.utimes(ch1Path, olderDate, olderDate)
+
+  const r3 = await lt.compileDocument({
+    ctx,
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map([[ch1Path, 'TEMP_UNSAVED_TO_DISCARD\n']]),
+    outSetting: ''
+  })
+  assert.equal(r3.ok, true)
+  assert.match(r3.pdfBytes?.toString('utf8') ?? '', /TEMP_UNSAVED_TO_DISCARD/)
+
+  // Discard overlay: disk file still has older mtime (t=1700000050) and DISK_OLDER_REVERT_TARGET
+  const r4 = await lt.compileDocument({
+    ctx,
+    engine: 'pdflatex',
+    useLatexmk: true,
+    shellEscape: false,
+    trustProjectLatexmkrc: false,
+    precompilePreamble: false,
+    overlays: new Map(),
+    outSetting: ''
+  })
+  assert.equal(r4.ok, true)
+  assert.match(r4.pdfBytes?.toString('utf8') ?? '', /DISK_OLDER_REVERT_TARGET/)
+  const linesAfterRevert = (await fs.readFile(argsLog, 'utf8')).trim().split('\n')
+  const revertArgs = linesAfterRevert[linesAfterRevert.length - 1]
+  assert.equal(revertArgs.includes(' -g '), true, `Overlay revert to older disk mtime must pass -g: ${revertArgs}`)
+
+  // 4. Also verify real latexmk (when installed) skips re-running pdflatex on unsaved -> content-identical save and reflects revert
+  const realTools = await detectTools()
+  if (realTools.tools.pdflatex && realTools.tools.latexmk) {
+    const rtProj = path.join(tmp, 'l3-real-proj')
+    const rtOut = path.join(tmp, 'l3-real-out')
+    const rtOv = path.join(tmp, 'l3-real-ov')
+    await fs.mkdir(rtProj, { recursive: true })
+    await fs.writeFile(path.join(rtProj, 'main.tex'), '\\documentclass{article}\\begin{document}\\input{ch1}\\end{document}\n')
+    const rtCh1 = path.join(rtProj, 'ch1.tex')
+    await fs.writeFile(rtCh1, 'REAL DISK V1\n')
+    await fs.utimes(rtCh1, olderDate, olderDate)
+
+    const rtLt = new LocalTransport({ toolInfo: realTools })
+    const rtCtx = { workspace: null, root: path.join(rtProj, 'main.tex'), rootDir: rtProj, projectDir: rtProj, outDir: rtOut, overlayDir: rtOv }
+
+    const rr1 = await rtLt.compileDocument({
+      ctx: rtCtx,
+      engine: 'pdflatex',
+      useLatexmk: true,
+      shellEscape: false,
+      trustProjectLatexmkrc: false,
+      precompilePreamble: false,
+      overlays: new Map([[rtCh1, 'REAL UNSAVED V2\n']]),
+      outSetting: ''
+    })
+    assert.equal(rr1.ok, true)
+
+    await fs.writeFile(rtCh1, 'REAL UNSAVED V2\n')
+    const rr2 = await rtLt.compileDocument({
+      ctx: rtCtx,
+      engine: 'pdflatex',
+      useLatexmk: true,
+      shellEscape: false,
+      trustProjectLatexmkrc: false,
+      precompilePreamble: false,
+      overlays: new Map(),
+      outSetting: ''
+    })
+    assert.equal(rr2.ok, true)
+    assert.equal(rr2.pdfUnchanged, true, 'Real latexmk content-identical save must reuse up-to-date PDF without -g')
+
+    // Now revert disk to older mtime and ensure PDF updates!
+    await fs.writeFile(rtCh1, 'REAL REVERTED V3\n')
+    await fs.utimes(rtCh1, olderDate, olderDate)
+    const rr3 = await rtLt.compileDocument({
+      ctx: rtCtx,
+      engine: 'pdflatex',
+      useLatexmk: true,
+      shellEscape: false,
+      trustProjectLatexmkrc: false,
+      precompilePreamble: false,
+      overlays: new Map(),
+      outSetting: ''
+    })
+    assert.equal(rr3.ok, true)
+    assert.equal(rr3.pdfUnchanged, false)
+  }
+})

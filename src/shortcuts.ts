@@ -411,7 +411,7 @@ export function matchesShortcut(
   target: ShortcutDef | string,
   platform?: boolean | string
 ): boolean {
-  const binding = typeof target === 'string' ? target : target.binding
+  const binding = typeof target === 'string' ? (BY_ID.get(target as ShortcutId)?.binding ?? target) : target.binding
   if (!binding) return false
   const isMac = resolveIsMac(platform)
   const parsed = parseBinding(binding)

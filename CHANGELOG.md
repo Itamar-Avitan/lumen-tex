@@ -2,6 +2,24 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.3.0] - 2026-12-23
+
+### Added
+- **In-House Multi-File Tabs (`src/ui/file-tabs.ts`, `src/controllers/file-session.ts`, `src/main.ts`)**: Open multiple `.tex`, `.bib`, `.sty`, and `.cls` files simultaneously inside the Lumen TeX editor strip with a pinned primary tab, closable secondary tabs, automatic parent-folder disambiguation on colliding basenames, dirty-state dot indicators, a Save & Close / Discard prompt for unsaved tabs, right-click menu (`Close tab`, `Close other tabs`, `Open in Orca tab`), `+` quick-open file picker, wheel horizontal scroll, ARIA `tablist` keyboard navigation, and per-project persistence (`openTabs`).
+- **Fast Live Auto-Compile (`fastLiveCompile`, default `true`) (`worker/tex/compile.ts`, `worker/transport/remote-helper.py`, `worker/main.ts`)**: Warm live edit auto-compiles bypass `latexmk` Perl startup when `.aux` already exists and no `.bib`/`.sty`/`.cls` file changed — invoking the TeX engine directly with the cached `.fmt` preamble while still checking `computeBibFingerprint` and `needsRerun` (**2.22x faster**, `436.8 ms -> 196.9 ms` p50 on real TeX Live). Explicit Compile (`⌘↵`), cold builds, and bibliography/style edits continue running full `latexmk`.
+- **Optional Fast Draft Mode (`draftMode`, default `false`) (`worker/transport/pdf-delta.ts`, `src/ui/toolbar.ts`, `src/controllers/commands.ts`, `src/main.ts`)**: Toggleable from the overflow (`⋯`) menu, Command Palette, or Orca Settings; injects `\PassOptionsToPackage{draft}{graphicx}` directly before `\documentclass` on the exact same line (zero line-number shift for SyncTeX and diagnostics) with an isolated `.fmt` preamble cache, clickable amber **Draft** badge in the toolbar, and strict `uploadPdf` gating so draft PDFs never overwrite the remote repository PDF.
+- **Object-Aligned SSH PDF Delta Transfer (`worker/transport/pdf-delta.ts`, `worker/transport/ssh.ts`, `worker/transport/remote-helper.py`)**: Splits compiled PDFs along `endobj` boundaries (sub-chunking large figure objects relative to object start so figures of any size stay shift-invariant across text edits), sends zlib-compressed misses plus chunk ID recipes over SSH (**99.92%** wire reduction on a 2 MB multi-figure PDF in `20.3 ms`), verifies full SHA-256 end-to-end, and falls back to full PDF transfer automatically on any cache miss or mismatch.
+- **Persistent SSH Multiplexed Helper & Performance Suite (`worker/transport/ssh-connection.ts`, `worker/tex/project.ts`, `worker/tex/synctex.ts`, `worker/collab/backend.ts`, `scripts/bench-perf.mjs`, `docs/PERFORMANCE.md`)**:
+  - Persistent stdio loop over established OpenSSH `ControlMaster` connections for fast bounded metadata/read/git ops (**260x–320x faster** repeated remote `stat_inputs` / file reads, plus batched `read_files` and `git_count_lines_batch`).
+  - LRU `.bib` parse cache (**18.3x faster** large multi-file project scans, `152.9 ms -> 8.3 ms` p50).
+  - Binary-search SyncTeX forward lookup (**2.39x faster**, `-80.5%` p95).
+  - `LocalCollabBackend.probe()` consolidated via `git status --porcelain=v2 --branch -z` (**1.89x faster**).
+  - `PreparedMath` caching across edits + debounced word stats & document sync (**-19.1%** end-to-end Visual-mode typing latency), coalesced PDF pinch-zoom preview, 4-way pipelined large-text/PDF RPC transfer, and `latexmk -g` avoidance on content-identical saves.
+
+### Fixed
+- **3-Pane LaTeX ↔ Review Notes ↔ PDF Sizing & Line Wrapping (`src/ui/review-rail.ts`, `src/controllers/layout.ts`, `editor/editor.css`)**: Lowered the narrow-collapse threshold (`640px -> 490px`) and minimum editor reserve (`420px -> 300px`), auto-clamped inline Review Rail width smoothly without snapping shut mid-drag, added an always-visible expand button in narrow strip mode (with Escape collapse), and fixed `.lt-editor-host .cm-editor` flex containment + Visual-mode `.cm-content` / `.cm-rt-math-block` width rules so Review Notes stay visible, resizable, and completely overlap-free right beside both LaTeX and PDF.
+- **UI/UX Hardening Across Panels, Shortcuts, Focus Mode, & Git Sync (`src/main.ts`, `src/controllers/commands.ts`, `src/ui/review-drawer.ts`, `src/ui/collab-badge.ts`, `src/ui/ask-agent.ts`, `src/ui/cite-modal.ts`, `src/ui/portal.ts`)**: Enforced Diagnostics/Review drawer mutual exclusion at full height, suppressed global editor shortcuts behind open modals, wired Focus Mode live word counts & Escape exit, added keyboard resize + `blur` drag recovery on split/rail resizers, guarded rapid double-clicks on Git/Overleaf actions with inline Pull/Merge recovery & expired-preflight refresh, auto-dismissed competing floating popups, synced clean buffers on window focus/visibility, and disabled empty Ask-Agent submits.
+
 ## [1.2.7] - 2026-12-23
 
 ### Fixed

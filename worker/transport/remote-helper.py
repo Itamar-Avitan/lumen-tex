@@ -25,7 +25,113 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from urllib.parse import urlparse
+
+_DRAFT_GRAPHICX_SNIPPET = "\\PassOptionsToPackage{draft}{graphicx}"
+_DOCCLASS_RE = re.compile(r"\\documentclass\b")
+
+
+def _inject_draft_graphicx(text):
+    if not text or _DRAFT_GRAPHICX_SNIPPET in text:
+        return text
+    parts = re.split(r"(\r\n|\n|\r)", text)
+    for i in range(0, len(parts), 2):
+        line = parts[i]
+        comment_idx = -1
+        j = 0
+        while j < len(line):
+            if line[j] == "\\":
+                j += 2
+                continue
+            if line[j] == "%":
+                comment_idx = j
+                break
+            j += 1
+        code_part = line[:comment_idx] if comment_idx >= 0 else line
+        m = _DOCCLASS_RE.search(code_part)
+        if m:
+            parts[i] = line[: m.start()] + _DRAFT_GRAPHICX_SNIPPET + line[m.start() :]
+            return "".join(parts)
+    return text
+
+
+def _chunk_pdf_bytes(buf):
+    min_chunk = 4096
+    max_chunk = 65536
+    n = len(buf)
+    pos = 0
+    pending_start = -1
+    pending_end = -1
+    out = []
+
+    def _flush_pending():
+        nonlocal pending_start, pending_end
+        if pending_start >= 0 and pending_end > pending_start:
+            sl = buf[pending_start:pending_end]
+            out.append((hashlib.sha256(sl).hexdigest()[:12], sl))
+        pending_start = -1
+        pending_end = -1
+
+    while pos < n:
+        lf_idx = buf.find(b"endobj\n", pos)
+        crlf_idx = buf.find(b"endobj\r\n", pos)
+        seg_end = n
+        if lf_idx >= 0:
+            seg_end = lf_idx + 7
+        if crlf_idx >= 0:
+            cand = crlf_idx + 8
+            if cand < seg_end:
+                seg_end = cand
+        seg_len = seg_end - pos
+
+        if seg_len >= min_chunk:
+            _flush_pending()
+            off = pos
+            while off < seg_end:
+                next_off = min(seg_end, off + max_chunk)
+                sl = buf[off:next_off]
+                out.append((hashlib.sha256(sl).hexdigest()[:12], sl))
+                off = next_off
+        else:
+            if pending_start < 0:
+                pending_start = pos
+            pending_end = seg_end
+            if pending_end - pending_start >= min_chunk:
+                _flush_pending()
+        pos = seg_end
+
+    _flush_pending()
+    return out
+
+
+def _encode_pdf_delta(pdf_raw, known_ids):
+    if len(pdf_raw) < 16384 or not known_ids:
+        return None
+    known_set = set(known_ids)
+    chunks = _chunk_pdf_bytes(pdf_raw)
+    recipe = []
+    misses = []
+    miss_offset = 0
+    hits = 0
+    for cid, cbytes in chunks:
+        if cid in known_set:
+            recipe.append(cid)
+            hits += 1
+        else:
+            misses.append(cbytes)
+            recipe.append([miss_offset, len(cbytes)])
+            miss_offset += len(cbytes)
+    if hits == 0:
+        return None
+    miss_buf = b"".join(misses)
+    miss_zlib = zlib.compress(miss_buf, 6)
+    if len(miss_zlib) + len(recipe) * 16 >= len(pdf_raw) * 0.85:
+        return None
+    return {
+        "recipe": recipe,
+        "missZlibB64": base64.b64encode(miss_zlib).decode("ascii"),
+    }
 
 MAX_SCAN_DEPTH = 6
 MAX_SCAN_ENTRIES = 20000
@@ -1314,7 +1420,16 @@ def build_work_dir(work_dir, main_dir, overlay_dir, staged_rels, ensure_real_dir
                     ov_file = os.path.join(overlay_dir, entry_rel)
                     if os.path.islink(dst) or os.path.isdir(dst):
                         _remove_entry(dst)
-                    shutil.copy2(ov_file, dst)
+                    copied = False
+                    if os.path.isfile(dst):
+                        try:
+                            with open(ov_file, "rb") as f1, open(dst, "rb") as f2:
+                                if f1.read() == f2.read():
+                                    copied = True
+                        except OSError:
+                            pass
+                    if not copied:
+                        shutil.copyfile(ov_file, dst)
                 else:
                     if os.path.islink(dst) and os.readlink(dst) == src:
                         continue
@@ -1340,7 +1455,16 @@ def build_work_dir(work_dir, main_dir, overlay_dir, staged_rels, ensure_real_dir
                     ov_file = os.path.join(overlay_dir, ov_rel)
                     if os.path.islink(dst) or os.path.isdir(dst):
                         _remove_entry(dst)
-                    shutil.copy2(ov_file, dst)
+                    copied = False
+                    if os.path.isfile(dst):
+                        try:
+                            with open(ov_file, "rb") as f1, open(dst, "rb") as f2:
+                                if f1.read() == f2.read():
+                                    copied = True
+                        except OSError:
+                            pass
+                    if not copied:
+                        shutil.copyfile(ov_file, dst)
 
         # Prune stale entries in dst_dir
         for existing in os.listdir(dst_dir):
@@ -1975,19 +2099,60 @@ def _op_compile_locked(
 
     main_overlaid = False
     staged = {}
+    staged_hashes = {}
     overlays = req.get("overlays") or []
+    real_ov_dir = os.path.realpath(overlay_dir) if os.path.isdir(overlay_dir) else None
     for ov in overlays:
         ov_rel = ov.get("rel")
         ov_target = resolve_contained(real_ws, ov_rel, allow_empty=False, allow_missing=True)
-        content_b64 = ov.get("contentB64") or ""
-        content_bytes = base64.b64decode(content_b64)
         rel_to_stage = os.path.relpath(ov_target, stage_base_dir)
         if rel_to_stage.startswith("..") or os.path.isabs(rel_to_stage):
             continue
         norm_rel = posixpath.normpath(rel_to_stage.replace(os.sep, "/"))
+        if ov.get("cached") and isinstance(ov.get("sha256"), str) and not ov.get("contentB64"):
+            cached_path = os.path.join(overlay_dir, norm_rel)
+            if (
+                not real_ov_dir
+                or os.path.islink(cached_path)
+                or not os.path.isfile(cached_path)
+                or not is_contained_dir_entry(real_ov_dir, cached_path)
+            ):
+                return {"ok": False, "error": "overlay_cache_miss"}
+            try:
+                with open(cached_path, "rb") as f:
+                    content_bytes = f.read()
+            except OSError:
+                return {"ok": False, "error": "overlay_cache_miss"}
+            if hashlib.sha256(content_bytes).hexdigest() != ov["sha256"]:
+                return {"ok": False, "error": "overlay_cache_miss"}
+        else:
+            content_b64 = ov.get("contentB64") or ""
+            content_bytes = base64.b64decode(content_b64)
         staged[norm_rel] = content_bytes
+        staged_hashes[norm_rel] = hashlib.sha256(content_bytes).hexdigest()
         if norm_rel == main_rel_stage:
             main_overlaid = True
+
+    draft_mode = bool(req.get("draftMode", False))
+    if draft_mode:
+        base_main_bytes = staged.get(main_rel_stage)
+        if base_main_bytes is None:
+            try:
+                with open(main_path, "rb") as f:
+                    base_main_bytes = f.read()
+            except OSError:
+                base_main_bytes = None
+        if base_main_bytes is not None:
+            try:
+                main_str = base_main_bytes.decode("utf-8", errors="replace")
+                drafted_str = _inject_draft_graphicx(main_str)
+                if drafted_str != main_str:
+                    drafted_bytes = drafted_str.encode("utf-8")
+                    staged[main_rel_stage] = drafted_bytes
+                    staged_hashes[main_rel_stage] = hashlib.sha256(drafted_bytes).hexdigest()
+                    main_overlaid = True
+            except Exception:
+                pass
 
     _sync_overlay_dir(overlay_dir, staged)
 
@@ -2021,12 +2186,19 @@ def _op_compile_locked(
     if engine not in ("pdflatex", "xelatex", "lualatex"):
         engine = "pdflatex"
     use_latexmk = bool(req.get("useLatexmk", True))
+    fast_pass = bool(req.get("fastPass", False))
     shell_escape = bool(req.get("shellEscape", False))
     trust_rc = bool(req.get("trustProjectLatexmkrc", False))
     precompile = bool(req.get("precompilePreamble", True))
     disable_preamble = bool(req.get("disablePreamble", False))
     force_rebuild_req = bool(req.get("forceRebuild", False))
     known_pdf_sha = req.get("knownPdfSha256")
+    raw_known_chunks = req.get("knownPdfChunks")
+    known_pdf_chunks = (
+        [c for c in raw_known_chunks[:4096] if isinstance(c, str) and len(c) == 12]
+        if isinstance(raw_known_chunks, list)
+        else []
+    )
 
     env = dict(os.environ)
     env["PATH"] = os.pathsep.join(search_path + ([env.get("PATH", "")] if env.get("PATH") else []))
@@ -2099,9 +2271,114 @@ def _op_compile_locked(
 
     engine_cmd = tools.get(engine)
     missing_engine = None if engine_cmd else engine
-    used_latexmk = bool(use_latexmk and tools.get("latexmk"))
+    aux_exists_for_fast = os.path.isfile(os.path.join(out_dir, f"{main_base}.aux"))
+    use_fast_direct = bool(fast_pass and not force_rebuild_req and not trust_rc and aux_exists_for_fast)
+    used_latexmk = bool(use_latexmk and tools.get("latexmk") and not use_fast_direct)
     safe_main_file = _safe_tex_input_arg(main_file)
     base_hash = hashlib.sha256(main_base.encode("utf-8")).hexdigest()[:12]
+
+    def _hash_stage_disk(rel_p):
+        cand = os.path.normpath(os.path.join(stage_base_dir, rel_p))
+        if not inside_dir(cand, os.path.normpath(stage_base_dir)) or not os.path.isfile(cand):
+            return None
+        try:
+            with open(cand, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return None
+
+    def _rewrite_prefix_py(raw_p, replacements, real_out_prefix):
+        norm = os.path.normpath(raw_p)
+        if inside_dir(norm, real_out_prefix):
+            return raw_p
+        for from_p, to_p in replacements:
+            if norm == from_p:
+                return to_p
+            if norm.startswith(from_p + os.sep):
+                return os.path.join(to_p, norm[len(from_p) + 1 :])
+        return raw_p
+
+    def _normalize_latexmk_state(prev_meta):
+        if not prev_meta:
+            return
+        prev_cwd = prev_meta.get("cwdDir")
+        if not prev_cwd or prev_cwd == cwd_dir:
+            return
+        real_out_prefix = os.path.normpath(out_dir)
+        fallback_stage = prev_meta.get("stageBaseDir") or stage_base_dir
+        raw_pairs = [
+            (prev_meta.get("workDir"), work_dir or fallback_stage),
+            (prev_meta.get("overlayDir"), effective_overlay_dir or fallback_stage),
+            (prev_cwd, cwd_dir),
+        ]
+        seen_from = set()
+        replacements = []
+        for rf, rt in raw_pairs:
+            if not rf or not rt:
+                continue
+            fp = os.path.normpath(rf)
+            tp = os.path.normpath(rt)
+            if fp == tp or fp in seen_from:
+                continue
+            seen_from.add(fp)
+            replacements.append((fp, tp))
+        if not replacements:
+            return
+        replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+        fdb_path = os.path.join(out_dir, f"{main_base}.fdb_latexmk")
+        if os.path.isfile(fdb_path):
+            try:
+                with open(fdb_path, "r", encoding="utf-8", errors="replace") as f:
+                    fdb_text = f.read()
+                changed = False
+                out_lines = []
+                for ln in fdb_text.splitlines():
+                    if '"' in ln:
+                        def _sub(m):
+                            nonlocal changed
+                            q = m.group(1)
+                            if not os.path.isabs(q):
+                                return m.group(0)
+                            nxt = _rewrite_prefix_py(q, replacements, real_out_prefix)
+                            if nxt != q:
+                                changed = True
+                                return f'"{nxt}"'
+                            return m.group(0)
+                        ln = re.sub(r'"([^"]+)"', _sub, ln)
+                    out_lines.append(ln)
+                if changed:
+                    with open(fdb_path, "w", encoding="utf-8") as f:
+                        f.write("\n".join(out_lines) + ("\n" if fdb_text.endswith("\n") else ""))
+            except OSError:
+                pass
+
+        if os.path.isfile(fls_path):
+            try:
+                with open(fls_path, "r", encoding="utf-8", errors="replace") as f:
+                    fls_text = f.read()
+                changed = False
+                out_lines = []
+                for ln in fls_text.splitlines():
+                    if ln.startswith("PWD "):
+                        nxt = _rewrite_prefix_py(ln[4:], replacements, real_out_prefix)
+                        if nxt != ln[4:]:
+                            changed = True
+                            ln = f"PWD {nxt}"
+                    elif ln.startswith("INPUT ") or ln.startswith("OUTPUT "):
+                        sp = ln.find(" ")
+                        raw = ln[sp + 1 :]
+                        if os.path.isabs(raw):
+                            nxt = _rewrite_prefix_py(raw, replacements, real_out_prefix)
+                            if nxt != raw:
+                                changed = True
+                                ln = f"{ln[: sp + 1]}{nxt}"
+                    out_lines.append(ln)
+                if changed:
+                    with open(fls_path, "w", encoding="utf-8") as f:
+                        f.write("\n".join(out_lines) + ("\n" if fls_text.endswith("\n") else ""))
+            except OSError:
+                pass
 
     def _run_compile_attempt(active_fmt):
         steps = []
@@ -2122,21 +2399,38 @@ def _op_compile_locked(
                         "latexmk": tools.get("latexmk"),
                         "shellEscape": shell_escape,
                         "trustRc": trust_rc,
+                        "draftMode": draft_mode,
                         "rc": rc,
                         "formatName": active_fmt["name"] if active_fmt else None,
-                        "cwdDir": cwd_dir,
-                        "overlayFiles": sorted(staged.keys()),
                     },
                     sort_keys=True,
                 ).encode("utf-8")
             ).hexdigest()
-            prev_meta_key = None
+            prev_meta = None
             try:
                 with open(compile_meta_path, "r", encoding="utf-8") as f:
-                    prev_meta_key = json.load(f).get("key")
+                    prev_meta = json.load(f)
             except Exception:
                 pass
-            force_rebuild = force_rebuild_req or (prev_meta_key != compile_meta_key)
+            force_rebuild = force_rebuild_req or ((prev_meta or {}).get("key") != compile_meta_key)
+            if not force_rebuild:
+                prev_overlays = (prev_meta or {}).get("overlays") or {}
+                for rel_p, prev_sha in prev_overlays.items():
+                    if rel_p not in staged_hashes:
+                        if _hash_stage_disk(rel_p) != prev_sha:
+                            force_rebuild = True
+                            break
+                if not force_rebuild and not work_dir and staged_hashes:
+                    for rel_p, cur_sha in staged_hashes.items():
+                        if rel_p in prev_overlays:
+                            if prev_overlays[rel_p] != cur_sha:
+                                force_rebuild = True
+                                break
+                        elif _hash_stage_disk(rel_p) != cur_sha:
+                            force_rebuild = True
+                            break
+            if not force_rebuild:
+                _normalize_latexmk_state(prev_meta)
 
             latexmk_args = [
                 tools["latexmk"],
@@ -2164,7 +2458,17 @@ def _op_compile_locked(
             if not _ABORT_EVENT.is_set() and not res["timedOut"] and res["code"] == 0:
                 try:
                     with open(compile_meta_path, "w", encoding="utf-8") as f:
-                        json.dump({"key": compile_meta_key}, f)
+                        json.dump(
+                            {
+                                "key": compile_meta_key,
+                                "cwdDir": cwd_dir,
+                                "workDir": work_dir,
+                                "overlayDir": effective_overlay_dir,
+                                "stageBaseDir": stage_base_dir,
+                                "overlays": staged_hashes,
+                            },
+                            f,
+                        )
                 except OSError:
                     pass
             if res["code"] != 0 and not os.path.isfile(log_path):
@@ -2336,6 +2640,8 @@ def _op_compile_locked(
 
         pdf_raw = None
         pdf_b64 = None
+        pdf_zlib_b64 = None
+        pdf_delta = None
         pdf_size = 0
         pdf_mtime = 0.0
         after_mtime_ns = 0
@@ -2351,7 +2657,15 @@ def _op_compile_locked(
                         pdf_raw = f.read()
                     after_sha256 = hashlib.sha256(pdf_raw).hexdigest()
                     if not (known_pdf_sha and after_sha256 == known_pdf_sha):
-                        pdf_b64 = base64.b64encode(pdf_raw).decode("ascii")
+                        if known_pdf_chunks:
+                            pdf_delta = _encode_pdf_delta(pdf_raw, known_pdf_chunks)
+                        if pdf_delta is None:
+                            if len(pdf_raw) >= 16384:
+                                compressed = zlib.compress(pdf_raw, 6)
+                                if len(compressed) < len(pdf_raw) * 0.90:
+                                    pdf_zlib_b64 = base64.b64encode(compressed).decode("ascii")
+                            if pdf_zlib_b64 is None:
+                                pdf_b64 = base64.b64encode(pdf_raw).decode("ascii")
             except OSError:
                 pass
 
@@ -2388,8 +2702,11 @@ def _op_compile_locked(
             "produced": produced,
             "newlyProduced": newly_produced,
             "pdfB64": pdf_b64,
+            "pdfZlibB64": pdf_zlib_b64,
+            "pdfDelta": pdf_delta,
             "pdfSha256": after_sha256,
             "pdfUnchanged": pdf_unchanged,
+            "draftMode": draft_mode,
             "buildHash": build_hash,
             "pdfSize": pdf_size,
             "pdfMtime": pdf_mtime,
@@ -2685,9 +3002,37 @@ def extract_bib_field(body, name):
     return bm.group(1) if bm else None
 
 
+_BIB_DISK_CACHE = {}
+_BIB_OVERLAY_CACHE = {}
+_MAX_BIB_CACHE = 64
+
+
+def _bib_cache_put(cache, key, val):
+    if key in cache:
+        cache.pop(key, None)
+    cache[key] = val
+    while len(cache) > _MAX_BIB_CACHE:
+        oldest = next(iter(cache))
+        cache.pop(oldest, None)
+
+
 def read_bib(path, overlay_map):
-    text = overlay_map.get(path)
-    if text is None:
+    if path in overlay_map:
+        text = overlay_map[path]
+        cached = _BIB_OVERLAY_CACHE.get(path)
+        if cached is not None and cached[0] == text:
+            _bib_cache_put(_BIB_OVERLAY_CACHE, path, cached)
+            return [dict(e) for e in cached[1]]
+    else:
+        try:
+            st = os.stat(path)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+        cached = _BIB_DISK_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            _bib_cache_put(_BIB_DISK_CACHE, path, cached)
+            return [dict(e) for e in cached[1]]
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 text = f.read()
@@ -2755,7 +3100,15 @@ def read_bib(path, overlay_map):
         if abstract:
             ent["abstract"] = abstract
         entries.append(ent)
-    return entries
+    if path in overlay_map:
+        _bib_cache_put(_BIB_OVERLAY_CACHE, path, (text, entries))
+    else:
+        try:
+            st = os.stat(path)
+            _bib_cache_put(_BIB_DISK_CACHE, path, ((st.st_mtime_ns, st.st_size), entries))
+        except OSError:
+            pass
+    return [dict(e) for e in entries]
 
 
 def list_project_files_for_scan(main_dir, real_ws):
@@ -3160,11 +3513,38 @@ def op_scan_project(req):
     build_hash = hashlib.sha256(build_key_src.encode("utf-8")).hexdigest()[:16]
     cache_base = os.path.expanduser(f"~/.cache/lumen-tex/remote-builds/{build_hash}")
     out_dir = _resolve_out_dir_from_rel(real_ws, main_dir_rel, req.get("outDirRel"), os.path.join(cache_base, "out"))
+    overlay_dir = os.path.join(cache_base, "overlay")
+    real_main_dir = os.path.realpath(main_dir)
+    use_proj_hierarchy = bool(real_ws and real_ws != real_main_dir and is_contained_dir_entry(real_ws, real_main_dir))
+    stage_base_dir = real_ws if use_proj_hierarchy else main_dir
+    real_ov_dir = os.path.realpath(overlay_dir) if os.path.isdir(overlay_dir) else None
 
     overlay_map = {}
     for ov in req.get("overlays") or []:
         ov_path = resolve_contained(real_ws, ov.get("rel"), allow_empty=False, allow_missing=True)
-        overlay_map[ov_path] = base64.b64decode(ov.get("contentB64") or "").decode("utf-8", errors="replace")
+        if ov.get("cached") and isinstance(ov.get("sha256"), str) and not ov.get("contentB64"):
+            rel_to_stage = os.path.relpath(ov_path, stage_base_dir)
+            if rel_to_stage.startswith("..") or os.path.isabs(rel_to_stage):
+                return {"ok": False, "error": "overlay_cache_miss"}
+            norm_rel = posixpath.normpath(rel_to_stage.replace(os.sep, "/"))
+            cached_path = os.path.join(overlay_dir, norm_rel)
+            if (
+                not real_ov_dir
+                or os.path.islink(cached_path)
+                or not os.path.isfile(cached_path)
+                or not is_contained_dir_entry(real_ov_dir, cached_path)
+            ):
+                return {"ok": False, "error": "overlay_cache_miss"}
+            try:
+                with open(cached_path, "rb") as f:
+                    raw_bytes = f.read()
+            except OSError:
+                return {"ok": False, "error": "overlay_cache_miss"}
+            if hashlib.sha256(raw_bytes).hexdigest() != ov["sha256"]:
+                return {"ok": False, "error": "overlay_cache_miss"}
+            overlay_map[ov_path] = raw_bytes.decode("utf-8", errors="replace")
+        else:
+            overlay_map[ov_path] = base64.b64decode(ov.get("contentB64") or "").decode("utf-8", errors="replace")
 
     def read_text(p):
         if p in overlay_map:
@@ -4967,6 +5347,65 @@ def run_git_sync_cmd(git_bin, real_ws, args, token=None, timeout_s=30):
             shutil.rmtree(askpass_dir, ignore_errors=True)
 
 
+def _field_after_n_spaces(line, n):
+    pos = 0
+    for _ in range(n):
+        idx = line.find(" ", pos)
+        if idx == -1:
+            return ""
+        pos = idx + 1
+    return line[pos:]
+
+
+def _parse_porcelain_v2_branch_z(raw_bytes):
+    tokens = raw_bytes.decode("utf-8", errors="replace").split("\x00")
+    head = None
+    branch = None
+    ab = None
+    uncommitted_count = 0
+    review_uncommitted = 0
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if not tok:
+            continue
+        if tok.startswith("# "):
+            if tok.startswith("# branch.oid "):
+                oid = tok[len("# branch.oid "):].strip()
+                head = oid if oid and oid != "(initial)" else None
+            elif tok.startswith("# branch.head "):
+                br = tok[len("# branch.head "):].strip()
+                branch = br if br and br != "(detached)" else None
+            elif tok.startswith("# branch.ab "):
+                m = re.match(r"^\+(\d+)\s+-(\d+)$", tok[len("# branch.ab "):].strip())
+                if m:
+                    ab = {"ahead": int(m.group(1)), "behind": int(m.group(2))}
+            continue
+        if tok.startswith("1 "):
+            rel = _field_after_n_spaces(tok, 8)
+        elif tok.startswith("2 "):
+            rel = _field_after_n_spaces(tok, 9)
+            i += 1
+        elif tok.startswith("u "):
+            rel = _field_after_n_spaces(tok, 10)
+        elif tok.startswith("? "):
+            rel = tok[2:]
+        else:
+            continue
+        if not rel:
+            continue
+        uncommitted_count += 1
+        if (
+            rel == ".lumen-review.json"
+            or rel == ".lumen-review"
+            or rel == ".lumen-review/"
+            or rel.startswith(".lumen-review/")
+        ):
+            review_uncommitted += 1
+    return head, branch, ab, uncommitted_count, review_uncommitted
+
+
 def op_collab_probe(req):
     ws = req.get("workspaceRoot")
     if not ws or not os.path.isdir(ws):
@@ -4988,52 +5427,36 @@ def op_collab_probe(req):
     rev_legacy = os.path.isfile(os.path.join(real_ws, ".lumen-review.json"))
     rev_v2 = os.path.isfile(os.path.join(real_ws, ".lumen-review", "manifest.json"))
 
-    rp = subprocess.run(
-        [git_bin, "-C", real_ws, "rev-parse", "--show-toplevel", "--git-dir", "HEAD"],
+    chk = subprocess.run(
+        [git_bin, "-C", real_ws, "rev-parse", "--show-toplevel", "--git-dir"],
         cwd=real_ws,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=8,
     )
-    if rp.returncode != 0:
-        # Might be unborn repo (no HEAD yet)
-        chk = subprocess.run(
-            [git_bin, "-C", real_ws, "rev-parse", "--show-toplevel", "--git-dir"],
-            cwd=real_ws,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=8,
-        )
-        if chk.returncode != 0:
-            return {
-                "ok": True,
-                "isGitRepo": False,
-                "topLevel": None,
-                "projectRelToTop": "",
-                "branch": None,
-                "head": None,
-                "upstream": None,
-                "remotes": [],
-                "trackingCounts": None,
-                "fetchHeadMtimeMs": None,
-                "gitConfigMtimeMs": None,
-                "overleafSyncFile": overleaf_sync_file,
-                "review": {"legacy": rev_legacy, "v2": rev_v2, "tracked": False, "ignored": False, "uncommitted": 0},
-                "ghPath": gh_path,
-                "gitUserName": None,
-                "sshAliases": {},
-            }
-        rp_lines = chk.stdout.decode("utf-8", errors="replace").splitlines()
-        top_level = rp_lines[0].strip() if len(rp_lines) >= 1 else real_ws
-        git_dir_raw = rp_lines[1].strip() if len(rp_lines) >= 2 else ".git"
-        head = None
-    else:
-        rp_lines = rp.stdout.decode("utf-8", errors="replace").splitlines()
-        top_level = rp_lines[0].strip() if len(rp_lines) >= 1 else real_ws
-        git_dir_raw = rp_lines[1].strip() if len(rp_lines) >= 2 else ".git"
-        head = rp_lines[2].strip() if len(rp_lines) >= 3 else None
+    if chk.returncode != 0:
+        return {
+            "ok": True,
+            "isGitRepo": False,
+            "topLevel": None,
+            "projectRelToTop": "",
+            "branch": None,
+            "head": None,
+            "upstream": None,
+            "remotes": [],
+            "trackingCounts": None,
+            "fetchHeadMtimeMs": None,
+            "gitConfigMtimeMs": None,
+            "overleafSyncFile": overleaf_sync_file,
+            "review": {"legacy": rev_legacy, "v2": rev_v2, "tracked": False, "ignored": False, "uncommitted": 0},
+            "ghPath": gh_path,
+            "gitUserName": None,
+            "sshAliases": {},
+        }
+    rp_lines = chk.stdout.decode("utf-8", errors="replace").splitlines()
+    top_level = rp_lines[0].strip() if len(rp_lines) >= 1 else real_ws
+    git_dir_raw = rp_lines[1].strip() if len(rp_lines) >= 2 else ".git"
 
     git_dir = git_dir_raw if os.path.isabs(git_dir_raw) else os.path.normpath(os.path.join(real_ws, git_dir_raw))
     real_top = os.path.realpath(top_level)
@@ -5051,23 +5474,30 @@ def op_collab_probe(req):
     except OSError:
         pass
 
-    br_p = subprocess.run(
-        [git_bin, "-C", real_ws, "symbolic-ref", "-q", "--short", "HEAD"],
-        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
+    st_v2 = subprocess.run(
+        [git_bin, "-C", real_ws, "status", "--porcelain=v2", "--branch", "-z"],
+        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8
     )
-    branch = br_p.stdout.decode("utf-8", errors="replace").strip() or None if br_p.returncode == 0 else None
+    if st_v2.returncode == 0:
+        head, branch, tracking_ab, uncommitted_count, uncommitted = _parse_porcelain_v2_branch_z(st_v2.stdout)
+    else:
+        head, branch, tracking_ab, uncommitted_count, uncommitted = None, None, None, 0, 0
 
     cfg_p = subprocess.run(
-        [git_bin, "-C", real_ws, "config", "--get-regexp", r"^(remote\..*\.(url|pushurl)|branch\..*\.(remote|merge))$"],
+        [git_bin, "-C", real_ws, "config", "--get-regexp", r"^(remote\..*\.(url|pushurl)|branch\..*\.(remote|merge)|user\.name)$"],
         cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
     )
     remotes_map = {}
     branch_cfg = {}
+    git_user_name = None
     for line in cfg_p.stdout.decode("utf-8", errors="replace").splitlines():
         parts = line.split(None, 1)
         if len(parts) != 2:
             continue
         k, v = parts[0], parts[1].strip()
+        if k == "user.name":
+            git_user_name = v or None
+            continue
         rm = re.match(r"^remote\.([^.]+)\.(url|pushurl)$", k)
         if rm:
             rname, rfield = rm.group(1), rm.group(2)
@@ -5106,16 +5536,7 @@ def op_collab_probe(req):
         if binfo.get("remote") and binfo.get("merge"):
             upstream = {"remote": binfo["remote"], "mergeRef": binfo["merge"]}
 
-    tracking_counts = None
-    if head and upstream:
-        cnt_p = subprocess.run(
-            [git_bin, "-C", real_ws, "rev-list", "--left-right", "--count", "HEAD...@{u}"],
-            cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
-        )
-        if cnt_p.returncode == 0:
-            cparts = cnt_p.stdout.decode("utf-8", errors="replace").strip().split()
-            if len(cparts) >= 2:
-                tracking_counts = {"ahead": int(cparts[0]), "behind": int(cparts[1])}
+    tracking_counts = tracking_ab if (head and upstream) else None
 
     remote_branches = {}
     if remotes:
@@ -5169,12 +5590,6 @@ def op_collab_probe(req):
                     elif blist:
                         remote_branches[rname] = blist[0]
 
-    un_p = subprocess.run(
-        [git_bin, "-C", real_ws, "config", "--get", "user.name"],
-        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
-    )
-    git_user_name = un_p.stdout.decode("utf-8", errors="replace").strip() or None if un_p.returncode == 0 else None
-
     ls_p = subprocess.run(
         [git_bin, "-C", real_ws, "ls-files", "--", ".lumen-review", ".lumen-review.json"],
         cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
@@ -5187,17 +5602,6 @@ def op_collab_probe(req):
     )
     ignored = ign_p.returncode == 0
 
-    st_p = subprocess.run(
-        [git_bin, "-C", real_ws, "status", "--porcelain=v1", "--", ".lumen-review", ".lumen-review.json"],
-        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
-    )
-    uncommitted = len([ln for ln in st_p.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]) if st_p.returncode == 0 else 0
-
-    all_st_p = subprocess.run(
-        [git_bin, "-C", real_ws, "status", "--porcelain=v1", "-z"],
-        cwd=real_ws, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
-    )
-    uncommitted_count = len(_parse_porcelain_status_z(all_st_p.stdout)) if all_st_p.returncode == 0 else 0
     in_merge = bool(
         git_dir and (
             os.path.exists(os.path.join(git_dir, "MERGE_HEAD"))
@@ -5338,7 +5742,8 @@ def _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch
     local_ref = f"refs/lumen/overleaf-local/{remote}"
     base_oid = _resolve_oid_py(git_bin, repo_root, base_ref)
     if not base_oid:
-        return _count_ahead_behind(git_bin, repo_root, remote, target_branch)
+        ahead, behind, known = _count_ahead_behind_status(git_bin, repo_root, remote, target_branch)
+        return ahead, behind, known
     remote_oid = (
         _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
         or _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/HEAD")
@@ -5373,10 +5778,10 @@ def _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch
                 ahead = 1
     except Exception:
         ahead = 0
-    return ahead, behind
+    return ahead, behind, bool(remote_oid)
 
 
-def _count_ahead_behind(git_bin, real_ws, remote, branch):
+def _count_ahead_behind_status(git_bin, real_ws, remote, branch):
     seen = set()
     candidates = []
     for ref in (f"{remote}/{branch}", f"{remote}/HEAD", f"{remote}/main", f"{remote}/master"):
@@ -5391,8 +5796,13 @@ def _count_ahead_behind(git_bin, real_ws, remote, branch):
         if res.returncode == 0:
             parts = res.stdout.decode("utf-8", errors="replace").strip().split()
             if len(parts) >= 2:
-                return int(parts[0]), int(parts[1])
-    return 0, 0
+                return int(parts[0]), int(parts[1]), True
+    return 0, 0, False
+
+
+def _count_ahead_behind(git_bin, real_ws, remote, branch):
+    ahead, behind, _ = _count_ahead_behind_status(git_bin, real_ws, remote, branch)
+    return ahead, behind
 
 
 def op_git_sync(req):
@@ -5425,8 +5835,8 @@ def op_git_sync(req):
     pending_ref = f"refs/lumen/overleaf-pending/{remote}"
 
     if action == "counts":
-        ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
-        return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
+        ahead, behind, known = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+        return {"ok": True, "code": 0, "ahead": ahead, "behind": behind, "remoteTipKnown": known}
 
     if action == "ls_remote":
         res = run_git_sync_cmd(git_bin, real_ws, ["ls-remote", "--heads", "--", remote], token=token, timeout_s=25)
@@ -5434,7 +5844,10 @@ def op_git_sync(req):
 
     if action == "fetch":
         res = run_git_sync_cmd(git_bin, real_ws, ["fetch", "--prune", "--", remote], token=token, timeout_s=30)
-        ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded) if res["code"] == 0 else (0, 0)
+        if res["code"] == 0:
+            ahead, behind, _ = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+        else:
+            ahead, behind = 0, 0
         return {"ok": res["code"] == 0, "code": res["code"], "ahead": ahead, "behind": behind, "stderr": res["stderr"]}
 
     mirror_base_oid = _resolve_oid_py(git_bin, repo_root, base_ref)
@@ -5446,16 +5859,16 @@ def op_git_sync(req):
                 return {"ok": False, "code": fres["code"], "stderr": fres["stderr"]}
             remote_tip = _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
             if not remote_tip or remote_tip == mirror_base_oid:
-                ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+                ahead, behind, _ = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
                 return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
-            pre_ahead, pre_behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+            pre_ahead, pre_behind, _ = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
             if pre_ahead > 0 and pre_behind > 0:
                 return {"ok": False, "code": 1, "ahead": pre_ahead, "behind": pre_behind, "stderr": "Not possible to fast-forward, aborting."}
             base_tree = _resolve_oid_py(git_bin, repo_root, f"{mirror_base_oid}^{{tree}}")
             tip_tree = _resolve_oid_py(git_bin, repo_root, f"{remote_tip}^{{tree}}")
             if base_tree and tip_tree and base_tree == tip_tree:
                 subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
-                ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+                ahead, behind, _ = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
                 return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
             if not tip_tree:
                 return {"ok": False, "code": 1, "stderr": f"Could not read tree for {remote}/{target_branch}"}
@@ -5483,7 +5896,7 @@ def op_git_sync(req):
                 conflicts = [ln.strip() for ln in cf.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
                 if not conflicts:
                     subprocess.run([git_bin, "-C", repo_root, "update-ref", "-d", pending_ref], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
-            ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+            ahead, behind, _ = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
             return {"ok": cp["code"] == 0, "code": cp["code"], "ahead": ahead, "behind": behind, "conflicts": conflicts, "stderr": cp["stderr"]}
         res = run_git_sync_cmd(git_bin, real_ws, ["pull", "--ff-only", "--", remote, target_branch], token=token, timeout_s=45)
         ahead, behind = _count_ahead_behind(git_bin, real_ws, remote, target_branch)
@@ -5499,13 +5912,13 @@ def op_git_sync(req):
         if mirror_base_oid:
             remote_tip = _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
             if not remote_tip or remote_tip == mirror_base_oid:
-                ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+                ahead, behind, _ = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
                 return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
             base_tree = _resolve_oid_py(git_bin, repo_root, f"{mirror_base_oid}^{{tree}}")
             tip_tree = _resolve_oid_py(git_bin, repo_root, f"{remote_tip}^{{tree}}")
             if base_tree and tip_tree and base_tree == tip_tree:
                 subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
-                ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+                ahead, behind, _ = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
                 return {"ok": True, "code": 0, "ahead": ahead, "behind": behind}
             if not tip_tree:
                 return {"ok": False, "code": 1, "stderr": f"Could not read tree for {remote}/{target_branch}"}
@@ -5540,7 +5953,7 @@ def op_git_sync(req):
                 conflicts = [ln.strip() for ln in cf.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
                 if not conflicts:
                     subprocess.run([git_bin, "-C", repo_root, "update-ref", "-d", pending_ref], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
-            ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+            ahead, behind, _ = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
             return {"ok": cp["code"] == 0, "code": cp["code"], "ahead": ahead, "behind": behind, "conflicts": conflicts, "stderr": cp["stderr"]}
         merge_args = ["merge", "--no-edit"]
         strategy = req.get("strategy")
@@ -5568,16 +5981,40 @@ def op_git_sync(req):
             filtered_tree = _build_filtered_tree_py(git_bin, repo_root, excluded)
             remote_tip = _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
             if not remote_tip:
-                return {
-                    "ok": False,
-                    "code": 1,
-                    "stderr": f"Remote branch {remote}/{target_branch} has not been fetched yet. Fetch or pull from Overleaf before pushing.",
-                }
-            remote_tree = _resolve_oid_py(git_bin, repo_root, f"{remote_tip}^{{tree}}")
-            if remote_tree and remote_tree == filtered_tree:
-                subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
-                subprocess.run([git_bin, "-C", repo_root, "update-ref", local_ref, head_oid], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
-                return {"ok": True, "code": 0, "ahead": 0, "behind": 0}
+                fres = run_git_sync_cmd(git_bin, real_ws, ["fetch", "--prune", "--", remote], token=token, timeout_s=30)
+                if fres["code"] != 0:
+                    return {
+                        "ok": False,
+                        "code": fres["code"] or 1,
+                        "stderr": fres["stderr"] or f"Fetch from {remote} failed before filtered Overleaf push.",
+                    }
+                remote_tip = _resolve_oid_py(git_bin, repo_root, f"refs/remotes/{remote}/{target_branch}")
+                if not remote_tip:
+                    lres = run_git_sync_cmd(git_bin, real_ws, ["ls-remote", "--heads", "--", remote], token=token, timeout_s=25)
+                    if lres["code"] != 0 or lres["stdout"].strip():
+                        return {
+                            "ok": False,
+                            "code": 1,
+                            "stderr": f"Remote tip for {remote}/{target_branch} is unknown; fetch or pull from {remote} first.",
+                        }
+            if remote_tip:
+                remote_tree = _resolve_oid_py(git_bin, repo_root, f"{remote_tip}^{{tree}}")
+                if remote_tree and remote_tree == filtered_tree:
+                    subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, remote_tip], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                    subprocess.run([git_bin, "-C", repo_root, "update-ref", local_ref, head_oid], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
+                    return {"ok": True, "code": 0, "ahead": 0, "behind": 0}
+                if not mirror_base_oid:
+                    anc = subprocess.run(
+                        [git_bin, "-C", repo_root, "merge-base", "--is-ancestor", remote_tip, "HEAD"],
+                        cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+                    )
+                    if anc.returncode != 0:
+                        return {
+                            "ok": False,
+                            "code": 1,
+                            "behind": 1,
+                            "stderr": f"Remote {remote}/{target_branch} has commits not in your branch. Pull or merge first.",
+                        }
             mp = subprocess.run(
                 [git_bin, "-C", repo_root, "log", "-1", "--format=%B", "HEAD"],
                 cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5
@@ -5585,7 +6022,10 @@ def op_git_sync(req):
             cmsg = mp.stdout.decode("utf-8", errors="replace").strip() if mp.returncode == 0 else ""
             if not cmsg:
                 cmsg = "Update from Lumen TeX"
-            ct_args = [git_bin, "-C", repo_root, "commit-tree", filtered_tree, "-p", remote_tip, "-m", cmsg]
+            ct_args = [git_bin, "-C", repo_root, "commit-tree", filtered_tree]
+            if remote_tip:
+                ct_args.extend(["-p", remote_tip])
+            ct_args.extend(["-m", cmsg])
             ctp = subprocess.run(ct_args, cwd=repo_root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
             if ctp.returncode != 0:
                 return {"ok": False, "code": ctp.returncode, "stderr": ctp.stderr.decode("utf-8", errors="replace").strip()}
@@ -5595,7 +6035,7 @@ def op_git_sync(req):
                 subprocess.run([git_bin, "-C", repo_root, "update-ref", f"refs/remotes/{remote}/{target_branch}", filtered_commit], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
                 subprocess.run([git_bin, "-C", repo_root, "update-ref", base_ref, filtered_commit], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
                 subprocess.run([git_bin, "-C", repo_root, "update-ref", local_ref, head_oid], cwd=repo_root, stdin=subprocess.DEVNULL, timeout=5)
-            ahead, behind = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
+            ahead, behind, _ = _count_ahead_behind_with_mirror_py(git_bin, repo_root, remote, target_branch, excluded)
             return {"ok": pres["code"] == 0, "code": pres["code"], "ahead": ahead, "behind": behind, "stderr": pres["stderr"]}
         refspec = f"{branch}:{target_branch}"
         res = run_git_sync_cmd(git_bin, real_ws, ["push", "--", remote, refspec], token=token, timeout_s=45)
@@ -6121,6 +6561,68 @@ def op_git_show_file(req):
         "text": raw.decode("utf-8", errors="replace"),
         "sha256": hashlib.sha256(raw).hexdigest(),
     }
+
+
+def op_git_count_lines_batch(req):
+    ws = req.get("workspaceRoot")
+    if not ws or not os.path.isdir(ws):
+        return {"ok": False, "error": "workspace_not_found"}
+    real_ws = os.path.realpath(ws)
+    rev = validate_git_rev(req.get("rev") or "HEAD")
+    rels = req.get("rels") or []
+    max_bytes = int(req.get("maxBytes") or MAX_TEX_BYTES)
+    validated = []
+    for rel in rels[:500]:
+        if not isinstance(rel, str) or not is_safe_rel(rel, allow_empty=False):
+            continue
+        rel_clean = rel.replace("\\", "/")
+        resolve_contained(real_ws, rel_clean, allow_empty=False, allow_missing=True)
+        validated.append((rel, f"{rev}:{rel_clean}"))
+    if not validated:
+        return {"ok": True, "counts": {}}
+    git_bin = probe_tools()["tools"].get("git") or "git"
+    stdin_bytes = ("\n".join(q for _, q in validated) + "\n").encode("utf-8")
+    proc = subprocess.run(
+        [git_bin, "-C", real_ws, "cat-file", "--batch"],
+        cwd=real_ws,
+        input=stdin_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        return {"ok": False, "error": proc.stderr.decode("utf-8", errors="replace").strip() or "git_cat_file_failed"}
+    buf = proc.stdout
+    counts = {}
+    pos = 0
+    n = len(buf)
+    for orig_rel, _ in validated:
+        if pos >= n:
+            break
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            break
+        header = buf[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        if header.endswith(" missing") or header.endswith(" ambiguous"):
+            continue
+        parts = header.split(" ", 2)
+        if len(parts) < 3:
+            break
+        obj_type = parts[1]
+        try:
+            size = int(parts[2])
+        except ValueError:
+            break
+        if size < 0 or pos + size > n:
+            break
+        content = buf[pos : pos + size]
+        pos += size
+        if pos < n and buf[pos : pos + 1] == b"\n":
+            pos += 1
+        if obj_type == "blob" and size <= max_bytes and b"\x00" not in content:
+            counts[orig_rel] = max(1, len(re.split(r"\r?\n", content.decode("utf-8", errors="replace"))))
+    return {"ok": True, "counts": counts}
 
 
 def op_git_fetch_commit(req):
@@ -7074,6 +7576,7 @@ OPS = {
     "git_untrack_paths": op_git_untrack_paths,
     "git_diff_stat": op_git_diff_stat,
     "git_show_file": op_git_show_file,
+    "git_count_lines_batch": op_git_count_lines_batch,
     "git_fetch_commit": op_git_fetch_commit,
     "git_init": op_git_init,
     "git_remote_set": op_git_remote_set,
@@ -7088,26 +7591,92 @@ OPS = {
     "agent_suggestions_consume": op_agent_suggestions_consume,
 }
 
+FAST_PERSISTENT_OPS = frozenset({
+    "ping",
+    "probe_tools",
+    "locate",
+    "list_tex",
+    "read_tex",
+    "stat_inputs",
+    "resolve_root",
+    "choose_engine",
+    "scan_project",
+    "list_files",
+    "read_file",
+    "read_files",
+    "stat_binary",
+    "read_binary",
+    "read_out_bbl",
+    "collab_probe",
+    "git_log",
+    "git_diff_stat",
+    "git_show_file",
+    "git_count_lines_batch",
+    "git_working_changes",
+    "git_ignore_read",
+    "review_tree_read",
+    "agent_suggestions_read",
+})
+
+
+def _exec_single_op(req, allowed_ops=None):
+    if not isinstance(req, dict):
+        return {"ok": False, "error": "invalid_request"}
+    op = req.get("op")
+    if allowed_ops is not None and op not in allowed_ops:
+        return {"ok": False, "error": f"op_not_persistent: {op}"}
+    handler = OPS.get(op)
+    if not handler:
+        return {"ok": False, "error": f"unknown_op: {op}"}
+    try:
+        return handler(req)
+    except PathTraversalError:
+        return {"ok": False, "error": "path_traversal_rejected"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
 
 def main():
     _install_cancel_watchers()
     try:
+        if globals().get("PERSISTENT") is True:
+            mux_out = sys.stdout
+            sys.stdout = sys.stderr
+            try:
+                first_req = globals().get("REQ")
+                if first_req is not None:
+                    mux_id = first_req.pop("__muxId", None) if isinstance(first_req, dict) else None
+                    res = _exec_single_op(first_req, FAST_PERSISTENT_OPS)
+                    mux_out.write(json.dumps({"__muxId": mux_id, "res": res}) + "\n")
+                    mux_out.flush()
+                while True:
+                    line = sys.stdin.readline()
+                    if not line:
+                        break
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        next_req = json.loads(s) if s.startswith("{") else json.loads(base64.b64decode(s))
+                    except Exception as exc:
+                        mux_out.write(json.dumps({"__muxId": None, "res": {"ok": False, "error": f"invalid_json: {exc}"}}) + "\n")
+                        mux_out.flush()
+                        continue
+                    if isinstance(next_req, dict) and next_req.get("__close"):
+                        break
+                    mux_id = next_req.pop("__muxId", None) if isinstance(next_req, dict) else None
+                    res = _exec_single_op(next_req, FAST_PERSISTENT_OPS)
+                    mux_out.write(json.dumps({"__muxId": mux_id, "res": res}) + "\n")
+                    mux_out.flush()
+            finally:
+                sys.stdout = mux_out
+            return
+
         req = globals().get("REQ")
         if req is None:
             raw = sys.stdin.read()
             req = json.loads(raw) if raw.strip() else {}
-        op = req.get("op")
-        handler = OPS.get(op)
-        if not handler:
-            print(json.dumps({"ok": False, "error": f"unknown_op: {op}"}))
-            sys.stdout.flush()
-            return
-        try:
-            res = handler(req)
-        except PathTraversalError:
-            res = {"ok": False, "error": "path_traversal_rejected"}
-        except Exception as exc:
-            res = {"ok": False, "error": str(exc)}
+        res = _exec_single_op(req)
         print(json.dumps(res))
         sys.stdout.flush()
     finally:

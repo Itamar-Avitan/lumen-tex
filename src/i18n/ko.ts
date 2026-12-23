@@ -783,7 +783,22 @@ export const ko: Translation = {
     collabOverleafTokenPlaceholder: 'Overleaf Git 토큰 붙여넣기…',
     collabSaveTokenBtn: '토큰 저장',
     scaffoldKeptExistingNote: '{saved} (기존 파일 유지: {files})',
-    scaffoldAllKeptNote: '기존 스캐폴드 파일 유지됨: {files}'
+    scaffoldAllKeptNote: '기존 스캐폴드 파일 유지됨: {files}',
+    backToPrimaryFile: '{file}(으)로 돌아가기',
+    fileTabsLabel: '열린 파일',
+    openFileInTab: '탭에서 파일 열기…',
+    closeTab: '탭 닫기',
+    closeOtherTabs: '다른 탭 닫기',
+    unsavedTabPrompt: '닫기 전에 {file}의 변경 사항을 저장할까요?',
+    saveAndClose: '저장 후 닫기',
+    discardChanges: '버리기',
+    noOtherProjectFiles: '일치하는 프로젝트 파일이 없습니다',
+    tabAlreadyOpen: '열림',
+    collabPullMergeCta: 'Pull / 병합…',
+    collabOpenSetupCta: '설정 열기…',
+    draftModeToggle: '빠른 초안 모드 (그림 자리표시자)',
+    draftModeBadge: '초안',
+    draftModeBadgeTitle: '빠른 초안 모드 활성(그림을 외곽선 상자로 렌더링, PDF 업로드 일시 중지). 클릭하여 끄기.'
   },
 
   doc: {

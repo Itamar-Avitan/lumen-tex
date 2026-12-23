@@ -304,3 +304,77 @@ test('Milestone 2: parseVenueBudget uses unified VENUE_LIMITS (IEEEtran, acmart,
   assert.equal(aaaiCamera?.venue, 'AAAI')
   assert.equal(aaaiCamera?.limit, 8)
 })
+
+test('R2 L5 & L8: scanProject .bib parse cache invalidates on disk/overlay updates and SyncTeX binary search preserves exact tie-breaking', async () => {
+  // 1. Bib parse cache hit + disk mtime/size invalidation + overlay invalidation
+  const bibWs = path.join(tmp, 'bib-cache-ws')
+  await fs.mkdir(bibWs, { recursive: true })
+  const mainTex = path.join(bibWs, 'main.tex')
+  const bibPath = path.join(bibWs, 'refs.bib')
+  await fs.writeFile(mainTex, '\\documentclass{article}\\begin{document}Hi\\bibliography{refs}\\end{document}\n')
+  await fs.writeFile(bibPath, '@article{alpha2025, title={Alpha V1}, author={Alice}, year={2025}}\n')
+
+  const scan1 = await scanProject({ root: mainTex, rootDir: bibWs, overlays: new Map() })
+  assert.equal(scan1.citations.length, 1)
+  assert.equal(scan1.citations[0].title, 'Alpha V1')
+
+  // Repeated scan hits cache without mutating returned objects across calls
+  const scan1b = await scanProject({ root: mainTex, rootDir: bibWs, overlays: new Map() })
+  assert.equal(scan1b.citations[0].title, 'Alpha V1')
+  assert.notEqual(scan1.citations[0], scan1b.citations[0])
+
+  // Disk modification invalidates disk cache
+  await fs.writeFile(bibPath, '@article{beta2026, title={Beta V2}, author={Bob}, year={2026}}\n')
+  const scan2 = await scanProject({ root: mainTex, rootDir: bibWs, overlays: new Map() })
+  assert.equal(scan2.citations.length, 1)
+  assert.equal(scan2.citations[0].key, 'beta2026')
+  assert.equal(scan2.citations[0].title, 'Beta V2')
+
+  // Overlay overrides disk & invalidates when overlay changes
+  const scan3 = await scanProject({
+    root: mainTex,
+    rootDir: bibWs,
+    overlays: new Map([[bibPath, '@article{gamma2027, title={Gamma Overlay}, author={Carol}, year={2027}}\n']])
+  })
+  assert.equal(scan3.citations[0].key, 'gamma2027')
+  const scan4 = await scanProject({
+    root: mainTex,
+    rootDir: bibWs,
+    overlays: new Map([[bibPath, '@article{delta2028, title={Delta Overlay}, author={Dan}, year={2028}}\n']])
+  })
+  assert.equal(scan4.citations[0].key, 'delta2028')
+
+  // 2. SyncTeX forward binary search handles exact match, ceiling, floor fallback, and distance tie-breaking
+  const PT = 65781.76
+  const sp = (v: number) => Math.round(v * PT)
+  const syncRaw = [
+    'SyncTeX Version:1',
+    `Input:1:${mainTex}`,
+    'Output:pdf',
+    'Magnification:1000',
+    'Unit:1',
+    'X Offset:0',
+    'Y Offset:0',
+    'Content:',
+    '{1',
+    `h1,10:${sp(72)},${sp(100)}:${sp(100)},${sp(10)},${sp(2)}`,
+    `h1,30:${sp(72)},${sp(200)}:${sp(100)},${sp(10)},${sp(2)}`,
+    '}',
+    '{2',
+    `h1,20:${sp(72)},${sp(150)}:${sp(100)},${sp(10)},${sp(2)}`,
+    '}',
+    'Postamble:',
+    'Count:3',
+    'Post scriptum:',
+    ''
+  ].join('\n')
+  const acc = createSynctexFromBuffer({ buffer: gzipSync(Buffer.from(syncRaw, 'utf8')), rootDir: bibWs, posix: false })
+  assert.equal((await acc.forward(mainTex, 10))?.page, 1)
+  assert.equal((await acc.forward(mainTex, 10))?.line, 10)
+  // Line 15 chooses ceiling 20 (page 2, dist=5) over floor 10 (dist=5*1000)
+  assert.equal((await acc.forward(mainTex, 15))?.page, 2)
+  assert.equal((await acc.forward(mainTex, 15))?.line, 20)
+  // Line 35 has no line >= 35, falls back to floor 30 (page 1)
+  assert.equal((await acc.forward(mainTex, 35))?.page, 1)
+  assert.equal((await acc.forward(mainTex, 35))?.line, 30)
+})

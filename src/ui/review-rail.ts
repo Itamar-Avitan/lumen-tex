@@ -29,11 +29,11 @@ import { agentIcon, checkIcon, createIcon, githubIcon, moreIcon, overleafIcon, x
 
 const RAIL_WIDTH_KEY = 'lumen-tex.railWidth'
 const RAIL_TAB_KEY = 'lumen-tex.railTab'
-const MIN_RAIL_W = 220
-const MAX_RAIL_W = 420
-const DEFAULT_RAIL_W = 300
-const NARROW_COL_THRESHOLD = 640
-const MIN_EDITOR_WIDTH_WITH_WIDE_RAIL = 420
+const MIN_RAIL_W = 190
+const MAX_RAIL_W = 480
+const DEFAULT_RAIL_W = 260
+const NARROW_COL_THRESHOLD = 490
+const MIN_EDITOR_WIDTH_WITH_WIDE_RAIL = 300
 
 export type RailTab = 'current' | 'overview'
 export type RailFilter = 'open' | 'all'
@@ -317,16 +317,32 @@ export function createReviewRail(options: ReviewRailOptions): ReviewRailControll
   let widthTargetEl: HTMLElement | null = null
 
   function isNarrowForWidth(w: number): boolean {
-    return w > 0 && (w <= NARROW_COL_THRESHOLD || w - widthPx < MIN_EDITOR_WIDTH_WITH_WIDE_RAIL)
+    return w > 0 && w < NARROW_COL_THRESHOLD
+  }
+
+  function effectiveInlineWidthFor(w: number): number {
+    if (w <= 0) return widthPx
+    const maxInline = Math.max(MIN_RAIL_W, Math.min(MAX_RAIL_W, w - MIN_EDITOR_WIDTH_WITH_WIDE_RAIL))
+    return Math.max(MIN_RAIL_W, Math.min(widthPx, maxInline))
+  }
+
+  function applyEffectiveRailCssWidth(containerWidth?: number): void {
+    const w = containerWidth ?? widthTargetEl?.clientWidth ?? root.parentElement?.clientWidth ?? 0
+    const eff = overlayExpanded ? widthPx : effectiveInlineWidthFor(w)
+    root.style.setProperty('--lt-rail-w', `${Math.round(eff)}px`)
+    resizer.setAttribute('aria-valuemax', String(maxRailWidthForContainer(w)))
+    resizer.setAttribute('aria-valuenow', String(Math.round(eff)))
   }
 
   function syncNarrowMode(explicitWidth?: number): void {
     const w = explicitWidth ?? widthTargetEl?.clientWidth ?? root.parentElement?.clientWidth ?? 0
     if (w <= 0) return
     const nextNarrow = isNarrowForWidth(w)
-    if (nextNarrow !== narrowMode) {
-      narrowMode = nextNarrow
-      if (!narrowMode) overlayExpanded = false
+    const changed = nextNarrow !== narrowMode
+    narrowMode = nextNarrow
+    if (!narrowMode) overlayExpanded = false
+    applyEffectiveRailCssWidth(w)
+    if (changed) {
       updateNarrowClasses()
       if (viewRef) scheduleRailMeasure(viewRef)
     }
@@ -344,27 +360,55 @@ export function createReviewRail(options: ReviewRailOptions): ReviewRailControll
   let activeDragCleanup: (() => void) | null = null
   const resizer = document.createElement('div')
   resizer.className = 'lt-rail-resizer'
+  resizer.tabIndex = 0
   resizer.setAttribute('role', 'separator')
   resizer.setAttribute('aria-orientation', 'vertical')
   resizer.setAttribute('aria-label', 'Resize review rail')
+  resizer.setAttribute('aria-valuemin', String(MIN_RAIL_W))
+  resizer.setAttribute('aria-valuemax', String(MAX_RAIL_W))
+  resizer.setAttribute('aria-valuenow', String(Math.round(widthPx)))
+
+  function maxRailWidthForContainer(explicitContainerW?: number): number {
+    if (overlayExpanded) {
+      const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : MAX_RAIL_W * 2
+      return Math.max(MIN_RAIL_W, Math.min(MAX_RAIL_W, Math.floor(vw * 0.85)))
+    }
+    const containerW = explicitContainerW ?? widthTargetEl?.clientWidth ?? root.parentElement?.clientWidth ?? 0
+    if (containerW > 0) {
+      return Math.max(MIN_RAIL_W, Math.min(MAX_RAIL_W, containerW - MIN_EDITOR_WIDTH_WITH_WIDE_RAIL))
+    }
+    return MAX_RAIL_W
+  }
+
+  function applyRailWidth(nextRaw: number, persist: boolean): void {
+    const maxW = maxRailWidthForContainer()
+    const next = Math.max(MIN_RAIL_W, Math.min(maxW, Math.round(nextRaw)))
+    widthPx = next
+    root.style.setProperty('--lt-rail-w', `${next}px`)
+    resizer.setAttribute('aria-valuemax', String(maxW))
+    resizer.setAttribute('aria-valuenow', String(next))
+    if (persist) writePersistedWidth(next)
+    if (viewRef) scheduleRailMeasure(viewRef)
+  }
+
   resizer.addEventListener('pointerdown', (downEvent) => {
     if (narrowMode && !overlayExpanded) return
     downEvent.preventDefault()
     activeDragCleanup?.()
     const startX = downEvent.clientX
-    const startW = widthPx
+    const startW = Number(resizer.getAttribute('aria-valuenow')) || widthPx
+    resizer.classList.add('is-dragging')
+    document.body.classList.add('lt-resizing')
     const onMove = (moveEvent: PointerEvent) => {
-      const next = Math.max(MIN_RAIL_W, Math.min(MAX_RAIL_W, startW + (startX - moveEvent.clientX)))
-      widthPx = next
-      root.style.setProperty('--lt-rail-w', `${Math.round(next)}px`)
-      syncNarrowMode()
-      if (viewRef) scheduleRailMeasure(viewRef)
+      applyRailWidth(startW + (startX - moveEvent.clientX), false)
     }
     const finishDrag = (persist: boolean) => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onCancel)
       window.removeEventListener('blur', onBlur)
+      resizer.classList.remove('is-dragging')
+      document.body.classList.remove('lt-resizing')
       activeDragCleanup = null
       if (persist) writePersistedWidth(widthPx)
       syncNarrowMode()
@@ -378,7 +422,60 @@ export function createReviewRail(options: ReviewRailOptions): ReviewRailControll
     window.addEventListener('pointercancel', onCancel)
     window.addEventListener('blur', onBlur)
   })
+  resizer.addEventListener('keydown', (e) => {
+    if (narrowMode && !overlayExpanded) return
+    const step = e.shiftKey ? 32 : 12
+    const curW = Number(resizer.getAttribute('aria-valuenow')) || widthPx
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      applyRailWidth(curW + step, true)
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      applyRailWidth(curW - step, true)
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      applyRailWidth(MIN_RAIL_W, true)
+    } else if (e.key === 'End') {
+      e.preventDefault()
+      applyRailWidth(maxRailWidthForContainer(), true)
+    }
+  })
+  resizer.addEventListener('dblclick', () => {
+    if (narrowMode && !overlayExpanded) return
+    applyRailWidth(DEFAULT_RAIL_W, true)
+  })
   root.append(resizer)
+
+  // Always-available expand toggle shown in narrow 28px strip so user can open/resize Review Notes even with PDF wide
+  const narrowExpandBtn = document.createElement('button')
+  narrowExpandBtn.type = 'button'
+  narrowExpandBtn.className = 'lt-icon-btn lt-rail-narrow-expand'
+  narrowExpandBtn.title = uiText('railAriaLabel')
+  narrowExpandBtn.setAttribute('aria-label', uiText('railAriaLabel'))
+  narrowExpandBtn.append(createIcon('rail', 'lt-icon lt-icon-sm'))
+  narrowExpandBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    overlayExpanded = true
+    updateNarrowClasses()
+    applyEffectiveRailCssWidth()
+    refreshAll()
+    currentTabBtn.focus()
+  })
+  root.append(narrowExpandBtn)
+
+  const onOverlayKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && open && narrowMode && overlayExpanded) {
+      e.preventDefault()
+      overlayExpanded = false
+      updateNarrowClasses()
+      applyEffectiveRailCssWidth()
+      refreshAll()
+      viewRef?.focus()
+    }
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('keydown', onOverlayKeyDown)
+  }
 
   // ---- Header
   const header = document.createElement('header')
@@ -1749,6 +1846,9 @@ export function createReviewRail(options: ReviewRailOptions): ReviewRailControll
     },
     destroy() {
       activeDragCleanup?.()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('keydown', onOverlayKeyDown)
+      }
       clearInterval(timeTimer)
       widthObserver?.disconnect()
       cardResizeObserver?.disconnect()

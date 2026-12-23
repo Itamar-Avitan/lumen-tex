@@ -135,11 +135,14 @@ export interface FileSessionController {
   setPrimaryState(state: EditorState): void
   getPrimaryState(): EditorState
   getPrimaryText(): string
+  getPrimaryEditGen(): number
   getSecondary(rel: string): SecondarySession | undefined
   listSecondaries(): ReadonlyMap<string, SecondarySession>
-  noteLocalEdit(rel: string, getText: () => string): void
+  noteLocalEdit(rel: string, getText: () => string, docLength?: number): void
   switchToFile(rel: string): Promise<boolean>
   saveActiveFile(opts?: { compilePrimary?: boolean; ifDirty?: boolean }): Promise<void>
+  saveSecondaryFile(rel: string): Promise<boolean>
+  closeSecondary(rel: string, opts?: { saveFirst?: boolean; nextActiveRel?: string }): Promise<boolean>
   restoreSecondaryDrafts(): Promise<void>
   reconcileExternalFileUpdate(rel: string, text: string, sha256: string, opts?: { mode?: 'merge' | 'replace' }): void
   snapshotActiveState(): void
@@ -527,6 +530,69 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     await enqueueSecondarySave(sec, { ifDirty: opts.ifDirty })
   }
 
+  async function saveSecondaryFile(rel: string): Promise<boolean> {
+    if (destroyed) return false
+    const clean = normRel(rel)
+    if (!clean || clean === loc.primaryRelPath) return true
+    const sec = secondaryFiles.get(clean)
+    if (!sec || !loc.sessionId) return true
+    if (!sec.dirty && currentBufferText(clean) === sec.baseText) return true
+    await enqueueSecondarySave(sec, { ifDirty: true })
+    if (destroyed) return false
+    const after = secondaryFiles.get(clean)
+    return !after || !after.dirty
+  }
+
+  async function closeSecondary(
+    rel: string,
+    opts: { saveFirst?: boolean; nextActiveRel?: string } = {}
+  ): Promise<boolean> {
+    if (destroyed) return false
+    const clean = normRel(rel)
+    if (!clean || clean === loc.primaryRelPath) return false
+    const sec = secondaryFiles.get(clean)
+    if (sec && opts.saveFirst && sec.dirty) {
+      const saved = await saveSecondaryFile(clean)
+      if (!saved || destroyed) return false
+    }
+
+    const wasActive = activeRel === clean
+    const hadSec = secondaryFiles.has(clean)
+    const wasDirty = Boolean(secondaryFiles.get(clean)?.dirty)
+    if (hadSec) {
+      secondaryFiles.delete(clean)
+    }
+    const timer = draftTimers.get(clean)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      draftTimers.delete(clean)
+    }
+    if (loc.projectDir) {
+      await deps.storage
+        .delete(draftStorageKey(loc.hostId, loc.workspaceId, loc.projectDir, clean))
+        .catch(() => undefined)
+      if (isLocalHostIdentity(loc.hostId)) {
+        await deps.storage.delete(legacyDraftStorageKey(loc.projectDir, clean)).catch(() => undefined)
+      }
+    }
+
+    if (wasActive) {
+      const fallback = opts.nextActiveRel ? normRel(opts.nextActiveRel) : ''
+      if (fallback && fallback !== clean && (fallback === loc.primaryRelPath || secondaryFiles.has(fallback))) {
+        await switchToFile(fallback)
+      } else if (primaryState) {
+        activeRel = loc.primaryRelPath
+        deps.setViewState(primaryState)
+        deps.onFileSwitched(activeRel)
+        deps.focusView()
+      }
+    }
+
+    updateDirtyIndicators()
+    if (hadSec || wasDirty) deps.onOverlaySyncNeeded(50)
+    return true
+  }
+
   async function restoreSecondaryDrafts(): Promise<void> {
     if (destroyed || !loc.projectDir || !loc.sessionId) return
     const sessionId = loc.sessionId
@@ -629,6 +695,13 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     setLocation(next) {
       const normalizedPrimary = normRel(next.primaryRelPath)
       const prevPrimary = loc.primaryRelPath
+      const prevProjKey = canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir)
+      const nextProjKey = canonicalProjectKey(next.hostId, next.workspaceId, next.projectDir)
+      if (prevProjKey !== nextProjKey) {
+        inFlightReads.clear()
+        switchEpoch += 1
+        mutationEpoch += 1
+      }
       loc = {
         ...next,
         primaryRelPath: normalizedPrimary
@@ -662,6 +735,10 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
       return activeRel === loc.primaryRelPath ? currentActiveText() : readDocText(primaryState)
     },
 
+    getPrimaryEditGen() {
+      return primaryEditGen
+    },
+
     getSecondary(rel) {
       return secondaryFiles.get(normRel(rel))
     },
@@ -670,20 +747,25 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
       return secondaryFiles
     },
 
-    noteLocalEdit(rel, getText) {
+    noteLocalEdit(rel, getText, docLength) {
       if (destroyed) return
       const clean = normRel(rel)
       if (clean === loc.primaryRelPath) {
         primaryEditGen += 1
-        void primaryEditGen
         deps.onPrimaryChange(getText())
       } else {
         const sec = secondaryFiles.get(clean)
         if (sec) {
           sec.editGen += 1
-          const text = getText()
-          sec.dirty = text !== sec.baseText
-          updateDirtyIndicators()
+          const prevDirty = sec.dirty
+          const nextDirty =
+            docLength !== undefined && docLength !== sec.baseText.length
+              ? true
+              : getText() !== sec.baseText
+          sec.dirty = nextDirty
+          if (nextDirty !== prevDirty) {
+            updateDirtyIndicators()
+          }
           scheduleSecondaryDraftSave(clean)
         }
       }
@@ -692,6 +774,8 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
 
     switchToFile,
     saveActiveFile,
+    saveSecondaryFile,
+    closeSecondary,
     restoreSecondaryDrafts,
 
     reconcileExternalFileUpdate(rel, text, sha256, opts = {}) {

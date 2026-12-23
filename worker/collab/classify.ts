@@ -1,5 +1,8 @@
 // Pure git remote URL classifier, credential redactor, and SSH host alias resolver.
 import { spawn } from 'node:child_process'
+import { stat } from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import type { GitRemoteInfo, RemoteKind } from '../../src/protocol'
 
 const OVERLEAF_ID_RE = /^([0-9a-f]{24}|[A-Za-z0-9_-]{4,64})(?:\.git)?\/?$/i
@@ -189,11 +192,25 @@ export function extractSshAliasCandidate(rawUrl: string): string | null {
   return host
 }
 
-export function resolveSshAlias(alias: string, timeoutMs = 2000): Promise<string | null> {
+const SSH_ALIAS_CACHE_TTL_MS = 30_000
+const MAX_SSH_ALIAS_CACHE = 64
+const sshAliasCache = new Map<string, { host: string | null; configMtimeMs: number; at: number }>()
+
+export async function resolveSshAlias(alias: string, timeoutMs = 2000): Promise<string | null> {
   if (!alias || !/^[A-Za-z0-9._-]+$/.test(alias) || alias.startsWith('-')) {
-    return Promise.resolve(null)
+    return null
   }
-  return new Promise((resolve) => {
+  const home = process.env.HOME || os.homedir()
+  const configMtimeMs = await stat(path.join(home, '.ssh', 'config'))
+    .then((s) => s.mtimeMs)
+    .catch(() => 0)
+  const cacheKey = `${home}\0${process.env.PATH ?? ''}\0${alias}`
+  const cached = sshAliasCache.get(cacheKey)
+  if (cached && cached.configMtimeMs === configMtimeMs && Date.now() - cached.at < SSH_ALIAS_CACHE_TTL_MS) {
+    return cached.host
+  }
+
+  const resolved = await new Promise<string | null>((resolve) => {
     const child = spawn('ssh', ['-G', alias], {
       shell: false,
       windowsHide: true,
@@ -231,4 +248,11 @@ export function resolveSshAlias(alias: string, timeoutMs = 2000): Promise<string
       resolve(null)
     })
   })
+
+  if (sshAliasCache.size >= MAX_SSH_ALIAS_CACHE) {
+    const oldest = sshAliasCache.keys().next().value
+    if (oldest !== undefined) sshAliasCache.delete(oldest)
+  }
+  sshAliasCache.set(cacheKey, { host: resolved, configMtimeMs, at: Date.now() })
+  return resolved
 }

@@ -2,6 +2,7 @@
 // Portions derived from shakedm100/orca-latex-preview (MIT, © 2026 Shaked M.); modified for Lumen TeX.
 // Local filesystem CompileTransport wrapping worker/tex/* modules.
 import { createHash } from 'node:crypto'
+import type { Dirent } from 'node:fs'
 import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import * as path from 'node:path'
 import type { ProjectData } from '../../src/protocol'
@@ -13,6 +14,7 @@ import { createPreambleCache, type PreambleCache } from '../tex/preamble'
 import { scanProject as localScanProject } from '../tex/project'
 import { createSynctex } from '../tex/synctex'
 import { detectTools as localDetectTools, type DetectedTools } from '../tex/tools'
+import { injectDraftGraphicx } from './pdf-delta'
 import type {
   BuildSynctexState,
   CompileDocumentParams,
@@ -116,7 +118,11 @@ function similarity(a: string, b: string): number {
   return shared / Math.max(left.length, rightLines.length, 1)
 }
 
-async function syncOverlayDir(overlayDir: string, rootDir: string, mergedOverlays: Map<string, string>): Promise<string[]> {
+async function syncOverlayDir(
+  overlayDir: string,
+  rootDir: string,
+  mergedOverlays: Map<string, string>
+): Promise<{ overlayFiles: string[]; overlayBuffers: Map<string, Buffer> }> {
   const desired = new Map<string, { target: string; buf: Buffer; sha256: string }>()
   let rootReal: string | null = null
   for (const [file, text] of mergedOverlays) {
@@ -145,33 +151,43 @@ async function syncOverlayDir(overlayDir: string, rootDir: string, mergedOverlay
   async function pruneDir(dir: string, relPrefix: string): Promise<boolean> {
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
     let hasEntries = false
+    const tasks: Array<Promise<void>> = []
     for (const entry of entries) {
       const full = path.join(dir, entry.name)
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
       if (entry.isDirectory() && !entry.isSymbolicLink()) {
-        const nonEmpty = await pruneDir(full, rel)
-        if (!nonEmpty) {
-          await rm(full, { recursive: true, force: true }).catch(() => {})
-        } else {
-          hasEntries = true
-        }
+        tasks.push(
+          pruneDir(full, rel).then(async (nonEmpty) => {
+            if (!nonEmpty) {
+              await rm(full, { recursive: true, force: true }).catch(() => {})
+            } else {
+              hasEntries = true
+            }
+          })
+        )
       } else if (!desired.has(rel)) {
-        await rm(full, { force: true }).catch(() => {})
+        tasks.push(rm(full, { force: true }).catch(() => {}))
       } else {
         hasEntries = true
       }
     }
+    if (tasks.length > 0) await Promise.all(tasks)
     return hasEntries
   }
   await pruneDir(overlayDir, '')
 
-  for (const { target, buf, sha256 } of desired.values()) {
-    const existing = await readFile(target).catch(() => null)
-    if (existing && sha256Hex(existing) === sha256) continue
-    await mkdir(path.dirname(target), { recursive: true })
-    await writeFile(target, buf)
-  }
-  return [...desired.keys()].sort()
+  await Promise.all(
+    [...desired.values()].map(async ({ target, buf, sha256 }) => {
+      const existing = await readFile(target).catch(() => null)
+      if (existing && sha256Hex(existing) === sha256) return
+      await mkdir(path.dirname(target), { recursive: true })
+      await writeFile(target, buf)
+    })
+  )
+
+  const overlayBuffers = new Map<string, Buffer>()
+  for (const [rel, item] of desired) overlayBuffers.set(rel, item.buf)
+  return { overlayFiles: [...desired.keys()].sort(), overlayBuffers }
 }
 
 async function removeEntry(target: string): Promise<void> {
@@ -318,6 +334,7 @@ async function buildWorkDir(
   opts: {
     outDir?: string
     ensureRealDirs?: string[]
+    overlayBuffers?: Map<string, Buffer>
     symlinkFn?: (target: string, dest: string) => Promise<void>
     maxCopyFiles?: number
     maxCopyBytes?: number
@@ -355,6 +372,17 @@ async function buildWorkDir(
     maxBytes: opts.maxCopyBytes ?? MAX_WORK_COPY_BYTES
   }
 
+  const writeOverlayTarget = async (ovRel: string, dst: string, dstEntry: Dirent | undefined) => {
+    if (dstEntry && (dstEntry.isSymbolicLink() || dstEntry.isDirectory())) {
+      await removeEntry(dst)
+    }
+    const ovBuf = opts.overlayBuffers?.get(ovRel) ?? (await readFile(path.join(overlayDir, ...ovRel.split('/'))))
+    const dstBuf = dstEntry && !dstEntry.isSymbolicLink() && dstEntry.isFile() ? await readFile(dst).catch(() => null) : null
+    if (!dstBuf || Buffer.compare(ovBuf, dstBuf) !== 0) {
+      await writeFile(dst, ovBuf)
+    }
+  }
+
   const sortedDirs = [...ancestorDirs].sort((a, b) => a.length - b.length || a.localeCompare(b))
   for (const relDir of sortedDirs) {
     const srcDir = relDir ? path.join(rootDir, ...relDir.split('/')) : rootDir
@@ -379,9 +407,18 @@ async function buildWorkDir(
     }
     await mkdir(dstDir, { recursive: true })
 
+    const [srcEntries, existingDirents] = await Promise.all([
+      readdir(srcDir, { withFileTypes: true }).catch(() => [] as Dirent[]),
+      readdir(dstDir, { withFileTypes: true }).catch(() => [] as Dirent[])
+    ])
+    const dstEntryMap = new Map<string, Dirent>()
+    for (const d of existingDirents) dstEntryMap.set(d.name, d)
+
     const expectedNames = new Set<string>()
-    const srcEntries = await readdir(srcDir, { withFileTypes: true }).catch(() => [])
     const activeAncestors = new Set<string>([rootReal, srcDirReal])
+    const symlinkOrOverlayTasks: Array<Promise<void>> = []
+    const fallbackEntries: Array<{ name: string; src: string; dst: string }> = []
+
     for (const entry of srcEntries) {
       const name = entry.name
       const entryRel = relDir ? `${relDir}/${name}` : name
@@ -390,64 +427,69 @@ async function buildWorkDir(
       if (srcResolved === workResolved || srcResolved === overlayResolved) continue
       expectedNames.add(name)
       const dst = path.join(dstDir, name)
+      const dstEntry = dstEntryMap.get(name)
+
       if (ancestorDirs.has(entryRel)) {
-        const st = await lstat(dst).catch(() => null)
-        if (st && (st.isSymbolicLink() || !st.isDirectory())) await removeEntry(dst)
-        await mkdir(dst, { recursive: true })
+        symlinkOrOverlayTasks.push(
+          (async () => {
+            if (dstEntry && (dstEntry.isSymbolicLink() || !dstEntry.isDirectory())) {
+              await removeEntry(dst)
+            }
+            await mkdir(dst, { recursive: true })
+          })()
+        )
       } else if (overlaidSet.has(entryRel)) {
-        const ovFile = path.join(overlayDir, ...entryRel.split('/'))
-        const st = await lstat(dst).catch(() => null)
-        if (st && (st.isSymbolicLink() || st.isDirectory())) await removeEntry(dst)
-        const [ovBuf, dstBuf] = await Promise.all([
-          readFile(ovFile),
-          readFile(dst).catch(() => null)
-        ])
-        if (!dstBuf || Buffer.compare(ovBuf, dstBuf) !== 0) {
-          await copyFile(ovFile, dst)
-        }
+        symlinkOrOverlayTasks.push(writeOverlayTarget(entryRel, dst, dstEntry))
       } else {
-        const existingLink = await readlink(dst).catch(() => null)
-        if (existingLink === src) continue
-        try {
-          await removeEntry(dst)
-          await symlinkFn(src, dst)
-        } catch {
-          const staged = await copyEntryFallback(src, dst, rootReal, skipRealPaths, activeAncestors, budget)
-          if (!staged) {
-            expectedNames.delete(name)
-            await removeEntry(dst)
-          }
-        }
+        symlinkOrOverlayTasks.push(
+          (async () => {
+            if (dstEntry?.isSymbolicLink()) {
+              const existingLink = await readlink(dst).catch(() => null)
+              if (existingLink === src) return
+            }
+            if (dstEntry) await removeEntry(dst)
+            try {
+              await symlinkFn(src, dst)
+            } catch {
+              fallbackEntries.push({ name, src, dst })
+            }
+          })()
+        )
+      }
+    }
+
+    await Promise.all(symlinkOrOverlayTasks)
+
+    for (const fb of fallbackEntries) {
+      const staged = await copyEntryFallback(fb.src, fb.dst, rootReal, skipRealPaths, activeAncestors, budget)
+      if (!staged) {
+        expectedNames.delete(fb.name)
+        await removeEntry(fb.dst)
       }
     }
 
     // Materialize overlaid files in relDir that do not yet exist on disk
+    const extraOverlayTasks: Array<Promise<void>> = []
     for (const ovRel of overlaidSet) {
       const parent = path.posix.dirname(ovRel)
       const normParent = parent === '.' ? '' : parent
       if (normParent !== relDir) continue
       const name = path.posix.basename(ovRel)
+      if (expectedNames.has(name)) continue
       expectedNames.add(name)
       const dst = path.join(dstDir, name)
-      const ovFile = path.join(overlayDir, ...ovRel.split('/'))
-      const st = await lstat(dst).catch(() => null)
-      if (st && (st.isSymbolicLink() || st.isDirectory())) await removeEntry(dst)
-      const [ovBuf, dstBuf] = await Promise.all([
-        readFile(ovFile),
-        readFile(dst).catch(() => null)
-      ])
-      if (!dstBuf || Buffer.compare(ovBuf, dstBuf) !== 0) {
-        await copyFile(ovFile, dst)
-      }
+      extraOverlayTasks.push(writeOverlayTarget(ovRel, dst, dstEntryMap.get(name)))
     }
+    if (extraOverlayTasks.length > 0) await Promise.all(extraOverlayTasks)
 
     // Prune stale entries in dstDir
-    const existingEntries = await readdir(dstDir).catch(() => [])
-    for (const existing of existingEntries) {
+    const pruneTasks: Array<Promise<void>> = []
+    for (const existing of dstEntryMap.keys()) {
       if (!expectedNames.has(existing)) {
-        await removeEntry(path.join(dstDir, existing))
+        pruneTasks.push(removeEntry(path.join(dstDir, existing)))
       }
     }
+    if (pruneTasks.length > 0) await Promise.all(pruneTasks)
   }
 }
 
@@ -611,6 +653,8 @@ export class LocalTransport implements CompileTransport {
     ctx,
     engine,
     useLatexmk = true,
+    fastPass = false,
+    draftMode = false,
     shellEscape = false,
     trustProjectLatexmkrc = false,
     precompilePreamble = true,
@@ -625,6 +669,13 @@ export class LocalTransport implements CompileTransport {
     const outDir = ctx.outDir || (outSetting ? path.resolve(ctx.rootDir, outSetting) : path.join(ctx.rootDir, 'out'))
     const overlayDir = ctx.overlayDir
     const mergedOverlays = mergeOverlays(overlays, virtualOverlays)
+    if (draftMode) {
+      const currentMain = mergedOverlays.get(ctx.root) ?? (await readFile(ctx.root, 'utf8').catch(() => null))
+      if (typeof currentMain === 'string') {
+        const drafted = injectDraftGraphicx(currentMain)
+        if (drafted !== currentMain) mergedOverlays.set(ctx.root, drafted)
+      }
+    }
 
     await mkdir(outDir, { recursive: true })
     const projReal = ctx.projectDir ? await realpath(ctx.projectDir).catch(() => path.resolve(ctx.projectDir)) : null
@@ -633,22 +684,39 @@ export class LocalTransport implements CompileTransport {
     const relRootFromProj = useProjHierarchy ? path.relative(projReal!, rootReal) : ''
     const stageBaseDir = useProjHierarchy ? projReal! : ctx.rootDir
 
-    const overlayFiles = await syncOverlayDir(overlayDir, stageBaseDir, mergedOverlays)
+    const [{ overlayFiles, overlayBuffers }, { dirs }] = await Promise.all([
+      syncOverlayDir(overlayDir, stageBaseDir, mergedOverlays),
+      scanTex(ctx.rootDir, true)
+    ])
     const workDirPath = `${path.resolve(overlayDir)}-work`
     let activeWorkDir: string | undefined
     let activeOverlayDir = overlayDir
+
+    const outSubdirs = dirs
+      .map((dir) => path.relative(ctx.rootDir, dir))
+      .filter((rel) => rel && !rel.startsWith('..'))
+      .map((rel) => path.join(outDir, rel))
+
+    const ensureSubdirsPromise =
+      outSubdirs.length > 0 ? Promise.all(outSubdirs.map((d) => mkdir(d, { recursive: true }))) : Promise.resolve([])
+
     if (overlayFiles.length > 0) {
       try {
-        await buildWorkDir(workDirPath, stageBaseDir, overlayDir, overlayFiles, {
-          outDir,
-          ensureRealDirs: relRootFromProj ? [relRootFromProj] : undefined,
-          symlinkFn: this.symlinkFn,
-          maxCopyFiles: this.maxWorkCopyFiles,
-          maxCopyBytes: this.maxWorkCopyBytes
-        })
+        await Promise.all([
+          buildWorkDir(workDirPath, stageBaseDir, overlayDir, overlayFiles, {
+            outDir,
+            ensureRealDirs: relRootFromProj ? [relRootFromProj] : undefined,
+            overlayBuffers,
+            symlinkFn: this.symlinkFn,
+            maxCopyFiles: this.maxWorkCopyFiles,
+            maxCopyBytes: this.maxWorkCopyBytes
+          }),
+          ensureSubdirsPromise
+        ])
         activeWorkDir = relRootFromProj ? path.join(workDirPath, relRootFromProj) : workDirPath
         activeOverlayDir = relRootFromProj ? path.join(overlayDir, relRootFromProj) : overlayDir
       } catch (err) {
+        await ensureSubdirsPromise.catch(() => {})
         await rm(workDirPath, { recursive: true, force: true }).catch(() => {})
         const msg = err instanceof Error ? err.message : String(err)
         return {
@@ -680,13 +748,12 @@ export class LocalTransport implements CompileTransport {
         }
       }
     } else {
-      await rm(workDirPath, { recursive: true, force: true }).catch(() => {})
-    }
-
-    const { dirs } = await scanTex(ctx.rootDir, true)
-    for (const dir of dirs) {
-      const rel = path.relative(ctx.rootDir, dir)
-      if (!rel.startsWith('..')) await mkdir(path.join(outDir, rel), { recursive: true })
+      await Promise.all([
+        lstat(workDirPath)
+          .then(() => rm(workDirPath, { recursive: true, force: true }).catch(() => {}))
+          .catch(() => {}),
+        ensureSubdirsPromise
+      ])
     }
 
     const res = await localCompileDocument({
@@ -696,6 +763,8 @@ export class LocalTransport implements CompileTransport {
       tex: toolInfo.tex,
       searchDirs: toolInfo.dirs,
       useLatexmk,
+      fastPass,
+      draftMode,
       outDir,
       projectDir: ctx.projectDir,
       overlayDir: activeOverlayDir,

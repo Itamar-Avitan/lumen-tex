@@ -37,6 +37,14 @@ export interface GithubPublishResultItem {
   message?: string
 }
 
+export interface PushExecuteResult {
+  ok?: boolean
+  message?: string
+  refreshedPreflight?: PushPreflight
+  behind?: number
+  authError?: boolean
+}
+
 export interface ReviewDrawerOptions {
   // Legacy optional shims (removed in M6 cleanup)
   onAddComment?: (text: string) => Promise<void> | void
@@ -69,7 +77,7 @@ export interface ReviewDrawerOptions {
 
   // Push Risk Preflight
   onRequestPushPreflight?: () => Promise<PushPreflight | null> | PushPreflight | null
-  onExecutePush?: (preflightId: string, acknowledgeRisk: boolean) => Promise<void> | void
+  onExecutePush?: (preflightId: string, acknowledgeRisk: boolean) => Promise<PushExecuteResult | void> | void
   onCommitAndPush?: (params: {
     paths: string[]
     message: string
@@ -95,6 +103,7 @@ export interface ReviewDrawerOptions {
   }) => Promise<{ results: GithubPublishResultItem[] } | void>
   onOpenExternalUrl?: (url: string) => void
 
+  onOpenChanged?: (open: boolean) => void
   onClose?: () => void
 }
 
@@ -112,7 +121,7 @@ export interface ReviewDrawerController {
   setCollabStatus(status: CollabStatus | null): void
   setGithubPrs(prs: GithubPrRef[]): void
   openGithubPublishDialog(items?: { threads?: ReviewThread[]; suggestions?: ReviewSuggestion[] }): void
-  openPushPreflightDialog(preflight: PushPreflight): void
+  openPushPreflightDialog(preflight: PushPreflight, initialErrorMessage?: string): void
   setGitLog(data: { isGitRepo: boolean; branch: string | null; head: string | null; commits: GitCommitInfo[] }): void
   setGitDiff(data: { isGitRepo: boolean; baseRev: string; targetRev: string; files: GitDiffFile[] }): void
   setVisualDiffStatus(status: { state: 'idle' | 'running' | 'ready' | 'failed'; message?: string }): void
@@ -201,7 +210,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   gitRefreshBtn.className = 'lt-btn lt-btn-sm'
   const gitRefreshText = document.createTextNode(uiText('refreshLog'))
   gitRefreshBtn.append(createIcon('refresh'), gitRefreshText)
-  gitRefreshBtn.addEventListener('click', () => void options.onRefreshGitLog())
+  gitRefreshBtn.addEventListener('click', () => runGuarded('gitRefresh', gitRefreshBtn, () => options.onRefreshGitLog()))
   gitHeaderRow.append(gitRepoLabel, gitRefreshBtn)
 
   const revGrid = document.createElement('div')
@@ -231,7 +240,9 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   sourceDiffBtn.className = 'lt-btn lt-btn-sm'
   sourceDiffBtn.textContent = uiText('showSourceDiff')
   sourceDiffBtn.addEventListener('click', () => {
-    void options.onLoadGitDiff(baseSelect.value || 'HEAD~1', targetSelect.value || 'WORKTREE')
+    runGuarded('sourceDiff', sourceDiffBtn, () =>
+      options.onLoadGitDiff(baseSelect.value || 'HEAD~1', targetSelect.value || 'WORKTREE')
+    )
   })
 
   const visualDiffBtn = document.createElement('button')
@@ -240,7 +251,9 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   const visualDiffText = document.createTextNode(uiText('generateVisualDiffBtn'))
   visualDiffBtn.append(createIcon('diff'), visualDiffText)
   visualDiffBtn.addEventListener('click', () => {
-    void options.onGenerateVisualDiffPdf(baseSelect.value || 'HEAD~1', targetSelect.value || 'WORKTREE')
+    runGuarded('visualDiff', visualDiffBtn, () =>
+      options.onGenerateVisualDiffPdf(baseSelect.value || 'HEAD~1', targetSelect.value || 'WORKTREE')
+    )
   })
   gitBtns.append(sourceDiffBtn, visualDiffBtn)
 
@@ -287,7 +300,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   ghSyncTurnOffBtn.className = 'lt-btn lt-btn-sm'
   ghSyncTurnOffBtn.textContent = uiText('ghTurnOffSync')
   ghSyncTurnOffBtn.addEventListener('click', () => {
-    void options.onSetGithubSync?.(false)
+    runGuarded('ghSyncTurnOff', ghSyncTurnOffBtn, () => options.onSetGithubSync?.(false), setGhError)
   })
   ghSyncLine.append(ghSyncLineText, ghSyncTurnOffBtn)
 
@@ -297,7 +310,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   ghSyncBtn.type = 'button'
   ghSyncBtn.className = 'lt-btn lt-btn-sm'
   ghSyncBtn.textContent = uiText('ghSyncNow')
-  ghSyncBtn.addEventListener('click', () => void options.onSyncGithubPr?.())
+  ghSyncBtn.addEventListener('click', () => runGuarded('ghSync', ghSyncBtn, () => options.onSyncGithubPr?.(), setGhError))
 
   const ghOpenPublishBtn = document.createElement('button')
   ghOpenPublishBtn.type = 'button'
@@ -309,7 +322,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   ghUnlinkBtn.className = 'lt-btn lt-btn-sm'
   ghUnlinkBtn.textContent = uiText('ghUnlink')
   ghUnlinkBtn.hidden = true
-  ghUnlinkBtn.addEventListener('click', () => void options.onLinkGithubPr?.(null))
+  ghUnlinkBtn.addEventListener('click', () => runGuarded('ghUnlink', ghUnlinkBtn, () => options.onLinkGithubPr?.(null), setGhError))
 
   const ghOpenUrlBtn = document.createElement('button')
   ghOpenUrlBtn.type = 'button'
@@ -370,12 +383,15 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     const titleVal = ghCreateTitleInput.value.trim() || 'Review from Lumen TeX'
     const baseVal = ghCreateBaseInput.value.trim() || undefined
     const mode = ghCreateModeSelect.value === 'whole-document' ? 'whole-document' : 'changes'
-    void options.onCreateGithubPr?.({
-      title: titleVal,
-      base: baseVal,
-      draft: ghDraftCheckbox.checked,
-      mode
-    })
+    runGuarded('ghCreate', ghCreateBtn, () =>
+      options.onCreateGithubPr?.({
+        title: titleVal,
+        base: baseVal,
+        draft: ghDraftCheckbox.checked,
+        mode
+      }),
+      setGhError
+    )
   })
   ghCreateOptsRow.append(ghCreateModeSelect, ghCreateBaseInput, ghDraftLabel, ghCreateBtn)
   ghCreateBox.append(ghCreateTitleLbl, ghCreateOptsRow)
@@ -424,7 +440,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   olRefreshBtn.className = 'lt-btn lt-btn-sm'
   const olRefreshText = document.createTextNode(uiText('overleafCheckStatus'))
   olRefreshBtn.append(createIcon('refresh'), olRefreshText)
-  olRefreshBtn.addEventListener('click', () => void options.onRefreshOverleafStatus())
+  olRefreshBtn.addEventListener('click', () => runGuarded('olRefresh', olRefreshBtn, () => options.onRefreshOverleafStatus(), setOlError))
   olHeadBtns.append(olRefreshBtn)
   olHead.append(olTitle, olHeadBtns)
 
@@ -438,30 +454,32 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   olFetchBtn.type = 'button'
   olFetchBtn.className = 'lt-btn lt-btn-sm'
   olFetchBtn.textContent = uiText('collabFetch')
-  olFetchBtn.addEventListener('click', () => void options.onFetchOverleaf?.())
+  olFetchBtn.addEventListener('click', () => runGuarded('olFetch', olFetchBtn, () => options.onFetchOverleaf?.(), setOlError))
 
   const olPullBtn = document.createElement('button')
   olPullBtn.type = 'button'
   olPullBtn.className = 'lt-btn lt-btn-sm'
   olPullBtn.textContent = uiText('collabPull')
-  olPullBtn.addEventListener('click', () => void options.onPullOverleaf?.('ff-only'))
+  olPullBtn.addEventListener('click', () => runGuarded('olPull', olPullBtn, () => options.onPullOverleaf?.('ff-only'), setOlError))
 
   const olMergeBtn = document.createElement('button')
   olMergeBtn.type = 'button'
   olMergeBtn.className = 'lt-btn lt-btn-sm'
   olMergeBtn.textContent = uiText('collabPullMerge')
   olMergeBtn.addEventListener('click', () => {
-    if (options.onOpenMerge) void options.onOpenMerge()
-    else void options.onPullOverleaf?.('merge')
+    if (options.onOpenMerge) runGuarded('olMerge', olMergeBtn, () => options.onOpenMerge?.(), setOlError)
+    else runGuarded('olMerge', olMergeBtn, () => options.onPullOverleaf?.('merge'), setOlError)
   })
 
   const olPushBtn = document.createElement('button')
   olPushBtn.type = 'button'
   olPushBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
   olPushBtn.textContent = uiText('collabPush')
-  olPushBtn.addEventListener('click', async () => {
-    const preflight = await options.onRequestPushPreflight?.()
-    if (preflight) openPushPreflightDialog(preflight)
+  olPushBtn.addEventListener('click', () => {
+    runGuarded('olPush', olPushBtn, async () => {
+      const preflight = await options.onRequestPushPreflight?.()
+      if (preflight && dialogHost.hidden) openPushPreflightDialog(preflight)
+    }, setOlError)
   })
   olSyncRow.append(olFetchBtn, olPullBtn, olMergeBtn, olPushBtn)
 
@@ -486,21 +504,25 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   olTokenSave.type = 'button'
   olTokenSave.className = 'lt-btn lt-btn-sm'
   olTokenSave.textContent = uiText('overleafSaveBtn')
-  olTokenSave.addEventListener('click', async () => {
+  olTokenSave.addEventListener('click', () => {
     const val = olTokenInput.value.trim()
     if (!val || !options.onSaveOverleafSecret) return
-    await options.onSaveOverleafSecret('overleaf_git_token', val)
-    olTokenInput.value = ''
-    await options.onRefreshOverleafStatus()
+    runGuarded('olToken', olTokenSave, async () => {
+      await options.onSaveOverleafSecret?.('overleaf_git_token', val)
+      olTokenInput.value = ''
+      await options.onRefreshOverleafStatus()
+    }, setOlError)
   })
   const olTokenClear = document.createElement('button')
   olTokenClear.type = 'button'
   olTokenClear.className = 'lt-btn lt-btn-sm'
   olTokenClear.textContent = uiText('overleafSaveClear')
-  olTokenClear.addEventListener('click', async () => {
+  olTokenClear.addEventListener('click', () => {
     if (!options.onClearOverleafSecret) return
-    await options.onClearOverleafSecret('overleaf_git_token')
-    await options.onRefreshOverleafStatus()
+    runGuarded('olToken', olTokenClear, async () => {
+      await options.onClearOverleafSecret?.('overleaf_git_token')
+      await options.onRefreshOverleafStatus()
+    }, setOlError)
   })
   olTokenRow.append(olTokenInput, olTokenSave, olTokenClear)
   olTokenDetails.append(olTokenSummary, olTokenRow)
@@ -536,10 +558,48 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
   let lastVisualDiffStatus: { state: 'idle' | 'running' | 'ready' | 'failed'; message?: string } | null = null
   let lastOverleafStatus: OverleafStatusInfo | null | undefined = undefined
   let dialogFocusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
+  const busyKeys = new Set<string>()
+
+  function setGhError(msg: string) {
+    ghMsgBox.hidden = false
+    ghMsgBox.className = 'lt-inline-status is-failed'
+    ghMsgBox.textContent = msg
+  }
+
+  function setOlError(msg: string) {
+    olMsgBox.hidden = false
+    olMsgBox.className = 'lt-inline-status is-failed'
+    olMsgBox.textContent = msg
+  }
+
+  function runGuarded(
+    key: string,
+    btn: HTMLButtonElement,
+    fn: () => Promise<unknown> | unknown,
+    onError?: (msg: string) => void
+  ): void {
+    if (busyKeys.has(key) || btn.disabled) return
+    busyKeys.add(key)
+    btn.disabled = true
+    btn.setAttribute('aria-busy', 'true')
+    void Promise.resolve()
+      .then(() => fn())
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        onError?.(msg)
+      })
+      .finally(() => {
+        busyKeys.delete(key)
+        btn.disabled = false
+        btn.removeAttribute('aria-busy')
+      })
+  }
 
   function setOpen(next: boolean) {
+    const changed = open !== next
     open = next
     root.hidden = !next
+    if (changed) options.onOpenChanged?.(next)
   }
 
   function setTab(tab: ReviewTab) {
@@ -634,23 +694,19 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
       linkBtn.type = 'button'
       linkBtn.className = 'lt-btn lt-btn-sm'
       linkBtn.textContent = uiText('ghLinkPr')
-      linkBtn.addEventListener('click', () => void options.onLinkGithubPr?.(pr.number))
+      linkBtn.addEventListener('click', () => runGuarded(`ghLink:${pr.number}`, linkBtn, () => options.onLinkGithubPr?.(pr.number), setGhError))
       row.append(info, linkBtn)
       ghPrPickerList.append(row)
     }
   }
 
-  ghListBtn.addEventListener('click', async () => {
+  ghListBtn.addEventListener('click', () => {
     if (!options.onListGithubPrs) return
-    try {
-      const prs = await options.onListGithubPrs({ state: 'open' })
+    runGuarded('ghList', ghListBtn, async () => {
+      const prs = await options.onListGithubPrs?.({ state: 'open' })
       currentPrs = prs ?? []
       renderPrPicker()
-    } catch (err) {
-      ghMsgBox.hidden = false
-      ghMsgBox.className = 'lt-inline-status is-failed'
-      ghMsgBox.textContent = err instanceof Error ? err.message : 'Failed to list PRs.'
-    }
+    }, setGhError)
   })
 
   function openGithubPublishDialog(items?: { threads?: ReviewThread[]; suggestions?: ReviewSuggestion[] }) {
@@ -789,7 +845,7 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
 
   ghOpenPublishBtn.addEventListener('click', () => openGithubPublishDialog())
 
-  function openPushPreflightDialog(preflight: PushPreflight) {
+  function openPushPreflightDialog(preflight: PushPreflight, initialErrorMessage?: string) {
     setOpen(true)
     dialogHost.replaceChildren()
     dialogHost.hidden = false
@@ -856,8 +912,32 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
 
     if (preflight.blocked) {
       const blockedBox = document.createElement('div')
-      blockedBox.className = 'lt-inline-status is-failed'
-      blockedBox.textContent = preflight.blocked
+      blockedBox.className = 'lt-inline-status is-failed lt-row-between'
+      const blockedTxt = document.createElement('span')
+      blockedTxt.textContent = preflight.blocked
+      blockedBox.append(blockedTxt)
+      if (preflight.behind > 0 && (options.onOpenMerge || options.onPullOverleaf)) {
+        const pullMergeBtn = document.createElement('button')
+        pullMergeBtn.type = 'button'
+        pullMergeBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+        pullMergeBtn.textContent = uiText('collabPullMergeCta')
+        pullMergeBtn.addEventListener('click', () => {
+          closeDialog()
+          if (options.onOpenMerge) void options.onOpenMerge()
+          else void options.onPullOverleaf?.('merge')
+        })
+        blockedBox.append(pullMergeBtn)
+      } else if (/401|403|unauthorized|authentication|token/i.test(preflight.blocked) && options.onOpenCollabWizard) {
+        const setupBtn = document.createElement('button')
+        setupBtn.type = 'button'
+        setupBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+        setupBtn.textContent = uiText('collabOpenSetupCta')
+        setupBtn.addEventListener('click', () => {
+          closeDialog()
+          options.onOpenCollabWizard?.()
+        })
+        blockedBox.append(setupBtn)
+      }
       dBody.append(blockedBox)
     }
 
@@ -978,7 +1058,13 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
 
     const actionStatus = document.createElement('div')
     actionStatus.className = 'lt-inline-status'
-    actionStatus.hidden = true
+    if (initialErrorMessage) {
+      actionStatus.hidden = false
+      actionStatus.className = 'lt-inline-status is-failed'
+      actionStatus.textContent = initialErrorMessage
+    } else {
+      actionStatus.hidden = true
+    }
 
     if (preflight.reasons.length > 0) {
       const reasonList = document.createElement('ul')
@@ -1125,10 +1211,59 @@ export function createReviewDrawer(options: ReviewDrawerOptions): ReviewDrawerCo
     ackCheckbox?.addEventListener('change', syncPushBtnState)
 
     pushAnywayBtn.addEventListener('click', async () => {
-      if (pushAnywayBtn.disabled) return
+      if (pushAnywayBtn.disabled || actionBusy) return
       const ack = Boolean(ackCheckbox?.checked)
-      closeDialog()
-      await options.onExecutePush?.(preflight.preflightId, ack)
+      actionBusy = true
+      actionStatus.hidden = false
+      actionStatus.className = 'lt-inline-status is-running'
+      actionStatus.textContent = 'Pushing…'
+      syncPushBtnState()
+      try {
+        const res = await options.onExecutePush?.(preflight.preflightId, ack)
+        if (res && typeof res === 'object' && res.ok === false) {
+          if (res.refreshedPreflight) {
+            openPushPreflightDialog(
+              res.refreshedPreflight,
+              res.message || 'Push preflight refreshed — review and push again.'
+            )
+            return
+          }
+          actionStatus.hidden = false
+          actionStatus.className = 'lt-inline-status is-failed lt-row-between'
+          actionStatus.replaceChildren(document.createTextNode(res.message || 'Push failed.'))
+          if (res.behind && res.behind > 0 && (options.onOpenMerge || options.onPullOverleaf)) {
+            const pullMergeBtn = document.createElement('button')
+            pullMergeBtn.type = 'button'
+            pullMergeBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+            pullMergeBtn.textContent = uiText('collabPullMergeCta')
+            pullMergeBtn.addEventListener('click', () => {
+              closeDialog()
+              if (options.onOpenMerge) void options.onOpenMerge()
+              else void options.onPullOverleaf?.('merge')
+            })
+            actionStatus.append(pullMergeBtn)
+          } else if (res.authError && options.onOpenCollabWizard) {
+            const setupBtn = document.createElement('button')
+            setupBtn.type = 'button'
+            setupBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
+            setupBtn.textContent = uiText('collabOpenSetupCta')
+            setupBtn.addEventListener('click', () => {
+              closeDialog()
+              options.onOpenCollabWizard?.()
+            })
+            actionStatus.append(setupBtn)
+          }
+          return
+        }
+        closeDialog()
+      } catch (err) {
+        actionStatus.hidden = false
+        actionStatus.className = 'lt-inline-status is-failed'
+        actionStatus.textContent = err instanceof Error ? err.message : 'Push failed.'
+      } finally {
+        actionBusy = false
+        syncPushBtnState()
+      }
     })
 
     actions.append(cancelBtn)

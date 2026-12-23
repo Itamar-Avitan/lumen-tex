@@ -204,6 +204,7 @@ interface BuildRecord {
   lastCompiledAt?: number
   lastReviewDigest?: string | null
   processingSuggestions?: boolean
+  draftMode?: boolean
 }
 
 interface SessionRecord {
@@ -686,6 +687,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       isRemote,
       hostLabel: hostLabelFor(build),
       upload: build.upload ?? null,
+      ...(build.draftMode ? { draftMode: true } : {}),
       ...(r?.preservedPdf ? { preservedPdf: true } : {}),
       result: r
         ? {
@@ -862,6 +864,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const pendingSavedUpdates: Array<[string, string]> = []
       const pendingSavedDeletes: string[] = []
       let savedOverlayMatched = false
+      const toRead: Array<{ rel: string; full: string }> = []
       for (const rel of changedRels) {
         if (!isBuildAlive(build) || (build.pollGen ?? 0) !== gen) return
         if (build.resultsSourceRel && rel === build.resultsSourceRel) {
@@ -872,19 +875,43 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         const full = path.posix.join(wsPath, rel)
         if (build.overlays.has(full) || build.saved.has(full)) {
+          toRead.push({ rel, full })
+        } else {
+          needRebuildRels.push(rel)
+        }
+      }
+
+      let batchedTexts: Record<string, string | null> | null = null
+      if (toRead.length >= 2 && build.transport.readFiles) {
+        batchedTexts = await build.transport
+          .readFiles(
+            build.workspace!,
+            toRead.map((item) => item.rel),
+            4 * 1024 * 1024
+          )
+          .catch(() => null)
+        if (!isBuildAlive(build) || (build.pollGen ?? 0) !== gen) return
+      }
+
+      for (const { rel, full } of toRead) {
+        if (!isBuildAlive(build) || (build.pollGen ?? 0) !== gen) return
+        let disk: string | null
+        if (batchedTexts !== null) {
+          disk = batchedTexts[rel] ?? null
+        } else {
           const info = await build.transport.statAndReadTex(build.workspace!, full, 4 * 1024 * 1024).catch(() => null)
           if (!isBuildAlive(build) || (build.pollGen ?? 0) !== gen) return
-          const disk = info?.text ?? null
-          pendingDiskTexts.push([full, disk])
-          if (build.overlays.has(full) && disk === build.overlays.get(full)) {
-            pendingOverlayClears.push(full)
-            pendingSavedUpdates.push([full, disk])
-            savedOverlayMatched = true
-            continue
-          }
-          if (!build.overlays.has(full) && disk !== null && disk === build.saved.get(full)) continue
-          pendingSavedDeletes.push(full)
+          disk = info?.text ?? null
         }
+        pendingDiskTexts.push([full, disk])
+        if (build.overlays.has(full) && disk === build.overlays.get(full)) {
+          pendingOverlayClears.push(full)
+          pendingSavedUpdates.push([full, disk])
+          savedOverlayMatched = true
+          continue
+        }
+        if (!build.overlays.has(full) && disk !== null && disk === build.saved.get(full)) continue
+        pendingSavedDeletes.push(full)
         needRebuildRels.push(rel)
       }
       if (!isBuildAlive(build) || (build.pollGen ?? 0) !== gen) return
@@ -975,8 +1002,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const host = workspace.environmentName ?? workspace.environment ?? target?.label ?? target?.configHost ?? target?.host ?? 'remote host'
     const rel = pdfRel(build)
 
-    // Strict gating: only upload when local logparse confirms status === 'ok' (0 errors) AND 0 overlays.
-    if (build.status !== 'ok' || !build.pdf) {
+    // Strict gating: never upload Draft placeholder PDFs, and only upload when status === 'ok' (0 errors) AND 0 overlays.
+    if (build.status !== 'ok' || !build.pdf || build.draftMode) {
       if (build.upload?.state !== 'held') {
         build.upload = { state: 'held', host, file: rel }
         changed(build)
@@ -1276,13 +1303,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           params: Parameters<CompileTransport['compileDocument']>[0] & { virtualOverlays?: Map<string, string> }
         ): ReturnType<CompileTransport['compileDocument']>
       }
-      const [useLatexmk, shellEscape, trustProjectLatexmkrc, precompilePreamble] = await Promise.all([
+      const [useLatexmk, fastLiveCompile, draftMode, shellEscape, trustProjectLatexmkrc, precompilePreamble] = await Promise.all([
         setting('useLatexmk', true),
+        setting('fastLiveCompile', true),
+        setting('draftMode', false),
         setting('shellEscape', false),
         setting('trustProjectLatexmkrc', false),
         setting('precompilePreamble', true)
       ])
       if (!isBuildAlive(build)) return
+      const draftModeChanged = Boolean(build.draftMode) !== Boolean(draftMode)
+      const trig = build.trigger ?? ''
+      const isLiveEditTrigger =
+        trig === 'edited' ||
+        trig === 'typing' ||
+        (trig.startsWith('changed on host:') && !/\.(?:bib|bst|sty|cls|latexmkrc)$/i.test(trig))
+      const hasBibOrStyleOverlay = [...build.overlays.keys()].some((p) => /\.(?:bib|bst|sty|cls)$/i.test(p))
+      const fastPass = Boolean(
+        fastLiveCompile &&
+          !trustProjectLatexmkrc &&
+          !draftModeChanged &&
+          build.pdf &&
+          build.pdf.bytes.length > 0 &&
+          isLiveEditTrigger &&
+          !hasBibOrStyleOverlay
+      )
+      build.draftMode = Boolean(draftMode)
       const result = await compileTransport.compileDocument({
         ctx: {
           workspace: build.workspace,
@@ -1294,6 +1340,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         },
         engine: build.engine,
         useLatexmk,
+        fastPass,
+        draftMode: Boolean(draftMode),
         shellEscape,
         trustProjectLatexmkrc,
         precompilePreamble,
@@ -3252,6 +3300,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         if (key === 'engine') {
           build.engine = await build.transport.chooseEngine(build.root, await setting('engine', 'auto'))
+        }
+        if (key === 'draftMode') {
+          build.trigger = 'draftMode changed'
+          if (build.compiling) build.queued = true
+          else scheduleBuild(build, 40)
         }
       }
     } catch (error) {

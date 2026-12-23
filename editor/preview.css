@@ -261,6 +261,9 @@
   bottom: 14px;
   transform: translateX(-50%);
   z-index: var(--lt-z-popover, 80);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   padding: 6px 12px;
   max-width: calc(100% - 24px);
   text-align: center;
@@ -269,6 +272,20 @@
   color: var(--lt-popover-fg);
   border: 1px solid var(--lt-border);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+
+.lt-toast-success {
+  border-color: var(--lt-ok);
+  background: color-mix(in srgb, var(--lt-ok) 14%, var(--lt-popover));
+}
+
+.lt-toast-error {
+  border-color: var(--lt-danger);
+  background: color-mix(in srgb, var(--lt-danger) 14%, var(--lt-popover));
+}
+
+.lt-toast-action {
+  flex: none;
 }
 
 /* ---- Outline Popover */

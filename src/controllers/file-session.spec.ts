@@ -1106,3 +1106,75 @@ test('saveActiveFile({ ifDirty: true }) skips clean files and deduplicates concu
   assert.equal(ctrl.getSecondary('references.bib')?.dirty, false)
   ctrl.dispose()
 })
+
+test('closeSecondary supports Save & Close and Discard while switching back to adjacent/primary tab', async () => {
+  const storage = makeMemoryStorage()
+  let activeState = EditorState.create({ doc: 'Primary main.tex' })
+  const writes: Array<{ rel: string; text: string }> = []
+
+  const ctrl = createFileSessionController({
+    storage,
+    async readFile(_sid, rel) {
+      return { rel, text: `Initial ${rel}`, sha256: `sha-${rel}`, size: 16, mtimeMs: 1 }
+    },
+    async writeFile(_sid, rel, text) {
+      writes.push({ rel, text })
+      return { ok: true, rel, sha256: `sha-saved-${rel}`, size: text.length, mtimeMs: 2 }
+    },
+    createSecondaryState: ({ text }) => EditorState.create({ doc: text }),
+    getViewState: () => activeState,
+    setViewState: (s) => {
+      activeState = s
+    },
+    focusView: () => {},
+    applyMergedToActiveView: () => {},
+    applyMergedToBackgroundState: (s) => s,
+    flushPrimaryDocument: async () => {},
+    onPrimaryChange: () => {},
+    onDirtyChanged: () => {},
+    onFileSwitched: () => {},
+    onOverlaySyncNeeded: () => {},
+    onAfterSecondarySave: async () => {},
+    onToast: () => {},
+    getEditableProjectRels: () => new Set(['main.tex', 'references.bib', 'sections/method.tex']),
+    messages: { fileMerged: (f) => f, fileMergeConflict: (f) => f, saveFailed: (f, d) => `${f}:${d}` },
+    conflictMarker: CONFLICT_OUTSIDE,
+    draftDebounceMs: 5
+  })
+
+  ctrl.setPrimaryState(activeState)
+  ctrl.setLocation({
+    sessionId: 's1',
+    hostId: 'local',
+    workspaceId: 'ws-1',
+    projectDir: '/paper',
+    primaryRelPath: 'main.tex'
+  })
+
+  await ctrl.switchToFile('references.bib')
+  await ctrl.switchToFile('sections/method.tex')
+  activeState = activeState.update({ changes: { from: 0, to: activeState.doc.length, insert: 'Edited method' } }).state
+  ctrl.noteLocalEdit('sections/method.tex', () => activeState.doc.toString())
+
+  // Save & Close method.tex -> switches to adjacent open tab references.bib
+  const savedClosed = await ctrl.closeSecondary('sections/method.tex', {
+    saveFirst: true,
+    nextActiveRel: 'references.bib'
+  })
+  assert.equal(savedClosed, true)
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].rel, 'sections/method.tex')
+  assert.equal(writes[0].text, 'Edited method')
+  assert.equal(ctrl.getSecondary('sections/method.tex'), undefined)
+  assert.equal(ctrl.getActiveRel(), 'references.bib')
+
+  // Dirty references.bib -> Discard close -> does NOT write and switches back to main.tex
+  activeState = activeState.update({ changes: { from: 0, to: activeState.doc.length, insert: 'Unsaved bib' } }).state
+  ctrl.noteLocalEdit('references.bib', () => activeState.doc.toString())
+  const discardedClosed = await ctrl.closeSecondary('references.bib', { saveFirst: false })
+  assert.equal(discardedClosed, true)
+  assert.equal(writes.length, 1)
+  assert.equal(ctrl.getSecondary('references.bib'), undefined)
+  assert.equal(ctrl.getActiveRel(), 'main.tex')
+  ctrl.dispose()
+})

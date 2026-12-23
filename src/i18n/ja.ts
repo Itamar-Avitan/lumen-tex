@@ -783,7 +783,22 @@ export const ja: Translation = {
     collabOverleafTokenPlaceholder: 'Overleaf Git トークンを貼り付け…',
     collabSaveTokenBtn: 'トークンを保存',
     scaffoldKeptExistingNote: '{saved}（既存を保持: {files}）',
-    scaffoldAllKeptNote: '既存のひな形ファイルを保持しました: {files}'
+    scaffoldAllKeptNote: '既存のひな形ファイルを保持しました: {files}',
+    backToPrimaryFile: '{file} に戻る',
+    fileTabsLabel: '開いているファイル',
+    openFileInTab: 'タブでファイルを開く…',
+    closeTab: 'タブを閉じる',
+    closeOtherTabs: '他のタブを閉じる',
+    unsavedTabPrompt: '閉じる前に {file} の変更を保存しますか？',
+    saveAndClose: '保存して閉じる',
+    discardChanges: '破棄',
+    noOtherProjectFiles: '一致するプロジェクトファイルがありません',
+    tabAlreadyOpen: '開いています',
+    collabPullMergeCta: 'プル / マージ…',
+    collabOpenSetupCta: '設定を開く…',
+    draftModeToggle: '高速ドラフトモード（図を枠表示）',
+    draftModeBadge: 'ドラフト',
+    draftModeBadgeTitle: '高速ドラフトモード有効（図は枠のみで描画・PDFアップロード一時停止）。クリックで解除。'
   },
 
   doc: {

@@ -1,4 +1,37 @@
-// Viewport-clamped popover/menu positioning helper for portaled floating UI outside container-query stacking contexts.
+// Viewport-clamped popover/menu positioning helper & shared dismissal coordinator for portaled floating UI.
+
+const activeFloatingPopups = new Map<object, () => void>()
+
+/** Registers a floating popup/menu as open and dismisses any other currently open floating popup/menu. */
+export function notifyFloatingPopupOpened(token: object, closeFn: () => void): void {
+  for (const [otherToken, otherClose] of [...activeFloatingPopups.entries()]) {
+    if (otherToken === token) continue
+    activeFloatingPopups.delete(otherToken)
+    try {
+      otherClose()
+    } catch {
+      // Ignore cleanup errors on detached/destroyed popups
+    }
+  }
+  activeFloatingPopups.set(token, closeFn)
+}
+
+/** Unregisters a floating popup/menu when it closes or its host controller is destroyed. */
+export function unregisterFloatingPopup(token: object): void {
+  activeFloatingPopups.delete(token)
+}
+
+/** Closes all currently registered floating popups/menus. */
+export function dismissAllFloatingPopups(): void {
+  for (const [token, closeFn] of [...activeFloatingPopups.entries()]) {
+    activeFloatingPopups.delete(token)
+    try {
+      closeFn()
+    } catch {
+      // Ignore
+    }
+  }
+}
 
 export interface AnchorPositionOptions {
   align?: 'left' | 'right'

@@ -783,7 +783,22 @@ export const zhHans: Translation = {
     collabOverleafTokenPlaceholder: '粘贴 Overleaf Git 令牌…',
     collabSaveTokenBtn: '保存令牌',
     scaffoldKeptExistingNote: '{saved}（保留现有文件：{files}）',
-    scaffoldAllKeptNote: '已保留现有模板文件：{files}'
+    scaffoldAllKeptNote: '已保留现有模板文件：{files}',
+    backToPrimaryFile: '返回 {file}',
+    fileTabsLabel: '已打开的文件',
+    openFileInTab: '在标签页中打开文件…',
+    closeTab: '关闭标签页',
+    closeOtherTabs: '关闭其他标签页',
+    unsavedTabPrompt: '关闭前是否保存对 {file} 的更改？',
+    saveAndClose: '保存并关闭',
+    discardChanges: '放弃',
+    noOtherProjectFiles: '没有匹配的项目文件',
+    tabAlreadyOpen: '已打开',
+    collabPullMergeCta: '拉取 / 合并…',
+    collabOpenSetupCta: '打开设置…',
+    draftModeToggle: '快速草稿模式（图片占位框）',
+    draftModeBadge: '草稿',
+    draftModeBadgeTitle: '快速草稿模式已启用（图片仅渲染为占位框，暂停上传 PDF）。点击关闭。'
   },
 
   doc: {

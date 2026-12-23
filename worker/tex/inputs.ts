@@ -42,7 +42,7 @@ export async function inputsDigest({
 }): Promise<string | null> {
   const fls = await readFile(flsPath, 'utf8').catch(() => null)
   if (fls === null) return null
-  const entries: string[] = []
+  const targets: Array<{ file: string; label: string }> = []
   for (const file of recordedInputs(fls)) {
     let name: string
     if (workDir && inside(file, workDir)) name = path.join(rootDir, path.relative(workDir, file))
@@ -53,10 +53,15 @@ export async function inputsDigest({
     else if (inside(file, outDir)) continue
     else if (inside(file, projectDir)) name = file
     else continue
-    const content = await readFile(file).catch(() => null)
-    if (content === null) continue
     const label = name.endsWith('.fmt') ? name : path.relative(projectDir, name).split(path.sep).join('/')
-    entries.push(`${label}\0${createHash('sha256').update(content).digest('hex')}`)
+    targets.push({ file, label })
+  }
+  const contents = await Promise.all(targets.map((t) => readFile(t.file).catch(() => null)))
+  const entries: string[] = []
+  for (let i = 0; i < targets.length; i += 1) {
+    const content = contents[i]
+    if (content === null) continue
+    entries.push(`${targets[i].label}\0${createHash('sha256').update(content).digest('hex')}`)
   }
   entries.sort()
   return createHash('sha256').update(`${extra}\n${entries.join('\n')}`).digest('hex')

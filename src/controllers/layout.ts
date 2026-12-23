@@ -35,6 +35,7 @@ const DOC_SESSION_PREFIX = 'lumen-tex:doc:'
 
 export interface PersistedProjectSession {
   activeRel?: string
+  openTabs?: string[]
   sidebarOpen?: boolean
   sidebarTab?: 'files' | 'outline'
   spellcheck?: boolean
@@ -466,6 +467,7 @@ export interface ManagedToolbarDeps {
   setModeOnViews: (mode: EditorMode) => void
   setSuggestingMode: (next: boolean) => void
   setSpellcheckEnabled: (enabled: boolean) => void
+  setDraftMode?: (enabled: boolean) => void
   togglePdf: () => void
   toggleFiles: () => void
   toggleReview: () => void
@@ -501,6 +503,7 @@ export function mountManagedToolbar(deps: ManagedToolbarDeps): ToolbarController
     },
     onSuggestingChange: deps.setSuggestingMode,
     onToggleSpellcheck: deps.setSpellcheckEnabled,
+    onToggleDraftMode: deps.setDraftMode,
     onTogglePdf: deps.togglePdf,
     onToggleFiles: deps.toggleFiles,
     onToggleReview: deps.toggleReview,
@@ -553,14 +556,19 @@ export function createWorkbenchDom() {
   const editorHostEl = document.createElement('div')
   editorHostEl.className = 'lt-editor-host'
   const secondaryEditorHostEl = document.createElement('div')
-  secondaryEditorHostEl.style.cssText = 'display:none;flex:1 1 auto;min-width:0;min-height:0;'
+  secondaryEditorHostEl.style.cssText = 'display:none;flex:1 1 0%;min-width:0;min-height:0;overflow:hidden;'
   secondaryEditorHostEl.hidden = true
   const primaryEditorHostEl = document.createElement('div')
-  primaryEditorHostEl.style.cssText = 'display:flex;flex:1 1 auto;min-width:0;min-height:0;'
+  primaryEditorHostEl.style.cssText = 'display:flex;flex:1 1 0%;min-width:0;min-height:0;overflow:hidden;'
   const dividerEl = document.createElement('div')
   dividerEl.className = 'lt-split-divider'
+  dividerEl.tabIndex = 0
   dividerEl.setAttribute('role', 'separator')
   dividerEl.setAttribute('aria-orientation', 'vertical')
+  dividerEl.setAttribute('aria-label', uiText('resizePreview'))
+  dividerEl.setAttribute('aria-valuemin', '22')
+  dividerEl.setAttribute('aria-valuemax', '78')
+  dividerEl.setAttribute('aria-valuenow', '50')
   const pdfSlotEl = document.createElement('div')
   pdfSlotEl.style.display = 'contents'
   const railSlotEl = document.createElement('div')
@@ -681,6 +689,8 @@ export function bindHostLifecycleListeners(opts: {
   onCollabChanged?: (status: CollabStatus) => void
   onAgentEdited?: (ev: PluginPanelEvents['agent.edited']) => void
   onResultsChanged?: (ev: PluginPanelEvents['results.changed']) => void
+  onVisibilityChange?: (visible: boolean) => void
+  onWindowFocusOrVisible?: () => void
   onLocaleRefreshed: () => void
 }): () => void {
   const disposables: Array<{ dispose(): void }> = []
@@ -732,11 +742,20 @@ export function bindHostLifecycleListeners(opts: {
     }
   }
   const localeUnsub = onLocaleChange(() => opts.onLocaleRefreshed())
-  const onFocusOrVisible = () => {
-    if (document.visibilityState !== 'hidden') checkAndRefreshLocale()
+  const onFocus = () => {
+    if (document.visibilityState !== 'hidden') {
+      checkAndRefreshLocale()
+      opts.onWindowFocusOrVisible?.()
+    }
   }
-  window.addEventListener('focus', onFocusOrVisible)
-  document.addEventListener('visibilitychange', onFocusOrVisible)
+  const onVisibilityChange = () => {
+    const visible = document.visibilityState !== 'hidden'
+    if (visible) checkAndRefreshLocale()
+    opts.onVisibilityChange?.(visible)
+    if (visible) opts.onWindowFocusOrVisible?.()
+  }
+  window.addEventListener('focus', onFocus)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   return () => {
     for (const d of disposables) {
       try {
@@ -746,8 +765,8 @@ export function bindHostLifecycleListeners(opts: {
       }
     }
     localeUnsub()
-    window.removeEventListener('focus', onFocusOrVisible)
-    document.removeEventListener('visibilitychange', onFocusOrVisible)
+    window.removeEventListener('focus', onFocus)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
   }
 }
 
@@ -756,6 +775,7 @@ export interface HostSyncedSettings {
   reviewAuthor: string
   agentEditLens: boolean
   layoutDiffFlash: boolean
+  draftMode: boolean
 }
 
 export async function syncHostTypographyAndSpellcheck(
@@ -783,8 +803,9 @@ export async function syncHostTypographyAndSpellcheck(
     const agentEditLens = allSettings && typeof allSettings.agentEditLens === 'boolean' ? allSettings.agentEditLens : true
     const layoutDiffFlash =
       allSettings && typeof allSettings.layoutDiffFlash === 'boolean' ? allSettings.layoutDiffFlash : true
+    const draftMode = allSettings && typeof allSettings.draftMode === 'boolean' ? allSettings.draftMode : false
     onSpellcheck(spellcheck)
-    onSettings?.({ spellcheck, reviewAuthor, agentEditLens, layoutDiffFlash })
+    onSettings?.({ spellcheck, reviewAuthor, agentEditLens, layoutDiffFlash, draftMode })
   } catch {
     // Ignore settings errors in harnesses
   }
@@ -795,6 +816,13 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
   let pdfVisible = readPdfVisiblePref()
   let splitRatio = readSplitRatio()
   let focusActive = false
+
+  if (deps.dividerEl.tabIndex < 0) deps.dividerEl.tabIndex = 0
+  if (!deps.dividerEl.hasAttribute('aria-label')) {
+    deps.dividerEl.setAttribute('aria-label', uiText('resizePreview'))
+  }
+  deps.dividerEl.setAttribute('aria-valuemin', '22')
+  deps.dividerEl.setAttribute('aria-valuemax', '78')
 
   function applySplitLayout(): void {
     const showPdf = pdfVisible && (preferredMode === 'split' || preferredMode === 'pdf')
@@ -807,19 +835,36 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
     const pdfPane = deps.getPdfPane()
     pdfPane?.setVisible(showPdf)
 
-    const narrow = window.innerWidth < 760
+    const availW = deps.workbenchEl.clientWidth || 0
+    const availH = deps.workbenchEl.clientHeight || 0
+    const narrow = window.innerWidth < 760 || (availW > 0 && availW < 430)
     deps.workbenchEl.classList.toggle('is-narrow', narrow)
     deps.workbenchEl.classList.toggle('is-pdf-hidden', !showPdf)
     deps.workbenchEl.classList.toggle('is-editor-only', showEditor && !showPdf)
     deps.workbenchEl.classList.toggle('is-pdf-only', showPdf && !showEditor)
+    deps.dividerEl.setAttribute('aria-orientation', narrow ? 'horizontal' : 'vertical')
 
-    if (showEditor && showPdf && !narrow) {
-      const pct = Math.round(splitRatio * 1000) / 10
+    let effectiveRatio = splitRatio
+    if (showEditor && showPdf) {
+      if (!narrow && availW > 0) {
+        const minRatio = Math.max(0.22, 140 / availW)
+        const maxRatio = Math.min(0.78, Math.max(minRatio, (availW - 165) / availW))
+        effectiveRatio = Math.max(minRatio, Math.min(maxRatio, splitRatio))
+      } else if (narrow && availH > 0) {
+        const minRatio = Math.max(0.22, 100 / availH)
+        const maxRatio = Math.min(0.78, Math.max(minRatio, (availH - 105) / availH))
+        effectiveRatio = Math.max(minRatio, Math.min(maxRatio, splitRatio))
+      }
+    }
+    deps.dividerEl.setAttribute('aria-valuenow', String(Math.round(effectiveRatio * 100)))
+
+    if (showEditor && showPdf) {
+      const pct = Math.round(effectiveRatio * 1000) / 10
       deps.editorPaneEl.style.flex = `0 0 ${pct}%`
       if (pdfPane) pdfPane.element.style.flex = '1 1 0%'
     } else {
       deps.editorPaneEl.style.flex = ''
-      if (pdfPane) pdfPane.element.style.flex = showPdf ? '1 1 100%' : ''
+      if (pdfPane) pdfPane.element.style.flex = showPdf ? '1 1 0%' : ''
     }
   }
 
@@ -830,7 +875,11 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
     if (e.button !== 0 || deps.dividerEl.hidden) return
     dragging = true
     pointerId = e.pointerId
-    deps.dividerEl.setPointerCapture(pointerId)
+    try {
+      deps.dividerEl.setPointerCapture(pointerId)
+    } catch {
+      // Ignore in synthetic test environments
+    }
     deps.dividerEl.classList.add('is-dragging')
     document.body.classList.add('lt-resizing')
     e.preventDefault()
@@ -839,6 +888,15 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
   const onPointerMove = (e: PointerEvent) => {
     if (!dragging) return
     const rect = deps.workbenchEl.getBoundingClientRect()
+    const isNarrow = deps.workbenchEl.classList.contains('is-narrow')
+    if (isNarrow) {
+      if (rect.height <= 0) return
+      const next = Math.max(0.22, Math.min(0.78, (e.clientY - rect.top) / rect.height))
+      splitRatio = next
+      writeSplitRatio(next)
+      applySplitLayout()
+      return
+    }
     if (rect.width <= 0) return
     const next = Math.max(0.22, Math.min(0.78, (e.clientX - rect.left) / rect.width))
     splitRatio = next
@@ -861,12 +919,56 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
     document.body.classList.remove('lt-resizing')
   }
 
+  const onDividerKeyDown = (e: KeyboardEvent) => {
+    if (deps.dividerEl.hidden) return
+    const step = e.shiftKey ? 0.08 : 0.02
+    let next: number | null = null
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      next = Math.max(0.22, splitRatio - step)
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      next = Math.min(0.78, splitRatio + step)
+    } else if (e.key === 'Home') {
+      next = 0.22
+    } else if (e.key === 'End') {
+      next = 0.78
+    }
+    if (next !== null) {
+      e.preventDefault()
+      splitRatio = next
+      writeSplitRatio(next)
+      applySplitLayout()
+    }
+  }
+
+  const onDividerDblClick = () => {
+    if (deps.dividerEl.hidden) return
+    splitRatio = 0.5
+    writeSplitRatio(0.5)
+    applySplitLayout()
+  }
+
   const onResize = () => applySplitLayout()
 
+  let workspaceObserver: ResizeObserver | null = null
+  let lastObservedWorkspaceW = -1
+  if (typeof ResizeObserver !== 'undefined' && deps.workbenchEl.parentElement) {
+    workspaceObserver = new ResizeObserver(() => {
+      const curW = deps.workbenchEl.clientWidth
+      if (curW !== lastObservedWorkspaceW) {
+        lastObservedWorkspaceW = curW
+        applySplitLayout()
+      }
+    })
+    workspaceObserver.observe(deps.workbenchEl)
+  }
+
   deps.dividerEl.addEventListener('pointerdown', onPointerDown)
+  deps.dividerEl.addEventListener('keydown', onDividerKeyDown)
+  deps.dividerEl.addEventListener('dblclick', onDividerDblClick)
   window.addEventListener('pointermove', onPointerMove)
   window.addEventListener('pointerup', stopDrag)
   window.addEventListener('pointercancel', stopDrag)
+  window.addEventListener('blur', stopDrag)
   window.addEventListener('resize', onResize)
 
   applySplitLayout()
@@ -918,10 +1020,15 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
     },
     destroy() {
       stopDrag()
+      workspaceObserver?.disconnect()
+      workspaceObserver = null
       deps.dividerEl.removeEventListener('pointerdown', onPointerDown)
+      deps.dividerEl.removeEventListener('keydown', onDividerKeyDown)
+      deps.dividerEl.removeEventListener('dblclick', onDividerDblClick)
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup', stopDrag)
       window.removeEventListener('pointercancel', stopDrag)
+      window.removeEventListener('blur', stopDrag)
       window.removeEventListener('resize', onResize)
     }
   }

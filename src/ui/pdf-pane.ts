@@ -8,7 +8,7 @@ import { diffLines } from '../merge'
 import type { LabelEntry, OutlineEntry } from '../protocol'
 import { formatShortcut } from '../shortcuts'
 import { createIcon } from './icons'
-import { getPortalRoot, positionAnchoredPopup } from './portal'
+import { getPortalRoot, notifyFloatingPopupOpened, positionAnchoredPopup, unregisterFloatingPopup } from './portal'
 
 let pdfjsPromise: Promise<typeof PdfJsType> | null = null
 
@@ -113,7 +113,11 @@ export interface PdfPaneController {
   setRemoteCompileDisabled?(disabled: boolean, detail?: string): void
   setDetectedEngineInfo(info: string): void
   setToolsFound?(found: boolean): void
-  showToast(message: string): void
+  showToast(
+    message: string,
+    variant?: 'info' | 'success' | 'error',
+    opts?: { actionLabel?: string; onAction?: () => void }
+  ): void
   reveal(pageNumber: number, boxes: Array<{ x: number; y: number; w: number; h: number }>): void
   setOutline(
     entries: OutlineEntry[],
@@ -1405,6 +1409,8 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
   }
 
   async function renderBytes(bytes: Uint8Array, rev?: number) {
+    cancelPendingLayoutDiffFlash()
+    clearWheelZoomPreview()
     const generation = ++view.generation
     const hadPreviousLive = !view.showingDiff && view.prevPageLines.size > 0
     if (!view.showingDiff) {
@@ -1512,7 +1518,7 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
     if (previous) void previous.destroy()
     find.texts = null
     if (find.query) void runFind(find.query, { keepPlace: true })
-    void runLayoutDiffFlash(doc, pages, generation, hadPreviousLive)
+    scheduleLayoutDiffFlash(doc, pages, generation, hadPreviousLive)
     options.onChange?.()
   }
 
@@ -1837,10 +1843,51 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
     }
   }
 
+  let layoutDiffTimer: number | null = null
+  let layoutDiffIdleId: number | null = null
+
+  function cancelPendingLayoutDiffFlash(): void {
+    if (layoutDiffTimer !== null) {
+      clearTimeout(layoutDiffTimer)
+      layoutDiffTimer = null
+    }
+    if (layoutDiffIdleId !== null) {
+      const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
+      if (typeof cic === 'function') cic(layoutDiffIdleId)
+      layoutDiffIdleId = null
+    }
+  }
+
+  function scheduleLayoutDiffFlash(
+    doc: PdfJsType.PDFDocumentProxy,
+    pages: PageRecord[],
+    generation: number,
+    hadPrevious: boolean
+  ): void {
+    cancelPendingLayoutDiffFlash()
+    const run = () => {
+      layoutDiffTimer = null
+      layoutDiffIdleId = null
+      if (generation !== view.generation) return
+      void runLayoutDiffFlash(doc, pages, generation, hadPrevious)
+    }
+    const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
+      .requestIdleCallback
+    if (typeof ric === 'function') {
+      layoutDiffIdleId = ric(run, { timeout: 250 })
+    } else {
+      layoutDiffTimer = window.setTimeout(run, 0)
+    }
+  }
+
+  const outlinePopupToken = {}
+  const overflowPopupToken = {}
+
   function closeOutlinePopover(restoreFocus = false) {
     if (outlinePopover.hidden) return
     outlinePopover.hidden = true
     outlineBtn.setAttribute('aria-expanded', 'false')
+    unregisterFloatingPopup(outlinePopupToken)
     if (restoreFocus) {
       const target = outlineBtn.offsetParent ? outlineBtn : pdfMoreBtn
       target.focus({ preventScroll: true })
@@ -1848,6 +1895,7 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
   }
 
   function openOutlinePopover() {
+    notifyFloatingPopupOpened(outlinePopupToken, () => closeOutlinePopover(false))
     outlinePopover.hidden = false
     outlineBtn.setAttribute('aria-expanded', 'true')
     renderOutline()
@@ -1891,9 +1939,11 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
     if (pdfOverflowMenu.hidden) return
     pdfOverflowMenu.hidden = true
     pdfMoreBtn.setAttribute('aria-expanded', 'false')
+    unregisterFloatingPopup(overflowPopupToken)
   }
 
   const openPdfOverflowMenu = () => {
+    notifyFloatingPopupOpened(overflowPopupToken, closePdfOverflowMenu)
     pdfOverflowMenu.replaceChildren()
     const addOverflowAction = (
       icon: Parameters<typeof createIcon>[0],
@@ -2012,7 +2062,24 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
   pageInput.addEventListener('focus', () => pageInput.select())
   pageInput.addEventListener('blur', commitPage)
 
+  let pendingWheelZoom: number | null = null
+  let wheelZoomTimer = 0
+
+  function clearWheelZoomPreview(): void {
+    if (wheelZoomTimer) {
+      clearTimeout(wheelZoomTimer)
+      wheelZoomTimer = 0
+    }
+    pendingWheelZoom = null
+    const pagesEl = scroller.querySelector<HTMLElement>('.pages')
+    if (pagesEl) {
+      pagesEl.style.transform = ''
+      pagesEl.style.transformOrigin = ''
+    }
+  }
+
   function setZoomMode(mode: PdfZoomMode) {
+    clearWheelZoomPreview()
     view.zoomMode = mode
     if (mode !== 'custom') view.zoom = 'fit'
     else if (typeof view.zoom !== 'number') view.zoom = currentScale()
@@ -2020,6 +2087,7 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
   }
 
   function setLayoutMode(mode: PdfLayoutMode, opts: { notify?: boolean } = {}) {
+    clearWheelZoomPreview()
     if (view.layoutMode === mode) return
     view.layoutMode = mode
     rescale()
@@ -2027,6 +2095,7 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
   }
 
   function setZoom(zoom: 'fit' | 'fit-page' | number) {
+    clearWheelZoomPreview()
     if (zoom === 'fit-page') {
       setZoomMode('fit-page')
       return
@@ -2040,13 +2109,13 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
     }
     rescale()
   }
+  function nextZoomStep(scale: number, direction: 1 | -1): number {
+    return direction > 0
+      ? (ZOOM_STEPS.find((s) => s > scale + 0.01) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1])
+      : ([...ZOOM_STEPS].reverse().find((s) => s < scale - 0.01) ?? ZOOM_STEPS[0])
+  }
   function stepZoom(direction: 1 | -1) {
-    const scale = currentScale()
-    setZoom(
-      direction > 0
-        ? (ZOOM_STEPS.find((s) => s > scale + 0.01) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1])
-        : ([...ZOOM_STEPS].reverse().find((s) => s < scale - 0.01) ?? ZOOM_STEPS[0])
-    )
+    setZoom(nextZoomStep(currentScale(), direction))
   }
   function resetView() {
     setZoom('fit')
@@ -2110,7 +2179,24 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
     (e) => {
       if (!e.ctrlKey && !e.metaKey) return
       e.preventDefault()
-      stepZoom(e.deltaY < 0 ? 1 : -1)
+      const base = pendingWheelZoom ?? currentScale()
+      const next = nextZoomStep(base, e.deltaY < 0 ? 1 : -1)
+      pendingWheelZoom = next
+      const baseScale = currentScale()
+      const pagesEl = scroller.querySelector<HTMLElement>('.pages')
+      if (pagesEl && baseScale > 0) {
+        pagesEl.style.transformOrigin = 'top center'
+        pagesEl.style.transform = `scale(${(next / baseScale).toFixed(4)})`
+      }
+      const pct = Math.round(next * 100)
+      zoomLabelBtn.textContent = `${pct}%`
+      zoomLabelBtn.title = `${uiText('pdfZoomFitWidth')} (${pct}%)`
+      clearTimeout(wheelZoomTimer)
+      wheelZoomTimer = window.setTimeout(() => {
+        const target = pendingWheelZoom
+        wheelZoomTimer = 0
+        if (target !== null) setZoom(target)
+      }, 95)
     },
     { passive: false }
   )
@@ -2151,13 +2237,31 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
     view.showingDiff = false
   }
 
-  function showToast(message: string) {
+  function showToast(
+    message: string,
+    variant: 'info' | 'success' | 'error' = 'info',
+    opts?: { actionLabel?: string; onAction?: () => void }
+  ) {
     root.querySelector('.lt-toast')?.remove()
     const note = document.createElement('div')
-    note.className = 'lt-toast'
-    note.textContent = message
+    note.className = `lt-toast lt-toast-${variant}`
+    note.setAttribute('role', variant === 'error' ? 'alert' : 'status')
+    const msgSpan = document.createElement('span')
+    msgSpan.textContent = message
+    note.append(msgSpan)
+    if (opts?.actionLabel && opts?.onAction) {
+      const actionBtn = document.createElement('button')
+      actionBtn.type = 'button'
+      actionBtn.className = 'lt-btn lt-btn-sm lt-toast-action'
+      actionBtn.textContent = opts.actionLabel
+      actionBtn.addEventListener('click', () => {
+        note.remove()
+        opts.onAction?.()
+      })
+      note.append(actionBtn)
+    }
     root.append(note)
-    setTimeout(() => note.remove(), 3500)
+    setTimeout(() => note.remove(), opts?.actionLabel ? 6500 : 3500)
   }
 
   return {
@@ -2601,6 +2705,10 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
     },
 
     destroy() {
+      cancelPendingLayoutDiffFlash()
+      clearWheelZoomPreview()
+      unregisterFloatingPopup(outlinePopupToken)
+      unregisterFloatingPopup(overflowPopupToken)
       clearTimeout(findTimer)
       clearTimeout(resizeTimer)
       if (scrollRaf) {

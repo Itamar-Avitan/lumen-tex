@@ -37,22 +37,64 @@ function macrosEqual(a: MacroMap, b: MacroMap): boolean {
   return true
 }
 
+interface MathCacheState {
+  unnumbered: Map<string, PreparedMath>
+  numbered: Map<string, { prepared: PreparedMath; endEqNum: number }>
+}
+
+const mathCaches = new WeakMap<Analysis, MathCacheState>()
+let mathCacheHits = 0
+let mathCacheMisses = 0
+
+export function analysisStatsForTest(): { mathCacheHits: number; mathCacheMisses: number } {
+  return { mathCacheHits, mathCacheMisses }
+}
+
+export function resetAnalysisStatsForTest(): void {
+  mathCacheHits = 0
+  mathCacheMisses = 0
+}
+
 export function analyze(text: string, prev?: Analysis): Analysis {
   const result = scan(text)
   const macros = extractMacros(text)
   const macrosKey = prev && macrosEqual(prev.macros, macros) ? prev.macrosKey : JSON.stringify(macros)
   const math = new Map<MathConstruct, PreparedMath>()
   const labels = new Map(result.labels)
+  const prevCache = prev ? mathCaches.get(prev) : undefined
+  const nextUnnumbered = new Map<string, PreparedMath>()
+  const nextNumbered = new Map<string, { prepared: PreparedMath; endEqNum: number }>()
   let equation = 0
   const nextNumber = () => ++equation
   const bodyStart = result.documentStart ?? 0
   for (const c of result.constructs) {
     // Math in the preamble (inside macro definitions) is never shown and takes no number.
     if (c.kind !== 'math' || c.from < bodyStart) continue
-    const prepared = prepareMath(
-      { env: c.env, body: text.slice(c.bodyFrom, c.bodyTo), display: c.display },
-      nextNumber
-    )
+    const body = text.slice(c.bodyFrom, c.bodyTo)
+    const baseKey = `${c.display ? 1 : 0}\0${c.env ?? ''}\0${body}`
+    const startEq = equation
+    let prepared = prevCache?.unnumbered.get(baseKey) ?? nextUnnumbered.get(baseKey)
+    if (prepared) {
+      mathCacheHits += 1
+      nextUnnumbered.set(baseKey, prepared)
+    } else {
+      const numberedKey = `${baseKey}\0${startEq}`
+      const hit = prevCache?.numbered.get(numberedKey)
+      if (hit) {
+        mathCacheHits += 1
+        prepared = hit.prepared
+        equation = hit.endEqNum
+        nextNumbered.set(numberedKey, hit)
+      } else {
+        mathCacheMisses += 1
+        prepared = prepareMath({ env: c.env, body, display: c.display }, nextNumber)
+        if (equation === startEq) {
+          nextUnnumbered.set(baseKey, prepared)
+        } else {
+          nextNumbered.set(numberedKey, { prepared, endEqNum: equation })
+        }
+      }
+    }
     math.set(c, prepared)
     for (const label of prepared.labels) {
       if (label.tag !== null) labels.set(label.key, { number: label.tag, kind: 'equation' })
@@ -64,7 +106,9 @@ export function analyze(text: string, prev?: Analysis): Analysis {
   }
   const preambleSlice = result.documentStart !== null ? text.slice(0, result.documentStart) : text.slice(0, 8192)
   const graphicsPaths = extractGraphicsPaths(preambleSlice)
-  return { scan: result, macros, macrosKey, math, labels, citations, graphicsPaths }
+  const analysis: Analysis = { scan: result, macros, macrosKey, math, labels, citations, graphicsPaths }
+  mathCaches.set(analysis, { unnumbered: nextUnnumbered, numbered: nextNumbered })
+  return analysis
 }
 
 export const analysisField = StateField.define<Analysis>({

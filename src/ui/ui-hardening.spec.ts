@@ -6,6 +6,7 @@ import { createBeamerPresenter } from './beamer-presenter'
 import { createBundleModal } from './bundle-modal'
 import { createCiteModal } from './cite-modal'
 import { createCollabBadge, formatBadgeSummary } from './collab-badge'
+import { computeTabDisplayLabels, createFileTabs } from './file-tabs'
 import { createCollabWizard } from './collab-wizard'
 import { createDiagnosticsDrawer } from './diagnostics-drawer'
 import { mountDialogFocusTrap } from './dialog-trap'
@@ -388,6 +389,8 @@ function withMockDom(fn: (ctx: { doc: MockDocument; win: Record<string, unknown>
       innerWidth: 1280,
       innerHeight: 800,
       devicePixelRatio: 1,
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
       addEventListener(type: string, listener: Listener) {
         const arr = winListeners.get(type) ?? []
         arr.push(listener)
@@ -1591,3 +1594,552 @@ test('formatBadgeSummary displays ahead/behind arrows on GitHub pill alongside l
   })
   assert.equal(syncedZero.text.includes('↑'), false)
 })
+
+test(
+  'fileTabs manages multi-file tabs, basename disambiguation, dirty close prompt, and quick-open picker',
+  withMockDom(async ({ doc }) => {
+    setUiLocale('en')
+    const labels = computeTabDisplayLabels(['main.tex', 'ch1/intro.tex', 'ch2/intro.tex', 'references.bib'])
+    assert.equal(labels.get('main.tex'), 'main.tex')
+    assert.equal(labels.get('references.bib'), 'references.bib')
+    assert.equal(labels.get('ch1/intro.tex'), 'ch1/intro.tex')
+    assert.equal(labels.get('ch2/intro.tex'), 'ch2/intro.tex')
+
+    const selected: string[] = []
+    const closed: Array<{ rel: string; saveFirst: boolean }> = []
+    const tabs = createFileTabs({
+      onSelectTab: (rel) => {
+        selected.push(rel)
+        tabs.setActiveTab(rel)
+      },
+      onCloseTab: async (rel, opts) => {
+        closed.push({ rel, saveFirst: opts.saveFirst })
+        if (opts.saveFirst) tabs.setDirtyFiles(new Set())
+      }
+    })
+    doc.body.append(tabs.element as unknown as MockElement)
+    tabs.setPrimaryRel('main.tex')
+    tabs.setProjectFiles([
+      { rel: 'main.tex', name: 'main.tex', category: 'tex', size: 100, mtimeMs: 1, editable: true },
+      { rel: 'references.bib', name: 'references.bib', category: 'bib', size: 50, mtimeMs: 1, editable: true },
+      { rel: 'sections/method.tex', name: 'method.tex', category: 'tex', size: 80, mtimeMs: 1, editable: true }
+    ])
+    // Multi-file project shows tab strip immediately even with 1 open tab
+    assert.equal((tabs.element as unknown as MockElement).hidden, false)
+
+    // Open references.bib via '+' quick-open button
+    const addBtn = (tabs.element as unknown as MockElement).querySelector('.lt-file-tabs-add')!
+    addBtn.click()
+    const pickerItems = doc.body.querySelectorAll('.lt-file-tabs-picker-item')
+    const bibItem = pickerItems.find((el) => el.textContent.includes('references.bib'))!
+    bibItem.click()
+    assert.deepEqual(selected, ['references.bib'])
+    assert.deepEqual(tabs.getOpenTabs(), ['main.tex', 'references.bib'])
+
+    // Mark references.bib dirty -> closing prompts Save & Close / Discard
+    tabs.setDirtyFiles(new Set(['references.bib']))
+    const closeBtn = (tabs.element as unknown as MockElement).querySelector('.lt-file-tab-close')!
+    closeBtn.click()
+    const confirmEl = doc.body.querySelector('.lt-file-tabs-confirm')
+    assert.ok(confirmEl, 'closing dirty tab must open Save & Close confirmation')
+    const saveCloseBtn = confirmEl!.querySelectorAll('button').find((b) => b.textContent.includes('Save & Close'))!
+    saveCloseBtn.click()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(closed, [{ rel: 'references.bib', saveFirst: true }])
+    assert.deepEqual(tabs.getOpenTabs(), ['main.tex'])
+
+    tabs.destroy()
+  })
+)
+
+test(
+  'ADD-5: askAgentModal disables send button when prompt is empty or whitespace and enables when non-empty',
+  withMockDom(async ({ doc }) => {
+    setUiLocale('en')
+    let submitted = 0
+    const modal = createAskAgentModal({
+      loadTargets: async () => ({ isRemoteEnvironment: false, running: [], installed: [] }),
+      onSubmit: async () => {
+        submitted += 1
+      }
+    })
+    await modal.open({ file: 'main.tex', startLine: 1, endLine: 2, selectedText: 'hello' })
+
+    const sendBtn = doc.body.querySelector('.lt-primary-btn') as unknown as MockElement
+    const textarea = doc.body.querySelector('.lt-textarea') as unknown as MockElement
+    assert.ok(sendBtn && textarea)
+    assert.equal(sendBtn.disabled, true, 'empty prompt disables send button')
+
+    textarea.value = '   \n\t  '
+    textarea.dispatchEvent({ type: 'input' })
+    assert.equal(sendBtn.disabled, true, 'whitespace-only prompt keeps send button disabled')
+
+    const preset = doc.body.querySelector('.lt-ask-agent-presets button') as unknown as MockElement
+    preset.click()
+    assert.equal(sendBtn.disabled, false, 'clicking preset populates prompt and enables send button')
+
+    textarea.value = ''
+    textarea.dispatchEvent({ type: 'input' })
+    assert.equal(sendBtn.disabled, true, 'clearing prompt disables send button again')
+
+    textarea.value = 'Tighten prose'
+    textarea.dispatchEvent({ type: 'input' })
+    assert.equal(sendBtn.disabled, false)
+    sendBtn.click()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(submitted, 1)
+    modal.destroy()
+  })
+)
+
+test(
+  'UX-4 & ADD-3: reviewDrawer Push Preflight keeps dialog open on push failure, refreshes expired preflight, and shows Pull/Merge & Setup CTAs',
+  withMockDom(async ({ doc }) => {
+    setUiLocale('en')
+    let mergeClicks = 0
+    let wizardClicks = 0
+    let pushCalls = 0
+    const drawer = createReviewDrawer({
+      onRefreshGitLog: async () => {},
+      onLoadGitDiff: async () => {},
+      onGenerateVisualDiffPdf: async () => {},
+      onRefreshOverleafStatus: async () => {},
+      onOpenMerge: async () => {
+        mergeClicks += 1
+      },
+      onOpenCollabWizard: () => {
+        wizardClicks += 1
+      },
+      onExecutePush: async (preflightId) => {
+        pushCalls += 1
+        if (preflightId === 'pf-expired') {
+          return {
+            ok: false,
+            message: 'HEAD changed since preflight',
+            refreshedPreflight: {
+              preflightId: 'pf-fresh',
+              expiresAt: Date.now() + 60_000,
+              target: { remote: 'overleaf', branch: 'master', kind: 'overleaf' },
+              commits: 1,
+              behind: 0,
+              risk: 'low',
+              reasons: ['1 commit ready'],
+              files: [],
+              affectedExternalThreads: []
+            }
+          }
+        }
+        return { ok: false, message: 'Overleaf 401 unauthorized', authError: true }
+      }
+    })
+    doc.body.append(drawer.element as unknown as MockElement)
+
+    // 1. Blocked with behind > 0 -> inline Pull / Merge… CTA
+    drawer.openPushPreflightDialog({
+      preflightId: 'pf-behind',
+      expiresAt: Date.now() + 60_000,
+      target: { remote: 'overleaf', branch: 'master', kind: 'overleaf' },
+      commits: 1,
+      behind: 2,
+      risk: 'low',
+      reasons: [],
+      files: [],
+      affectedExternalThreads: [],
+      blocked: 'Remote has 2 newer commits'
+    })
+    let dialog = drawer.element.querySelector('.lt-push-preflight-dialog') as unknown as MockElement
+    assert.ok(dialog)
+    const pullMergeCta = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Pull / Merge')
+    )
+    assert.ok(pullMergeCta, 'blocked behind > 0 must render inline Pull / Merge CTA')
+    pullMergeCta.click()
+    assert.equal(mergeClicks, 1)
+
+    // 2. Expired preflightId -> keeps dialog open and refreshes to pf-fresh, then authError -> Open Setup CTA
+    drawer.openPushPreflightDialog({
+      preflightId: 'pf-expired',
+      expiresAt: Date.now() + 60_000,
+      target: { remote: 'overleaf', branch: 'master', kind: 'overleaf' },
+      commits: 1,
+      behind: 0,
+      risk: 'low',
+      reasons: [],
+      files: [],
+      affectedExternalThreads: []
+    })
+    dialog = drawer.element.querySelector('.lt-push-preflight-dialog') as unknown as MockElement
+    const pushBtn1 = Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent.includes('Push anyway'))!
+    pushBtn1.click()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(pushCalls, 1)
+
+    const refreshedDialog = drawer.element.querySelector('.lt-push-preflight-dialog') as unknown as MockElement
+    assert.ok(refreshedDialog, 'dialog stays open with refreshed preflight')
+    const statusAfterRefresh = refreshedDialog.querySelector('.lt-drawer-dialog-footer .lt-inline-status') as unknown as MockElement
+    assert.match(statusAfterRefresh.textContent, /HEAD changed since preflight/)
+
+    const pushBtn2 = Array.from(refreshedDialog.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Push anyway')
+    )!
+    pushBtn2.click()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(pushCalls, 2)
+
+    const footerStatus = refreshedDialog.querySelector('.lt-drawer-dialog-footer .lt-inline-status') as unknown as MockElement
+    assert.equal(footerStatus.hidden, false, 'dialog stays open on push failure')
+    assert.match(footerStatus.textContent, /401 unauthorized/)
+    const setupCta = Array.from(footerStatus.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Open Setup')
+    )
+    assert.ok(setupCta, 'authError renders inline Open Setup CTA')
+    setupCta.click()
+    assert.equal(wizardClicks, 1)
+
+    drawer.destroy()
+  })
+)
+
+test(
+  'UX-6: CollabBadge and ReviewDrawer guard async buttons against rapid double-clicks',
+  withMockDom(async ({ doc }) => {
+    setUiLocale('en')
+    let pullCalls = 0
+    let releasePull!: () => void
+    const badge = createCollabBadge({
+      onSetOverride: async () => {},
+      onSetSharing: async () => {},
+      onFetch: async () => {},
+      onPull: () =>
+        new Promise<void>((resolve) => {
+          pullCalls += 1
+          releasePull = resolve
+        }),
+      onRequestPush: async () => {},
+      onCommitReview: async () => {},
+      onMigrateReview: async () => {},
+      onOpenWizard: () => {}
+    })
+    doc.body.append(badge.element as unknown as MockElement)
+    badge.setStatus({
+      projectDir: '/paper',
+      isRemoteWorkspace: false,
+      isGitRepo: true,
+      branch: 'main',
+      head: 'abc1234',
+      detected: 'overleaf',
+      effective: 'overleaf',
+      override: 'auto',
+      provider: null,
+      readiness: 'ready',
+      reason: 'Overleaf remote',
+      inMerge: false,
+      capabilities: ['sync'],
+      remotes: [],
+      overleaf: null,
+      github: null,
+      review: { layout: 'v2', sharing: 'private', tracked: false, uncommitted: 0 },
+      outbox: { pending: 0, needsPush: 0, failed: 0 },
+      setup: [],
+      sync: { remote: 'origin', localBranch: 'main', remoteBranch: 'master', ahead: 0, behind: 1, fetchedAt: Date.now(), stale: false },
+      checkedAt: Date.now()
+    })
+
+    const pill = badge.element.querySelector('.lt-collab-pill') as unknown as MockElement
+    pill.click()
+    const pullBtn = Array.from(doc.body.querySelectorAll('.lt-collab-popover button')).find(
+      (b) => b.textContent === 'Pull'
+    )!
+    assert.ok(pullBtn)
+    pullBtn.click()
+    pullBtn.click()
+    pullBtn.click()
+    await Promise.resolve()
+    assert.equal(pullCalls, 1, 'rapid triple-click on Pull must invoke onPull only once')
+    assert.equal(pullBtn.disabled, true)
+    releasePull()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(pullBtn.disabled, false)
+    badge.destroy()
+  })
+)
+
+test(
+  'UX-7: opening any floating popup in Toolbar, CollabBadge, or PdfPane dismisses others',
+  withMockDom(({ doc }) => {
+    setUiLocale('en')
+    const prevResizeObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+    const prevIntersectionObserver = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver
+    class MockObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = MockObserver
+    ;(globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = MockObserver
+
+    try {
+      const app = doc.createElement('div')
+      app.className = 'lt-app'
+      doc.body.append(app)
+
+      const badge = createCollabBadge({
+        onSetOverride: async () => {},
+        onSetSharing: async () => {},
+        onFetch: async () => {},
+        onPull: async () => {},
+        onRequestPush: async () => {},
+        onCommitReview: async () => {},
+        onMigrateReview: async () => {},
+        onOpenWizard: () => {}
+      })
+      badge.setStatus({
+        projectDir: '/paper',
+        isRemoteWorkspace: false,
+        isGitRepo: true,
+        branch: 'main',
+        head: 'abc',
+        detected: 'personal',
+        effective: 'personal',
+        override: 'auto',
+        provider: null,
+        readiness: 'ready',
+        reason: 'Personal',
+        inMerge: false,
+        capabilities: [],
+        remotes: [],
+        overleaf: null,
+        github: null,
+        sync: null,
+        review: { layout: 'v2', sharing: 'private', tracked: false, uncommitted: 0 },
+        outbox: { pending: 0, needsPush: 0, failed: 0 },
+        setup: [],
+        checkedAt: Date.now()
+      })
+
+      const toolbar = createToolbar({
+        onModeChange: () => {},
+        onFormat: () => {},
+        onToggleFiles: () => {},
+        onTogglePdf: () => {},
+        onToggleDiagnostics: () => {},
+        onToggleReview: () => {},
+        onCompile: () => {}
+      })
+      toolbar.setCollabElement(badge.element)
+
+      const pdfPane = createPdfPane({})
+      app.append(
+        toolbar.element as unknown as MockElement,
+        toolbar.editorBar as unknown as MockElement,
+        pdfPane.element as unknown as MockElement
+      )
+
+      const insertBtn = toolbar.editorBar.querySelector('.lt-insert-btn') as unknown as MockElement
+      assert.ok(insertBtn)
+      insertBtn.click()
+      const insertMenu = app.querySelector('.lt-insert-menu') as unknown as MockElement
+      assert.ok(insertMenu)
+      assert.equal(insertMenu.hidden, false, 'Toolbar insert menu opened')
+
+      const collabPill = badge.element.querySelector('.lt-collab-pill') as unknown as MockElement
+      collabPill.click()
+      const collabPopover = app.querySelector('.lt-collab-popover') as unknown as MockElement
+      assert.ok(collabPopover)
+      assert.equal(collabPopover.hidden, false, 'CollabBadge popover opened')
+      assert.equal(insertMenu.hidden, true, 'Toolbar insert menu must close when CollabBadge opens')
+
+      const outlineBtn = Array.from(pdfPane.element.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === 'Outline'
+      )!
+      assert.ok(outlineBtn)
+      outlineBtn.click()
+      const outlinePop = pdfPane.element.querySelector('.lt-outline-popover') as unknown as MockElement
+      assert.ok(outlinePop)
+      assert.equal(outlinePop.hidden, false, 'PdfPane outline popover opened')
+      assert.equal(collabPopover.hidden, true, 'CollabBadge popover must close when PdfPane outline opens')
+
+      const moreBtn = toolbar.element.querySelector('.lt-more-btn') as unknown as MockElement
+      moreBtn.click()
+      const overflowMenu = app.querySelector('.lt-overflow-menu') as unknown as MockElement
+      assert.ok(overflowMenu)
+      assert.equal(overflowMenu.hidden, false, 'Toolbar overflow menu opened')
+      assert.equal(outlinePop.hidden, true, 'PdfPane outline popover must close when Toolbar overflow opens')
+
+      badge.destroy()
+      toolbar.destroy()
+      pdfPane.destroy()
+    } finally {
+      ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver
+      ;(globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = prevIntersectionObserver
+    }
+  })
+)
+
+test(
+  'UX-11 & L7: PdfPane.showToast preserves variant & action CTA, and ctrlKey+wheel zoom burst coalesces',
+  withMockDom(async ({ doc }) => {
+    setUiLocale('en')
+    const prevResizeObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+    const prevIntersectionObserver = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver
+    class MockObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = MockObserver
+    ;(globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = MockObserver
+
+    try {
+      const pane = createPdfPane({})
+      doc.body.append(pane.element as unknown as MockElement)
+
+      let actionClicked = 0
+      pane.showToast('Auth failed', 'error', {
+        actionLabel: 'Open Setup…',
+        onAction: () => {
+          actionClicked += 1
+        }
+      })
+      const toast = pane.element.querySelector('.lt-toast') as unknown as MockElement
+      assert.ok(toast)
+      assert.equal(toast.classList.contains('lt-toast-error'), true)
+      const actionBtn = toast.querySelector('.lt-toast-action') as unknown as MockElement
+      assert.ok(actionBtn)
+      actionBtn.click()
+      assert.equal(actionClicked, 1)
+
+      // Rapid wheel burst updates zoom label preview immediately and coalesces commit
+      const viewer = pane.element.querySelector('.lt-pdf-viewer') as unknown as MockElement
+      const zoomBtn = pane.element.querySelector('.lt-zoom-btn') as unknown as MockElement
+      for (let i = 0; i < 6; i += 1) {
+        viewer.dispatchEvent({ type: 'wheel', ctrlKey: true, metaKey: false, deltaY: -120 })
+      }
+      assert.match(zoomBtn.textContent, /%$/, 'zoom preview label updates during wheel burst')
+      const previewText = zoomBtn.textContent
+      assert.notEqual(previewText, '100%', 'wheel burst previews zoomed percentage > 100%')
+      await new Promise((r) => setTimeout(r, 130))
+      assert.equal(zoomBtn.textContent, '100%', 'after debounce timer fires, zoom commits via rescale once')
+      pane.destroy()
+    } finally {
+      ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver
+      ;(globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = prevIntersectionObserver
+    }
+  })
+)
+
+test(
+  'UX-2: CiteModal searchInput ignores Mod+Enter and only inserts on unmodified Enter',
+  withMockDom(async ({ doc }) => {
+    setUiLocale('en')
+    const inserted: string[] = []
+    const modal = createCiteModal({
+      getEntries: () => [{ key: 'knuth84', title: 'The TeXbook', author: 'Knuth', year: '1984' }],
+      onInsertCitation: (key) => { inserted.push(key) }
+    })
+    modal.open()
+    const input = doc.body.querySelector('.lt-cite-search-input') as unknown as MockElement
+    assert.ok(input)
+
+    input.dispatchEvent({ type: 'keydown', key: 'Enter', metaKey: true, ctrlKey: false, altKey: false })
+    input.dispatchEvent({ type: 'keydown', key: 'Enter', metaKey: false, ctrlKey: true, altKey: false })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(inserted, [], 'Mod+Enter inside CiteModal searchInput must not insert citation')
+    assert.equal(modal.isOpen(), true, 'CiteModal remains open on Mod+Enter')
+
+    input.dispatchEvent({ type: 'keydown', key: 'Enter', metaKey: false, ctrlKey: false, altKey: false })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(inserted, ['knuth84'])
+    assert.equal(modal.isOpen(), false)
+    modal.destroy()
+  })
+)
+
+test(
+  'UX-6: CollabBadge re-enables live popover buttons after setStatus() re-renders mid-flight',
+  withMockDom(async ({ doc }) => {
+    setUiLocale('en')
+    let pullCalls = 0
+    let releasePull!: () => void
+    const baseStatus = {
+      projectDir: '/paper',
+      isRemoteWorkspace: false,
+      isGitRepo: true,
+      branch: 'main',
+      head: 'abc1234',
+      detected: 'overleaf' as const,
+      effective: 'overleaf' as const,
+      override: 'auto' as const,
+      provider: null,
+      readiness: 'ready' as const,
+      reason: 'Overleaf remote',
+      inMerge: false,
+      capabilities: ['sync' as const],
+      remotes: [],
+      overleaf: null,
+      github: null,
+      review: { layout: 'v2' as const, sharing: 'private' as const, tracked: false, uncommitted: 0 },
+      outbox: { pending: 0, needsPush: 0, failed: 0 },
+      setup: [],
+      sync: { remote: 'origin', localBranch: 'main', remoteBranch: 'master', ahead: 0, behind: 1, fetchedAt: Date.now(), stale: false },
+      checkedAt: Date.now()
+    }
+
+    const badge = createCollabBadge({
+      onSetOverride: async () => {},
+      onSetSharing: async () => {},
+      onFetch: async () => {},
+      onPull: () =>
+        new Promise<void>((resolve) => {
+          pullCalls += 1
+          // Simulate real handler calling badge.setStatus(...) mid-flight while popover is open
+          badge.setStatus({
+            ...baseStatus,
+            sync: { ...baseStatus.sync, behind: 0 }
+          })
+          releasePull = resolve
+        }),
+      onRequestPush: async () => {},
+      onCommitReview: async () => {},
+      onMigrateReview: async () => {},
+      onOpenWizard: () => {}
+    })
+    doc.body.append(badge.element as unknown as MockElement)
+    badge.setStatus(baseStatus)
+
+    const pill = badge.element.querySelector('.lt-collab-pill') as unknown as MockElement
+    pill.click()
+
+    const pullBtn1 = Array.from(doc.body.querySelectorAll('.lt-collab-popover button')).find(
+      (b) => b.textContent === 'Pull'
+    )!
+    assert.ok(pullBtn1)
+    pullBtn1.focus()
+    pullBtn1.click()
+    await Promise.resolve()
+
+    // While in flight, the re-rendered Pull button in the open popover must be disabled
+    const pullBtnMidFlight = Array.from(doc.body.querySelectorAll('.lt-collab-popover button')).find(
+      (b) => b.textContent === 'Pull'
+    )!
+    assert.ok(pullBtnMidFlight)
+    assert.notEqual(pullBtnMidFlight, pullBtn1, 'setStatus replaced the button element during flight')
+    assert.equal(pullBtnMidFlight.disabled, true, 'replacement button stays disabled while in flight')
+
+    // Once onPull resolves, the live button in the open popover must be re-enabled and clickable again
+    releasePull()
+    await new Promise((r) => setTimeout(r, 0))
+    const pullBtnAfter = Array.from(doc.body.querySelectorAll('.lt-collab-popover button')).find(
+      (b) => b.textContent === 'Pull'
+    )!
+    assert.ok(pullBtnAfter)
+    assert.equal(pullBtnAfter.disabled, false, 'live Pull button must be re-enabled after mid-flight setStatus')
+
+    pullBtnAfter.click()
+    await Promise.resolve()
+    assert.equal(pullCalls, 2, 'live Pull button is clickable again without closing/reopening popover')
+    releasePull()
+    await new Promise((r) => setTimeout(r, 0))
+    badge.destroy()
+  })
+)

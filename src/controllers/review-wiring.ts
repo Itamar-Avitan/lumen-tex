@@ -33,7 +33,7 @@ import { createCollabBadge, type CollabBadgeController } from '../ui/collab-badg
 import { createCollabWizard, type CollabWizardController } from '../ui/collab-wizard'
 import { createIgnoreModal, type IgnoreModalController } from '../ui/ignore-modal'
 import { createMergeModal, type MergeModalController } from '../ui/merge-modal'
-import { createReviewDrawer, type ReviewDrawerController, type ReviewTab } from '../ui/review-drawer'
+import { createReviewDrawer, type PushExecuteResult, type ReviewDrawerController, type ReviewTab } from '../ui/review-drawer'
 import { createReviewRail, type ReviewRailController } from '../ui/review-rail'
 import { saveAsOrDownload } from './template-export'
 
@@ -98,7 +98,11 @@ export interface ReviewWiringDeps {
   reloadOpenFilesAfterSync: () => Promise<void>
   compileNow: () => Promise<void>
   showVisualDiffPdfBytes: (bytes: Uint8Array, info: { baseRev: string; targetRev: string }) => Promise<void>
-  showToast: (message: string, variant?: 'info' | 'success' | 'error') => void
+  showToast: (
+    message: string,
+    variant?: 'info' | 'success' | 'error',
+    opts?: { actionLabel?: string; onAction?: () => void }
+  ) => void
   onReviewCountChanged?: (count: number) => void
   onRailOpenChanged?: (open: boolean) => void
   onDrawerOpenChanged?: (open: boolean) => void
@@ -138,7 +142,7 @@ export interface ReviewWiringController {
   refreshOverleafStatus(): Promise<void>
   pullCollabRemote(mode: 'ff-only' | 'merge'): Promise<void>
   requestPushPreflight(): Promise<PushPreflight | null>
-  executeCollabPush(preflightId: string, acknowledgeRisk: boolean): Promise<void>
+  executeCollabPush(preflightId: string, acknowledgeRisk: boolean): Promise<PushExecuteResult>
   refreshLocale(): void
   destroy(): void
 }
@@ -478,47 +482,120 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
     }
   }
 
-  async function pullCollabRemote(mode: 'ff-only' | 'merge'): Promise<void> {
-    const res = await orca.plugin.request('collab.pull', { ...deps.getLoc(), mode })
-    applyCollabStatus(res.status)
-    if (res.ok) {
-      await deps.reloadOpenFilesAfterSync()
-      deps.showToast(uiText('collabPull'), 'success')
-    } else if (res.conflicts && res.conflicts.length > 0) {
-      await openMergeModal(res.message)
+  function isOverleafAuthError(msg: string): boolean {
+    return /401|403|unauthorized|authentication|token|askpass|credential/i.test(msg)
+  }
+
+  function showCollabError(msg: string): void {
+    if (isOverleafAuthError(msg) || (collabStatus?.effective === 'overleaf' && collabStatus.readiness === 'needs-setup')) {
+      deps.showToast(msg, 'error', {
+        actionLabel: uiText('collabOpenSetupCta'),
+        onAction: () => void openCollabWizard()
+      })
     } else {
-      deps.showToast(res.message || 'Pull failed', 'error')
+      deps.showToast(msg, 'error')
+    }
+  }
+
+  async function pullCollabRemote(mode: 'ff-only' | 'merge'): Promise<void> {
+    try {
+      const res = await orca.plugin.request('collab.pull', { ...deps.getLoc(), mode })
+      applyCollabStatus(res.status)
+      if (res.ok) {
+        await deps.reloadOpenFilesAfterSync()
+        deps.showToast(uiText('collabPull'), 'success')
+      } else if (
+        res.diverged ||
+        (res.dirtyOverlap && res.dirtyOverlap.length > 0) ||
+        (res.conflicts && res.conflicts.length > 0)
+      ) {
+        await openMergeModal(res.message)
+      } else {
+        const msg = res.message || 'Pull failed'
+        showCollabError(msg)
+        if (reviewDrawer?.isOpen()) reviewDrawer.setOverleafMessage(msg, true)
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      showCollabError(msg)
+      if (reviewDrawer?.isOpen()) reviewDrawer.setOverleafMessage(msg, true)
     }
   }
 
   async function requestPushPreflight(): Promise<PushPreflight | null> {
-    const preflight = await orca.plugin.request('collab.pushPreflight', deps.getLoc())
-    if (preflight) ensureReviewDrawer().openPushPreflightDialog(preflight)
-    return preflight ?? null
+    try {
+      const preflight = await orca.plugin.request('collab.pushPreflight', deps.getLoc())
+      if (preflight) ensureReviewDrawer().openPushPreflightDialog(preflight)
+      return preflight ?? null
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      showCollabError(msg)
+      if (reviewDrawer?.isOpen()) reviewDrawer.setOverleafMessage(msg, true)
+      return null
+    }
   }
 
-  async function executeCollabPush(preflightId: string, acknowledgeRisk: boolean): Promise<void> {
-    const res = await orca.plugin.request('collab.push', {
-      ...deps.getLoc(),
-      preflightId,
-      acknowledgeRisk
-    })
-    applyCollabStatus(res.status)
-    deps.showToast(res.ok ? uiText('collabPush') : res.message || 'Push failed', res.ok ? 'success' : 'error')
+  async function executeCollabPush(preflightId: string, acknowledgeRisk: boolean): Promise<PushExecuteResult> {
+    try {
+      const res = await orca.plugin.request('collab.push', {
+        ...deps.getLoc(),
+        preflightId,
+        acknowledgeRisk
+      })
+      applyCollabStatus(res.status)
+      if (res.ok) {
+        deps.showToast(uiText('collabPush'), 'success')
+        return { ok: true }
+      }
+      const msg = res.message || 'Push failed'
+      if (/expired|HEAD changed since preflight/i.test(msg)) {
+        const refreshed = await orca.plugin.request('collab.pushPreflight', deps.getLoc()).catch(() => null)
+        if (refreshed) {
+          return { ok: false, message: msg, refreshedPreflight: refreshed }
+        }
+      }
+      const behindCount = res.status?.sync?.behind ?? 0
+      const isBehind = behindCount > 0 || /behind|non-fast-forward|fetch first|pull before/i.test(msg)
+      const authError = isOverleafAuthError(msg)
+      showCollabError(msg)
+      return {
+        ok: false,
+        message: msg,
+        ...(isBehind ? { behind: Math.max(1, behindCount) } : {}),
+        ...(authError ? { authError: true } : {})
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const authError = isOverleafAuthError(msg)
+      showCollabError(msg)
+      return {
+        ok: false,
+        message: msg,
+        ...(authError ? { authError: true } : {})
+      }
+    }
   }
 
   async function refreshGitLog(): Promise<void> {
-    const data = await orca.plugin.request('review.gitLog', deps.getLoc())
-    ensureReviewDrawer().setGitLog(data)
+    try {
+      const data = await orca.plugin.request('review.gitLog', deps.getLoc())
+      ensureReviewDrawer().setGitLog(data)
+    } catch (err) {
+      deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
   }
 
   async function loadGitDiff(baseRev: string, targetRev: string): Promise<void> {
-    const data = await orca.plugin.request('review.gitDiff', {
-      ...deps.getLoc(),
-      baseRev,
-      targetRev
-    })
-    ensureReviewDrawer().setGitDiff(data)
+    try {
+      const data = await orca.plugin.request('review.gitDiff', {
+        ...deps.getLoc(),
+        baseRev,
+        targetRev
+      })
+      ensureReviewDrawer().setGitDiff(data)
+    } catch (err) {
+      deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
   }
 
   async function generateVisualDiffPdf(baseRev: string, targetRev: string): Promise<void> {
@@ -562,8 +639,14 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
   }
 
   async function refreshOverleafStatus(): Promise<void> {
-    const st = await orca.plugin.request('review.overleafStatus', deps.getLoc())
-    ensureReviewDrawer().setOverleafStatus(st)
+    try {
+      const st = await orca.plugin.request('review.overleafStatus', deps.getLoc())
+      ensureReviewDrawer().setOverleafStatus(st)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      showCollabError(msg)
+      reviewDrawer?.setOverleafMessage(msg, true)
+    }
   }
 
   function openExternalUrl(url: string): void {
@@ -690,9 +773,16 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
         await refreshOverleafStatus()
       },
       onFetchOverleaf: async () => {
-        const st = await orca.plugin.request('collab.fetch', deps.getLoc())
-        applyCollabStatus(st)
-        await refreshOverleafStatus()
+        try {
+          const st = await orca.plugin.request('collab.fetch', deps.getLoc())
+          applyCollabStatus(st)
+          await refreshOverleafStatus()
+          reviewDrawer?.setOverleafMessage(null)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          showCollabError(msg)
+          reviewDrawer?.setOverleafMessage(msg, true)
+        }
       },
       onPullOverleaf: pullCollabRemote,
       onOpenMerge: () => openMergeModal(),
@@ -700,28 +790,35 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
       onRequestPushPreflight: requestPushPreflight,
       onExecutePush: executeCollabPush,
       onCommitAndPush: async (params) => {
-        const commitRes = await orca.plugin.request('collab.commitFiles', {
-          ...deps.getLoc(),
-          paths: params.paths,
-          message: params.message
-        })
-        applyCollabStatus(commitRes.status)
-        if (!commitRes.ok || !params.pushAfter) {
-          if (commitRes.ok) await refreshGitLog()
-          return { ok: commitRes.ok, message: commitRes.message }
+        try {
+          const commitRes = await orca.plugin.request('collab.commitFiles', {
+            ...deps.getLoc(),
+            paths: params.paths,
+            message: params.message
+          })
+          applyCollabStatus(commitRes.status)
+          if (!commitRes.ok || !params.pushAfter) {
+            if (commitRes.ok) await refreshGitLog()
+            return { ok: commitRes.ok, message: commitRes.message }
+          }
+          const preflight = await orca.plugin.request('collab.pushPreflight', deps.getLoc())
+          if (!params.acknowledgeRisk && preflight.risk !== 'none') {
+            return { ok: false, needsReviewPreflight: preflight }
+          }
+          const pushRes = await orca.plugin.request('collab.push', {
+            ...deps.getLoc(),
+            preflightId: preflight.preflightId,
+            acknowledgeRisk: params.acknowledgeRisk
+          })
+          applyCollabStatus(pushRes.status)
+          if (pushRes.ok) await refreshGitLog()
+          else if (pushRes.message) showCollabError(pushRes.message)
+          return { ok: pushRes.ok, message: pushRes.message }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          showCollabError(msg)
+          return { ok: false, message: msg }
         }
-        const preflight = await orca.plugin.request('collab.pushPreflight', deps.getLoc())
-        if (!params.acknowledgeRisk && preflight.risk !== 'none') {
-          return { ok: false, needsReviewPreflight: preflight }
-        }
-        const pushRes = await orca.plugin.request('collab.push', {
-          ...deps.getLoc(),
-          preflightId: preflight.preflightId,
-          acknowledgeRisk: params.acknowledgeRisk
-        })
-        applyCollabStatus(pushRes.status)
-        if (pushRes.ok) await refreshGitLog()
-        return { ok: pushRes.ok, message: pushRes.message }
       },
       onOpenIgnoreManager: (opts) => openIgnoreModal(opts),
       onExportMarkupBeforePush: exportChangesMarkupAll,
@@ -730,28 +827,40 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
         return res.prs ?? []
       },
       onLinkGithubPr: async (number) => {
-        const st = await orca.plugin.request('gh.linkPr', stripUndefinedDeep({ ...deps.getLoc(), number }))
-        applyCollabStatus(st)
+        try {
+          const st = await orca.plugin.request('gh.linkPr', stripUndefinedDeep({ ...deps.getLoc(), number }))
+          applyCollabStatus(st)
+        } catch (err) {
+          deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+        }
       },
       onCreateGithubPr: async (opts) => {
-        const res = await orca.plugin.request('gh.createPr', stripUndefinedDeep({ ...deps.getLoc(), ...opts }))
-        if (!res.ok) deps.showToast(res.message || 'Failed to create PR', 'error')
-        await refreshCollabStatus()
+        try {
+          const res = await orca.plugin.request('gh.createPr', stripUndefinedDeep({ ...deps.getLoc(), ...opts }))
+          if (!res.ok) deps.showToast(res.message || 'Failed to create PR', 'error')
+          await refreshCollabStatus()
+        } catch (err) {
+          deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+        }
       },
       onSyncGithubPr: async () => {
-        await orca.plugin.request('gh.sync', deps.getLoc())
-        await loadReviewState({ reconcile: true })
-        await refreshCollabStatus()
+        try {
+          await orca.plugin.request('gh.sync', deps.getLoc())
+          await loadReviewState({ reconcile: true })
+          await refreshCollabStatus()
+        } catch (err) {
+          deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+        }
       },
       onPublishGithub: async (opts) =>
         orca.plugin.request('gh.publish', stripUndefinedDeep({ ...deps.getLoc(), ...opts })),
       onOpenExternalUrl: openExternalUrl,
+      onOpenChanged: (open) => deps.onDrawerOpenChanged?.(open),
       onClose: () => {
         reviewDrawer?.setOpen(false)
-        deps.onDrawerOpenChanged?.(false)
       }
     })
-    deps.drawerSlotEl.replaceChildren(reviewDrawer.element)
+    deps.drawerSlotEl.append(reviewDrawer.element)
     reviewDrawer.setReviewState(reviewState, driftedIds)
     reviewDrawer.setCollabStatus(collabStatus)
     return reviewDrawer
@@ -900,17 +1009,29 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
 
   const collabBadge = createCollabBadge({
     onSetOverride: async (override) => {
-      const st = await orca.plugin.request('collab.setOverride', { ...deps.getLoc(), override })
-      applyCollabStatus(st)
+      try {
+        const st = await orca.plugin.request('collab.setOverride', { ...deps.getLoc(), override })
+        applyCollabStatus(st)
+      } catch (err) {
+        deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+      }
     },
     onSetSharing: async (sharing) => {
-      const rev = await orca.plugin.request('review.setSharing', { ...deps.getLoc(), sharing })
-      if (collabStatus) applyCollabStatus({ ...collabStatus, review: rev })
-      else await refreshCollabStatus()
+      try {
+        const rev = await orca.plugin.request('review.setSharing', { ...deps.getLoc(), sharing })
+        if (collabStatus) applyCollabStatus({ ...collabStatus, review: rev })
+        else await refreshCollabStatus()
+      } catch (err) {
+        deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+      }
     },
     onFetch: async () => {
-      const st = await orca.plugin.request('collab.fetch', deps.getLoc())
-      applyCollabStatus(st)
+      try {
+        const st = await orca.plugin.request('collab.fetch', deps.getLoc())
+        applyCollabStatus(st)
+      } catch (err) {
+        showCollabError(err instanceof Error ? err.message : String(err))
+      }
     },
     onPull: pullCollabRemote,
     onOpenMerge: () => openMergeModal(),
@@ -919,28 +1040,44 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
       await requestPushPreflight()
     },
     onCommitReview: async () => {
-      const res = await orca.plugin.request('review.commit', deps.getLoc())
-      if (!res.ok && res.message) deps.showToast(res.message, 'error')
-      await refreshCollabStatus()
+      try {
+        const res = await orca.plugin.request('review.commit', deps.getLoc())
+        if (!res.ok && res.message) deps.showToast(res.message, 'error')
+        await refreshCollabStatus()
+      } catch (err) {
+        deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+      }
     },
     onMigrateReview: async (dryRun) => {
-      const res = await orca.plugin.request('review.migrate', { ...deps.getLoc(), dryRun })
-      deps.showToast(`Migrated ${res.threads} threads, ${res.suggestions} suggestions`, 'success')
-      await loadReviewState({ reconcile: true })
+      try {
+        const res = await orca.plugin.request('review.migrate', { ...deps.getLoc(), dryRun })
+        deps.showToast(`Migrated ${res.threads} threads, ${res.suggestions} suggestions`, 'success')
+        await loadReviewState({ reconcile: true })
+      } catch (err) {
+        deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+      }
     },
     onOpenWizard: () => void openCollabWizard(),
     onSyncGithub: async () => {
-      await orca.plugin.request('gh.sync', deps.getLoc())
-      await loadReviewState({ reconcile: true })
-      await refreshCollabStatus()
+      try {
+        await orca.plugin.request('gh.sync', deps.getLoc())
+        await loadReviewState({ reconcile: true })
+        await refreshCollabStatus()
+      } catch (err) {
+        deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+      }
     },
     onLoadOutbox: async () => {
       const res = await orca.plugin.request('gh.outbox', deps.getLoc())
       return res.entries ?? []
     },
     onOutboxAction: async (opId, action) => {
-      const res = await orca.plugin.request('gh.outboxAction', { ...deps.getLoc(), opId, action })
-      collabBadge.setOutboxEntries(res.entries ?? [])
+      try {
+        const res = await orca.plugin.request('gh.outboxAction', { ...deps.getLoc(), opId, action })
+        collabBadge.setOutboxEntries(res.entries ?? [])
+      } catch (err) {
+        deps.showToast(err instanceof Error ? err.message : String(err), 'error')
+      }
     },
     onOpenExternal: openExternalUrl
   })
@@ -962,7 +1099,6 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
       const drawer = ensureReviewDrawer()
       if (tab) drawer.setTab(tab)
       drawer.setOpen(true)
-      deps.onDrawerOpenChanged?.(true)
     },
     openReviewComposer(mode) {
       ensureReviewRail().setOpen(true)

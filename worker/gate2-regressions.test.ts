@@ -755,3 +755,148 @@ test('SshTransport persists failed preamble state via op_invalidate_preamble and
   assert.equal(pyCheck.status, 0, pyCheck.stderr)
   assert.equal(pyCheck.stdout.trim(), 'NONE')
 })
+
+test('R2 L9 & L5: SshTransport persistent fast-op session reuses 1 process, isolates aborted compile, and falls back on overlay_cache_miss', async () => {
+  const sshHome = path.join(tmp, 'l9-ssh-home')
+  const sshBin = path.join(tmp, 'l9-ssh-bin')
+  const sshWs = path.join(tmp, 'l9-ssh-ws')
+  const sshCtrl = path.join(tmp, 'l9-ssh-ctrl')
+  await fs.mkdir(sshHome, { recursive: true })
+  await fs.mkdir(sshBin, { recursive: true })
+  await fs.mkdir(sshWs, { recursive: true })
+  await fs.mkdir(sshCtrl, { recursive: true })
+
+  await fs.writeFile(path.join(sshWs, 'main.tex'), '\\documentclass{article}\n\\begin{document}\n\\input{sec1}\n\\end{document}\n')
+  await fs.writeFile(path.join(sshWs, 'sec1.tex'), 'Initial section 1\n')
+  await fs.writeFile(path.join(sshWs, 'refs.bib'), '@article{k2026, title={Cached Bib}, author={Ada}, year={2026}}\n')
+  execFileSync('git', ['init', '-b', 'main', sshWs], { stdio: 'ignore' })
+  execFileSync('git', ['-C', sshWs, 'config', 'user.email', 'a@example.com'])
+  execFileSync('git', ['-C', sshWs, 'config', 'user.name', 'Alice'])
+  execFileSync('git', ['-C', sshWs, 'add', '.'])
+  execFileSync('git', ['-C', sshWs, 'commit', '-m', 'init'])
+
+  // Slow pdflatex to test compile abort isolation
+  const slowPdf = path.join(sshBin, 'pdflatex')
+  await fs.writeFile(slowPdf, '#!/bin/sh\nsleep 15\n', { mode: 0o755 })
+
+  const spawnLog = path.join(tmp, 'l9-ssh-spawns.log')
+  const fakeSsh = path.join(sshBin, 'ssh')
+  await fs.writeFile(
+    fakeSsh,
+    [
+      '#!/usr/bin/env python3',
+      'import os, shlex, subprocess, sys',
+      'args = sys.argv[1:]',
+      'if "-O" in args:',
+      '    sys.exit(0)',
+      `with open(${JSON.stringify(spawnLog)}, "a") as f: f.write("spawn\\n")`,
+      'cmd = args[-1]',
+      'parts = shlex.split(cmd)',
+      'proc = subprocess.run(["python3", "-B", "-c", parts[2]], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, shell=False)',
+      'sys.exit(proc.returncode)'
+    ].join('\n'),
+    'utf8'
+  )
+  await fs.chmod(fakeSsh, 0o755)
+
+  const wsEntry = { id: 'ws-l9', name: 'l9', path: sshWs, branch: 'main', hostId: 'ssh:l9-box' }
+  const ssh = new SshTransport({
+    workspace: wsEntry,
+    settings: { texBinDir: sshBin },
+    deps: {
+      target: { id: 'l9-box', destination: 'l9-box', label: 'l9-box', fromSshConfig: true },
+      sshBinary: fakeSsh,
+      controlDir: sshCtrl,
+      env: { HOME: sshHome, PATH: `${sshBin}:${process.env.PATH ?? ''}`, PYTHONDONTWRITEBYTECODE: '1' }
+    }
+  })
+
+  try {
+    // Warm helper upload via ping
+    const ping1 = await ssh.detectTools(sshBin)
+    assert.ok(ping1.tools.git)
+
+    await fs.writeFile(spawnLog, '')
+    // 5 fast ops + scanProject + git_count_lines_batch MUST share ONE persistent python3 process (1 spawn total!)
+    for (let i = 0; i < 5; i += 1) {
+      const st = await ssh.statInputs(wsEntry, ['main.tex', 'sec1.tex'])
+      assert.ok(st['main.tex'])
+    }
+    const batchRead = await ssh.readFiles(wsEntry, ['main.tex', 'sec1.tex'])
+    assert.ok(batchRead['main.tex']?.includes('documentclass'))
+    const lineCounts = await ssh.execHelper<{ ok: boolean; counts: Record<string, number> }>('git_count_lines_batch', {
+      workspaceRoot: sshWs,
+      rev: 'HEAD',
+      rels: ['main.tex', 'sec1.tex']
+    })
+    assert.equal(lineCounts.counts['main.tex'], 5)
+
+    const spawnsAfterFast = (await fs.readFile(spawnLog, 'utf8')).trim().split('\n').filter(Boolean).length
+    assert.equal(spawnsAfterFast, 1, `Expected 1 persistent SSH spawn for 7 fast ops, got ${spawnsAfterFast}`)
+
+    // Channel isolation: aborting an in-flight compile (one-shot) MUST NOT disturb the persistent fast-op channel!
+    const ac = new AbortController()
+    const compilePromise = ssh.compileDocument({
+      ctx: { workspace: wsEntry, root: path.join(sshWs, 'main.tex'), rootDir: sshWs, projectDir: sshWs, outDir: '', overlayDir: '' },
+      engine: 'pdflatex',
+      useLatexmk: false,
+      shellEscape: false,
+      trustProjectLatexmkrc: false,
+      precompilePreamble: false,
+      overlays: new Map(),
+      outSetting: '',
+      signal: ac.signal
+    })
+    setTimeout(() => ac.abort(), 80)
+    await assert.rejects(() => compilePromise, /aborted|AbortError/i)
+
+    // Fast op immediately after compile abort still reuses the SAME persistent session (only +1 spawn for the aborted compile!)
+    const stAfterAbort = await ssh.statInputs(wsEntry, ['sec1.tex'])
+    assert.ok(stAfterAbort['sec1.tex'])
+    const spawnsAfterAbort = (await fs.readFile(spawnLog, 'utf8')).trim().split('\n').filter(Boolean).length
+    assert.equal(spawnsAfterAbort, 2)
+
+    // L5: scanProject reuses cached overlays after compile & recovers cleanly on overlay_cache_miss!
+    // Write a fast fake pdflatex
+    await fs.writeFile(
+      slowPdf,
+      [
+        '#!/usr/bin/env python3',
+        'import os, pathlib, sys',
+        'out_dir = os.getcwd()',
+        'for a in sys.argv[1:]:',
+        '    if a.startswith("-output-directory="): out_dir = a.split("=", 1)[1]',
+        'p = pathlib.Path(out_dir); p.mkdir(parents=True, exist_ok=True)',
+        '(p / "main.pdf").write_bytes(b"%PDF-1.4\\n%ok\\n")',
+        '(p / "main.log").write_text("Output written on main.pdf.\\n")',
+        '(p / "main.fls").write_text("PWD " + os.getcwd() + "\\nINPUT main.tex\\n")'
+      ].join('\n'),
+      { mode: 0o755 }
+    )
+    const overlays = new Map([[path.join(sshWs, 'sec1.tex'), '\\section{Cached Overlay}\nHello\n']])
+    const compRes = await ssh.compileDocument({
+      ctx: { workspace: wsEntry, root: path.join(sshWs, 'main.tex'), rootDir: sshWs, projectDir: sshWs, outDir: '', overlayDir: '' },
+      engine: 'pdflatex',
+      useLatexmk: false,
+      shellEscape: false,
+      trustProjectLatexmkrc: false,
+      precompilePreamble: false,
+      outSetting: '',
+      overlays
+    })
+    assert.equal(compRes.ok, true)
+
+    // Delete remote-builds overlay cache on disk to force overlay_cache_miss -> scanProject must transparently retry with full payload!
+    await fs.rm(path.join(sshHome, '.cache', 'lumen-tex', 'remote-builds'), { recursive: true, force: true })
+    const proj = await ssh.scanProject({
+      root: path.join(sshWs, 'main.tex'),
+      rootDir: sshWs,
+      outDir: '',
+      workspace: wsEntry,
+      overlays
+    })
+    assert.ok(proj.outline.some((o) => o.title === 'Cached Overlay'))
+  } finally {
+    ssh.dispose()
+  }
+})

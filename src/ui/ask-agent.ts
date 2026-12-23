@@ -168,6 +168,7 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
     chip.textContent = uiText(key)
     chip.addEventListener('click', () => {
       promptInput.value = uiText(key)
+      syncSendBtnState()
       promptInput.focus()
     })
     presetsRow.append(chip)
@@ -219,6 +220,7 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
   sendBtn.type = 'button'
   sendBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
   sendBtn.textContent = uiText('askAgentSend')
+  sendBtn.disabled = true
 
   footer.append(cancelBtn, sendBtn)
   body.append(contextPreview, presetsRow, promptInput, targetRow, modelRow, footer)
@@ -236,6 +238,12 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
   let openSeq = 0
   let focusTrap: ReturnType<typeof mountDialogFocusTrap> | null = null
   const rememberedByHost = new Map<string, { targetValue?: string; model?: string; effort?: string }>()
+
+  function syncSendBtnState(): void {
+    sendBtn.disabled = submitting || !openState || !currentContext || promptInput.value.trim().length === 0
+  }
+
+  promptInput.addEventListener('input', syncSendBtnState)
 
   function hostBucket(): string {
     return lastTargets.hostLabel ? `remote:${lastTargets.hostLabel}` : 'local'
@@ -465,7 +473,7 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
       close()
     } finally {
       submitting = false
-      sendBtn.disabled = false
+      syncSendBtnState()
     }
   }
 
@@ -494,6 +502,7 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
     openState = true
     backdrop.hidden = false
     promptInput.value = context.initialPrompt ?? ''
+    syncSendBtnState()
 
     const snippet = context.selectedText.trim().replace(/\s+/g, ' ')
     const shortSnippet = snippet.length > 100 ? `${snippet.slice(0, 100)}…` : snippet
@@ -530,6 +539,7 @@ export function createAskAgentModal(options: AskAgentOptions): AskAgentControlle
   function close(): void {
     if (!openState) return
     openState = false
+    syncSendBtnState()
     backdrop.hidden = true
     focusTrap?.destroy()
     focusTrap = null

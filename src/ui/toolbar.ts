@@ -9,7 +9,7 @@ import type { VenueBudgetStatus } from '../latex/venues'
 import type { BuildSnapshot, BuildStatus } from '../protocol'
 import { formatShortcut } from '../shortcuts'
 import { createIcon, type UiIconName } from './icons'
-import { getPortalRoot, positionAnchoredPopup } from './portal'
+import { getPortalRoot, notifyFloatingPopupOpened, positionAnchoredPopup, unregisterFloatingPopup } from './portal'
 
 export type EditorMode = 'visual' | 'code'
 export type FormatAction = 'bold' | 'italic' | 'math' | 'section' | 'link' | 'figure' | 'table'
@@ -53,6 +53,7 @@ export interface ToolbarOptions {
   onCite?: () => void
   onAskAgent?: () => void
   onToggleSpellcheck?: (enabled: boolean) => void
+  onToggleDraftMode?: (enabled: boolean) => void
   onExportBundle?: () => void
   onNewFromTemplate?: () => void
   onInsertSymbol?: (cmd: string) => void
@@ -73,6 +74,7 @@ export interface ToolbarController {
   setDiffOpen(open: boolean): void
   setFocusOpen(open: boolean): void
   setSpellcheckEnabled?(enabled: boolean): void
+  setDraftMode?(enabled: boolean): void
   setReviewBadge(count: number): void
   /** @deprecated Alias for `setReviewBadge`. */
   setReviewCount(count: number): void
@@ -319,6 +321,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
 
   // ---- Helper: Portal state management & toolbar z-index elevation
   let activePopup: { el: HTMLElement; close: () => void } | null = null
+  const toolbarPopupToken = {}
 
   function syncToolbarMenuElevation(): void {
     const anyOpen =
@@ -329,6 +332,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
       !overflowMenu.hidden ||
       !budgetPopover.hidden
     root.classList.toggle('has-open-menu', anyOpen)
+    if (!anyOpen) unregisterFloatingPopup(toolbarPopupToken)
   }
 
   function closeAllPopups(except?: HTMLElement): void {
@@ -365,6 +369,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     align: 'left' | 'right' = 'right'
   ): void {
     closeAllPopups(popup)
+    notifyFloatingPopupOpened(toolbarPopupToken, () => closeAllPopups())
     const portal = getPortalRoot(root)
     if (popup.parentElement !== portal) {
       portal.append(popup)
@@ -992,7 +997,21 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   }
 
   let spellcheckEnabled = true
+  let draftModeEnabled = false
   let lastErrorCount = 0
+
+  // Contextual clickable Draft Mode badge (visible only while Draft mode is active)
+  const draftModeChip = document.createElement('button')
+  draftModeChip.type = 'button'
+  draftModeChip.className = 'lt-btn lt-btn-sm lt-draft-mode-chip'
+  draftModeChip.hidden = true
+  draftModeChip.textContent = uiText('draftModeBadge')
+  draftModeChip.title = uiText('draftModeBadgeTitle')
+  draftModeChip.addEventListener('click', () => {
+    draftModeEnabled = false
+    syncDraftModeUi()
+    options.onToggleDraftMode?.(false)
+  })
 
   const mkOverflowItem = (
     id: string,
@@ -1044,6 +1063,14 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   ovSpellcheck.setAttribute('role', 'menuitemcheckbox')
   ovSpellcheck.setAttribute('aria-checked', 'true')
   ovSpellcheck.classList.add('is-pressed')
+
+  const ovDraftMode = mkOverflowItem('draft-mode', 'play', uiText('draftModeToggle'), undefined, () => {
+    draftModeEnabled = !draftModeEnabled
+    syncDraftModeUi()
+    options.onToggleDraftMode?.(draftModeEnabled)
+  })
+  ovDraftMode.setAttribute('role', 'menuitemcheckbox')
+  ovDraftMode.setAttribute('aria-checked', 'false')
 
   const ovTemplate = mkOverflowItem('template', 'template', uiText('newFromTemplate'), undefined, () =>
     options.onNewFromTemplate?.()
@@ -1118,6 +1145,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
 
   rightZone.append(
     agentEditsBtn,
+    draftModeChip,
     venueWrap,
     saveBtn,
     statusPill,
@@ -1141,6 +1169,14 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     ovSpellcheck.setAttribute('aria-checked', String(spellcheckEnabled))
     const stateStr = spellcheckEnabled ? uiText('toggleOn') : uiText('toggleOff')
     ovSpellcheck.title = uiText('spellcheckStatus', { state: stateStr })
+  }
+
+  function syncDraftModeUi(): void {
+    ovDraftMode.classList.toggle('is-pressed', draftModeEnabled)
+    ovDraftMode.setAttribute('aria-checked', String(draftModeEnabled))
+    draftModeChip.hidden = !draftModeEnabled
+    draftModeChip.textContent = uiText('draftModeBadge')
+    draftModeChip.title = uiText('draftModeBadgeTitle')
   }
 
   function applyLocaleStrings(): void {
@@ -1234,6 +1270,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     setOvLabel(ovDiff, uiText('diffAndSync'))
     setOvLabel(ovPreflight, uiText('preflightRun'))
     setOvLabel(ovSpellcheck, uiText('spellcheckToggle'))
+    setOvLabel(ovDraftMode, uiText('draftModeToggle'))
     setOvLabel(ovTemplate, uiText('newFromTemplate'))
     setOvLabel(ovExportBundle, uiText('exportBundle'))
     setOvLabel(ovFocus, uiText('focusMode', { keys: '' }).replace(/\s*\(\)\s*$/, ''))
@@ -1241,6 +1278,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     setOvLabel(ovShortcuts, uiText('shortcutsSheetTitle'))
 
     syncSpellcheckUi()
+    syncDraftModeUi()
     renderWordStats(lastWordStats)
     renderBuildStatus(lastSnapshot)
   }
@@ -1444,6 +1482,11 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
       syncSpellcheckUi()
     },
 
+    setDraftMode(enabled) {
+      draftModeEnabled = Boolean(enabled)
+      syncDraftModeUi()
+    },
+
     setReviewBadge,
     setReviewCount: setReviewBadge,
 
@@ -1501,6 +1544,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     },
 
     destroy() {
+      unregisterFloatingPopup(toolbarPopupToken)
       document.removeEventListener('pointerdown', onDocPointerDown)
       document.removeEventListener('keydown', onDocKeyDown)
       window.removeEventListener('resize', onWindowScrollOrResize)

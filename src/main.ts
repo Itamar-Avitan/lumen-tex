@@ -2,17 +2,7 @@ import { Transaction } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { buildPaletteActions, createKeyboardController, extractIssuesFromSnapshot } from './controllers/commands'
 import { createBuildSyncController } from './controllers/build-sync'
-import {
-  buildAgentLensOptions,
-  buildEditorActionsHost,
-  buildSharedDiagnosticsExtension,
-  buildSharedEditorExtensions,
-  createEditorWiringController,
-  extOfRel,
-  fetchPdfFromWorker,
-  pickFromZoteroAndInsert,
-  uploadLargeText
-} from './controllers/editor-wiring'
+import { computeWordStats, buildAgentLensOptions, buildEditorActionsHost, buildSharedDiagnosticsExtension, buildSharedEditorExtensions, createEditorWiringController, extOfRel, fetchPdfFromWorker, pickFromZoteroAndInsert, uploadLargeText } from './controllers/editor-wiring'
 import { createFileSessionController } from './controllers/file-session'
 import {
   applyColorTheme,
@@ -38,7 +28,7 @@ import { applyAgentAttribution, getOutsideEdits, keepAllOutsideEdits, nextOutsid
 import { jumpToLine } from './editor/commands'
 import { setProjectMetadata } from './editor/completions'
 import { setDiagnostics } from './editor/diagnostics'
-import { createFocusController } from './editor/focus'
+import { createFocusController, setFocusMode } from './editor/focus'
 import { reviewExtension } from './editor/review'
 import { createEditor, createEditorState, fromOutside, isTexFile, replaceText, setMode, setReadOnly, setSpellcheck } from './editor/setup'
 import { clearSyncForwardCache, syncForwardBatch } from './editor/sync-batch'
@@ -52,6 +42,7 @@ import type { Issue, Loc, ProjectData, TexLocation } from './protocol'
 import { start as startDocumentSession } from './sync'
 import type { BeamerPresenterController } from './ui/beamer-presenter'
 import { createDiagnosticsDrawer } from './ui/diagnostics-drawer'
+import { createFileTabs } from './ui/file-tabs'
 import type { PaletteController } from './ui/palette'
 import type { PdfPaneController } from './ui/pdf-pane'
 import { createShortcutsModal, type ShortcutsModalController } from './ui/shortcuts-modal'
@@ -80,10 +71,16 @@ export async function boot(): Promise<void> {
   let lastHostLabel: string | null = null, lastIsRemote = false, lastBuildRev = -1, lastIssueIndex = -1
   let lastBodyEndHit: { page: number; y: number } | null = null
   let suggestingMode = false, editorMode: EditorMode = 'visual', reviewAuthor = 'Author', agentEditLensOn = true
+  let draftModeOn = false
   const boundariesMode = readBoolPref(BOUNDARIES_PREF_KEY, false)
   let venueOverride: VenueBudgetOverride | null = null
   let overlayTimer: number | null = null, waitStopped = false, waitLoopRunning = false, cleaned = false
   let attachInFlight = false, remoteCompileDisabledShown = false
+  let compileInFlight = false, compileQueued = false
+  let primaryDocSyncTimer: number | null = null, primaryExternalGen = 0
+  let pushedPrimaryKey = ''
+  const pushedSecKeys = new Map<string, string>()
+  let liveWordCount = 0, reloadSeq = 0, focusRefreshInFlight = false, lastFocusRefreshAt = 0
   let editableProjectRels = new Set<string>()
   let secondaryView: EditorView | null = null, pdfPane: PdfPaneController | null = null
   let palette: PaletteController | null = null, shortcutsModal: ShortcutsModalController | null = null
@@ -101,13 +98,65 @@ export async function boot(): Promise<void> {
   })
   const activeViewNow = (): EditorView => (secondaryView && !secondaryEditorHostEl.hidden ? secondaryView : primaryView)
 
-  function showToast(message: string, variant: 'info' | 'success' | 'error' = 'info'): void {
-    if (pdfPane && layout.isPdfVisible()) { pdfPane.showToast(message); return }
+  function showToast(
+    message: string,
+    variant: 'info' | 'success' | 'error' = 'info',
+    opts?: { actionLabel?: string; onAction?: () => void }
+  ): void {
+    if (pdfPane && layout.isPdfVisible()) { pdfPane.showToast(message, variant, opts); return }
     const toast = document.createElement('div')
     toast.className = `lt-toast lt-toast-${variant}`
-    toast.textContent = message
+    toast.setAttribute('role', variant === 'error' ? 'alert' : 'status')
+    const msgSpan = document.createElement('span')
+    msgSpan.textContent = message
+    toast.append(msgSpan)
+    if (opts?.actionLabel && opts?.onAction) {
+      const actionBtn = document.createElement('button')
+      actionBtn.type = 'button'
+      actionBtn.className = 'lt-btn lt-btn-sm lt-toast-action'
+      actionBtn.textContent = opts.actionLabel
+      actionBtn.addEventListener('click', () => {
+        toast.remove()
+        opts.onAction?.()
+      })
+      toast.append(actionBtn)
+    }
     toastHostEl.append(toast)
-    window.setTimeout(() => toast.remove(), 3600)
+    window.setTimeout(() => toast.remove(), opts?.actionLabel ? 6500 : 3600)
+  }
+
+  function flushPendingPrimaryChange(): void {
+    if (primaryDocSyncTimer !== null) {
+      window.clearTimeout(primaryDocSyncTimer)
+      primaryDocSyncTimer = null
+      if (docSession) docSession.change(primaryView.state.doc.toString())
+    }
+  }
+
+  const fileTabs = createFileTabs({
+    onSelectTab: (rel) => void switchToFile(rel),
+    onCloseTab: async (rel, opts) => {
+      const closed = await fileSession.closeSecondary(rel, opts)
+      if (closed) pushedSecKeys.delete(normRel(rel))
+    },
+    onOpenInOrcaTab: (rel) => void openInOrcaTab(rel),
+    onTabsChanged: (openTabs) => {
+      if (projectKey) writeProjectSession(projectKey, { openTabs })
+    }
+  })
+  secondaryBannerEl.replaceWith(fileTabs.element)
+
+  function setDiagnosticsDrawerOpen(open: boolean): void {
+    if (open) {
+      const dr = reviewWiring.getReviewDrawer()
+      if (dr?.isOpen()) {
+        dr.setOpen(false)
+        toolbar.setDiffOpen(false)
+      }
+    }
+    diagnosticsDrawer.setOpen(open)
+    toolbar.setDiagnosticsOpen(open)
+    if (!open) buildSync.dismissErrors()
   }
 
   const imageStore = new ImageStore(() => activeViewNow().state.doc.toString(), () => sessionId || undefined)
@@ -132,7 +181,13 @@ export async function boot(): Promise<void> {
     showToast,
     onReviewCountChanged: (c) => toolbar.setReviewBadge(c),
     onRailOpenChanged: (open) => toolbar.setReviewOpen(open),
-    onDrawerOpenChanged: (open) => toolbar.setDiffOpen(open)
+    onDrawerOpenChanged: (open) => {
+      if (open && diagnosticsDrawer.isOpen()) {
+        diagnosticsDrawer.setOpen(false)
+        toolbar.setDiagnosticsOpen(false)
+      }
+      toolbar.setDiffOpen(open)
+    }
   })
 
   const diagnosticsDrawer = createDiagnosticsDrawer({
@@ -143,7 +198,7 @@ export async function boot(): Promise<void> {
     onConfigureSshCompile: () => void templateExport.configureSshCompile(),
     onRecompile: () => void compileNow(),
     onRunPreflight: (blind) => void runPreflightChecks(blind),
-    onClose: () => { diagnosticsDrawer.setOpen(false); toolbar.setDiagnosticsOpen(false); buildSync.dismissErrors() }
+    onClose: () => setDiagnosticsDrawerOpen(false)
   })
   drawerSlotEl.append(diagnosticsDrawer.element)
 
@@ -155,8 +210,17 @@ export async function boot(): Promise<void> {
     onJumpToOutline: (entry) => void jumpToProjectLocation(entry.rel || entry.file, entry.line, true),
     onRefresh: () => void refreshProjectFiles(), onFilesUpdated: () => refreshProjectFiles(),
     onSwitchToFile: (rel) => switchToFile(rel),
-    onEntryMoved: (f, t) => fileSession.handleEntryMoved(f, t),
-    onEntryDeleted: (rel) => fileSession.handleEntryDeleted(rel),
+    onEntryMoved: (f, t) => {
+      pushedSecKeys.delete(normRel(f))
+      pushedSecKeys.delete(normRel(t))
+      fileSession.handleEntryMoved(f, t)
+      fileTabs.handleEntryMoved(f, t)
+    },
+    onEntryDeleted: (rel) => {
+      pushedSecKeys.delete(normRel(rel))
+      fileSession.handleEntryDeleted(rel)
+      fileTabs.handleEntryDeleted(rel)
+    },
     onOpenChanged: (open) => toolbar.setFilesOpen(open)
   })
 
@@ -165,6 +229,7 @@ export async function boot(): Promise<void> {
     setModeOnViews: (mode) => { setMode(primaryView, mode, primaryRel); if (secondaryView) setMode(secondaryView, mode, activeRel) },
     setSuggestingMode: (on) => setSuggestingMode(on),
     setSpellcheckEnabled: (enabled) => editorWiring.setSpellcheckEnabled(enabled, { persist: true }),
+    setDraftMode: (enabled) => void setDraftModeEnabled(enabled),
     togglePdf: () => layout.setPdfPaneVisible(!layout.isPdfVisible()),
     toggleFiles: () => {
       const next = !fileSidebar.isOpen()
@@ -177,13 +242,12 @@ export async function boot(): Promise<void> {
     },
     toggleDiff: () => {
       const dr = reviewWiring.ensureReviewDrawer()
-      const next = !dr.isOpen(); dr.setOpen(next); toolbar.setDiffOpen(next)
+      const next = !dr.isOpen()
+      if (next) setDiagnosticsDrawerOpen(false)
+      dr.setOpen(next)
+      toolbar.setDiffOpen(next)
     },
-    toggleDiagnostics: () => {
-      const next = !diagnosticsDrawer.isOpen()
-      diagnosticsDrawer.setOpen(next); toolbar.setDiagnosticsOpen(next)
-      if (!next) buildSync.dismissErrors()
-    },
+    toggleDiagnostics: () => setDiagnosticsDrawerOpen(!diagnosticsDrawer.isOpen()),
     compileNow: () => void compileNow(), openPalette: () => void openPalette(), openShortcuts: () => openShortcutsModal(),
     runFormat: (a) => editorWiring.runFormatAction(a), insertSymbol: (c) => editorWiring.insertSymbol(c),
     insertTableSize: (r, c) => editorWiring.insertTableSize(r, c), saveActiveFile: () => void saveActiveFile(),
@@ -202,7 +266,8 @@ export async function boot(): Promise<void> {
     appEl: shellEl, workbenchEl: mainSplitEl, editorPaneEl, pdfSlotEl, dividerEl, getPdfPane: () => pdfPane,
     onPdfVisibleChanged: (vis) => {
       toolbar.setPdfOpen(vis)
-      if (sessionId) void orca.plugin.request('latex.visibility', { sessionId, visible: vis }).catch(() => undefined)
+      const docVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
+      if (sessionId) void orca.plugin.request('latex.visibility', { sessionId, visible: vis && docVisible }).catch(() => undefined)
     }
   })
 
@@ -220,7 +285,11 @@ export async function boot(): Promise<void> {
     onPickCitation: (q, ins) => pickFromZotero(q, ins),
     onAfterBibChange: () => { void refreshProjectFiles(); void refreshProjectMetadata() },
     showToast,
-    onSpellcheckChanged: (enabled) => { if (projectKey) writeProjectSession(projectKey, { spellcheck: enabled }) }
+    onSpellcheckChanged: (enabled) => { if (projectKey) writeProjectSession(projectKey, { spellcheck: enabled }) },
+    onWordStatsChanged: (stats) => {
+      liveWordCount = stats.words
+      if (focusController.isActive()) focusController.updateWords(stats.words)
+    }
   })
 
   const templateExport = createTemplateExportController({
@@ -251,7 +320,7 @@ export async function boot(): Promise<void> {
       pdfSlotEl, getProjectKey: () => projectKey, getResolvedTheme: () => currentColorScheme,
       getToolsFound: () => lastToolsInfo.found, isPdfVisible: () => layout.isPdfVisible(),
       onInverseSync: (pt) => void handleInverseSync(pt),
-      onOpenDiagnostics: () => { diagnosticsDrawer.setOpen(true); toolbar.setDiagnosticsOpen(true) },
+      onOpenDiagnostics: () => setDiagnosticsDrawerOpen(true),
       onReturnToLivePdf: () => {
         pdfPane?.clearDiffBanner()
         const snap = buildSync.getLastSnapshot()
@@ -327,11 +396,11 @@ export async function boot(): Promise<void> {
     spellcheck: editorWiring.isSpellcheckEnabled(), trackAuthor: reviewAuthor,
     agentLens: agentLensOpts(), editorActions: editorActions(),
     onLocalChange: (view) => {
-      fileSession.noteLocalEdit(primaryRel || 'main.tex', () => view.state.doc.toString())
-      editorWiring.updateWordStats()
+      fileSession.noteLocalEdit(primaryRel || 'main.tex', () => view.state.doc.toString(), view.state.doc.length)
+      editorWiring.scheduleWordStatsUpdate()
       if (suggestingMode) reviewWiring.scheduleTrackedSync()
     },
-    onUpdate: () => editorWiring.updateWordStats(),
+    onUpdate: (_view, docChanged) => { if (docChanged) editorWiring.scheduleWordStatsUpdate() },
     diagnostics: buildDiagnosticsExt(), review: railExt(), extensions: buildSharedExtensions(true)
   })
   reviewWiring.attachEditorView(primaryView)
@@ -351,11 +420,11 @@ export async function boot(): Promise<void> {
         suggesting: isTexFile(rel) ? suggestingMode : false, spellcheck: editorWiring.isSpellcheckEnabled(),
         trackAuthor: reviewAuthor, agentLens: agentLensOpts(), editorActions: editorActions(),
         onLocalChange: (view) => {
-          fileSession.noteLocalEdit(rel, () => view.state.doc.toString())
-          editorWiring.updateWordStats()
+          fileSession.noteLocalEdit(rel, () => view.state.doc.toString(), view.state.doc.length)
+          editorWiring.scheduleWordStatsUpdate()
           if (suggestingMode && isTexFile(rel)) reviewWiring.scheduleTrackedSync()
         },
-        onUpdate: () => editorWiring.updateWordStats(),
+        onUpdate: (_view, docChanged) => { if (docChanged) editorWiring.scheduleWordStatsUpdate() },
         diagnostics: buildDiagnosticsExt(), review: railExt(), extensions: buildSharedExtensions(false)
       }),
     getViewState: () => activeViewNow().state,
@@ -364,21 +433,35 @@ export async function boot(): Promise<void> {
       const isPrimary = !fileSession.getPrimaryRelPath() || targetRel === fileSession.getPrimaryRelPath()
       primaryEditorHostEl.hidden = !isPrimary; primaryEditorHostEl.style.display = isPrimary ? 'flex' : 'none'
       secondaryEditorHostEl.hidden = isPrimary; secondaryEditorHostEl.style.display = isPrimary ? 'none' : 'flex'
-      secondaryBannerEl.hidden = isPrimary
-      if (isPrimary) { if (primaryView.state !== state) primaryView.setState(state) }
-      else {
+      if (isPrimary) {
+        if (primaryView.state !== state) primaryView.setState(state)
+      } else {
         if (!secondaryView) { secondaryView = new EditorView({ parent: secondaryEditorHostEl, state }); setAgentLensEnabled(secondaryView, agentEditLensOn) }
         else secondaryView.setState(state)
-        secondaryBannerEl.textContent = targetRel
       }
     },
     focusView: () => activeViewNow().focus(),
     applyMergedToActiveView: (text) => replaceText(activeViewNow(), text),
     applyMergedToBackgroundState: (state, text) =>
       state.update({ changes: { from: 0, to: state.doc.length, insert: text }, annotations: [fromOutside.of(true), Transaction.addToHistory.of(false)], userEvent: 'outside' }).state,
-    flushPrimaryDocument: async () => { if (docSession) await docSession.flush() },
-    onPrimaryChange: (text) => { if (docSession) docSession.change(text) },
-    onDirtyChanged: (dirtyRels, activeDirty, rel) => { fileSidebar.setDirtyFiles(dirtyRels); toolbar.setDirty(activeDirty, activeDirty ? rel : undefined) },
+    flushPrimaryDocument: async () => {
+      flushPendingPrimaryChange()
+      if (docSession) await docSession.flush()
+    },
+    onPrimaryChange: (text) => {
+      if (!docSession) return
+      if (primaryDocSyncTimer !== null) window.clearTimeout(primaryDocSyncTimer)
+      primaryDocSyncTimer = window.setTimeout(() => {
+        primaryDocSyncTimer = null
+        if (docSession && !cleaned) docSession.change(primaryView.state.doc.toString())
+      }, 60)
+      void text
+    },
+    onDirtyChanged: (dirtyRels, activeDirty, rel) => {
+      fileSidebar.setDirtyFiles(dirtyRels)
+      fileTabs.setDirtyFiles(dirtyRels)
+      toolbar.setDirty(activeDirty, activeDirty ? rel : undefined)
+    },
     onFileSwitched: (rel) => {
       editorWiring.dismissPastePill()
       activeRel = rel
@@ -386,10 +469,12 @@ export async function boot(): Promise<void> {
       const view = activeViewNow(), tex = isTexFile(rel)
       setMode(view, editorMode, rel); setSpellcheck(view, editorWiring.isSpellcheckEnabled())
       setSuggesting(view, tex ? suggestingMode : false, reviewAuthor); setAgentLensEnabled(view, agentEditLensOn)
+      setFocusMode(view, focusController.isActive())
       imageStore.setLocation(dirOfRel(rel), baseOfRel(rel))
       toolbar.setSuggesting(tex ? suggestingMode : false, { disabled: !tex, reason: tex ? undefined : uiText('onlyForTexFiles') })
       toolbar.setMode(editorMode, { disabled: !tex, reason: tex ? undefined : uiText('codeForcedNonTex', { ext: extOfRel(rel) || 'non-TeX' }) })
       toolbar.setAgentEditCount(getOutsideEdits(view.state).length)
+      fileTabs.setActiveTab(rel)
       fileSidebar.setActiveFile(rel); reviewWiring.syncReviewToEditor(); reviewWiring.syncTrackedInActiveView(); editorWiring.updateWordStats()
     },
     onOverlaySyncNeeded: (delayMs) => scheduleOverlaySync(delayMs),
@@ -401,8 +486,21 @@ export async function boot(): Promise<void> {
   fileSession.setPrimaryState(primaryView.state)
 
   const focusController = createFocusController({
-    appRoot: shellEl, getWordCount: () => lastProjectData?.bodyWordCount ?? lastProjectData?.words ?? 0,
-    onToggle: (active) => { layout.setFocusModeVisual(active); toolbar.setFocusOpen(active) }
+    appRoot: shellEl,
+    getWordCount: () => {
+      const view = activeViewNow()
+      const rel = activeRel || primaryRel
+      const stats = computeWordStats(view.state.doc.toString(), isTexFile(rel))
+      liveWordCount = stats.words
+      return stats.words || lastProjectData?.bodyWordCount || lastProjectData?.words || 0
+    },
+    onToggle: (active) => {
+      layout.setFocusModeVisual(active)
+      toolbar.setFocusOpen(active)
+      setFocusMode(primaryView, active)
+      if (secondaryView) setFocusMode(secondaryView, active)
+      if (active) focusController.updateWords(liveWordCount)
+    }
   })
 
   function setSuggestingMode(next: boolean): void {
@@ -417,32 +515,78 @@ export async function boot(): Promise<void> {
     if (!sessionId) return
     try {
       fileSession.snapshotActiveState()
+      const currentPrimaryKey = `${sessionId}\0${fileSession.getPrimaryEditGen()}\0${primaryExternalGen}`
+      const primaryChanged = currentPrimaryKey !== pushedPrimaryKey
       const overlays: Array<{ file: string; text?: string; textId?: string }> = []
-      const pPayload = await uploadLargeText(fileSession.getPrimaryText())
-      overlays.push({ file: primaryRel, ...pPayload })
+      const pendingPrimaryKey = currentPrimaryKey
+      const pendingSecUpdates = new Map<string, string>()
+
+      let pPayload: { text?: string; textId?: string } | null = null
+      if (primaryChanged) {
+        pPayload = await uploadLargeText(fileSession.getPrimaryText())
+        overlays.push({ file: primaryRel, ...pPayload })
+      }
+
       for (const [rel, sec] of fileSession.listSecondaries()) {
+        const secKey = `${sessionId}\0${sec.editGen}\0${sec.baseSha256}`
+        if (pushedSecKeys.get(rel) === secKey) continue
         const txt = activeRel === rel && secondaryView ? secondaryView.state.doc.toString() : sec.editorState.doc.toString()
         overlays.push({ file: rel, ...(await uploadLargeText(txt)) })
+        pendingSecUpdates.set(rel, secKey)
       }
-      await orca.plugin.request('latex.update', { sessionId, file: primaryRel, ...pPayload, overlays })
+
+      if (overlays.length === 0) return
+
+      await orca.plugin.request('latex.update', {
+        sessionId,
+        ...(pPayload ? { file: primaryRel, ...pPayload } : {}),
+        overlays
+      })
+      if (primaryChanged) pushedPrimaryKey = pendingPrimaryKey
+      for (const [rel, key] of pendingSecUpdates) pushedSecKeys.set(rel, key)
     } catch { /* Ignore shutdown race */ }
   }
 
   async function compileNow(): Promise<void> {
-    await pushOverlaysToWorker()
-    if (!sessionId) return
-    const next = await orca.plugin.request('latex.compile', { sessionId })
-    if (next) await buildSync.handleSnapshot(next)
+    if (compileInFlight) {
+      compileQueued = true
+      return
+    }
+    compileInFlight = true
+    try {
+      do {
+        compileQueued = false
+        await pushOverlaysToWorker()
+        if (!sessionId || cleaned) break
+        const next = await orca.plugin.request('latex.compile', { sessionId })
+        if (next) await buildSync.handleSnapshot(next)
+      } while (compileQueued && !cleaned && sessionId)
+    } finally {
+      compileInFlight = false
+    }
   }
 
   async function saveActiveFile(): Promise<void> {
     if (activeRel && activeRel !== primaryRel) { await fileSession.saveActiveFile({ ifDirty: true }); return }
-    if (docSession) { docSession.change(primaryView.state.doc.toString()); await docSession.flush(); showToast(uiText('saved'), 'success') }
+    if (docSession) {
+      if (primaryDocSyncTimer !== null) {
+        window.clearTimeout(primaryDocSyncTimer)
+        primaryDocSyncTimer = null
+      }
+      docSession.change(primaryView.state.doc.toString())
+      await docSession.flush()
+      showToast(uiText('saved'), 'success')
+    }
   }
 
   async function switchToFile(rel: string): Promise<void> {
     const clean = normRel(rel)
-    if (clean) await fileSession.switchToFile(clean)
+    if (!clean) return
+    try {
+      await fileSession.switchToFile(clean)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
   }
 
   async function refreshProjectFiles(): Promise<void> {
@@ -451,14 +595,38 @@ export async function boot(): Promise<void> {
     if (res?.files) {
       editableProjectRels = new Set(res.files.filter((f) => f.editable).map((f) => normRel(f.rel)))
       fileSidebar.setFiles(res.files, { dirs: res.dirs, projectDir: res.projectDir || projectDir, isRemote: res.isRemote })
+      fileTabs.setProjectFiles(res.files)
     }
   }
 
   async function reloadOpenFilesAfterSync(): Promise<void> {
+    const seq = ++reloadSeq
+    const keyAtStart = projectKey
     await refreshProjectFiles()
     for (const [rel] of fileSession.listSecondaries()) {
+      if (cleaned || seq !== reloadSeq || projectKey !== keyAtStart) return
       const res = await orca.plugin.request('project.readFile', { ...getLoc(), rel }).catch(() => null)
+      if (cleaned || seq !== reloadSeq || projectKey !== keyAtStart) return
       if (res && typeof res.text === 'string') fileSession.reconcileExternalFileUpdate(rel, res.text, res.sha256, { mode: 'merge' })
+    }
+  }
+
+  async function reconcileCleanSecondaryBuffers(): Promise<void> {
+    if (!sessionId || cleaned) return
+    const sidAtStart = sessionId
+    const keyAtStart = projectKey
+    const targets: Array<{ rel: string; baseSha256: string }> = []
+    for (const [rel, sec] of fileSession.listSecondaries()) {
+      if (!sec.dirty) targets.push({ rel, baseSha256: sec.baseSha256 })
+    }
+    for (const { rel, baseSha256 } of targets) {
+      if (cleaned || sessionId !== sidAtStart || projectKey !== keyAtStart) return
+      const res = await orca.plugin.request('project.readFile', { ...getLoc(), sessionId: sidAtStart, rel }).catch(() => null)
+      if (cleaned || sessionId !== sidAtStart || projectKey !== keyAtStart) return
+      const latestSec = fileSession.getSecondary(rel)
+      if (latestSec && !latestSec.dirty && res && typeof res.text === 'string' && res.sha256 !== baseSha256) {
+        fileSession.reconcileExternalFileUpdate(rel, res.text, res.sha256, { mode: 'merge' })
+      }
     }
   }
 
@@ -523,11 +691,15 @@ export async function boot(): Promise<void> {
       if (snap?.engine) pdfPane?.setDetectedEngineInfo(snap.engine)
       if (snap?.hostLabel !== undefined) lastHostLabel = snap.hostLabel
       if (snap?.isRemote !== undefined) lastIsRemote = snap.isRemote
+      if (typeof snap?.draftMode === 'boolean') {
+        draftModeOn = snap.draftMode
+        toolbar.setDraftMode?.(draftModeOn)
+      }
     },
     setFocusBuildStatus: (s, l) => focusController.setBuildStatus(s, l),
     setEditorDiagnostics: (issues) => { setDiagnostics(primaryView, issues); if (secondaryView) setDiagnostics(secondaryView, issues) },
     updateDiagnosticsDrawer: (data) => { diagnosticsDrawer.update(data); pdfPane?.setToolsFound?.(lastToolsInfo.found) },
-    openDiagnosticsDrawer: () => { diagnosticsDrawer.setTab('issues'); diagnosticsDrawer.setOpen(true); toolbar.setDiagnosticsOpen(true) },
+    openDiagnosticsDrawer: () => { diagnosticsDrawer.setTab('issues'); setDiagnosticsDrawerOpen(true) },
     clearSyncForwardCache: () => clearSyncForwardCache(sessionId),
     loadPdf: (rev, chunks) => loadPdfFromWorker(rev, chunks),
     onRefreshMetadata: () => refreshProjectMetadata(),
@@ -567,7 +739,7 @@ export async function boot(): Promise<void> {
     lastIssueIndex = (lastIssueIndex + direction + issues.length) % issues.length
     const issue = issues[lastIssueIndex]
     void jumpToProjectLocation(issue.file, issue.line ?? 1, true)
-    diagnosticsDrawer.setOpen(true); toolbar.setDiagnosticsOpen(true)
+    setDiagnosticsDrawerOpen(true)
     return issue
   }
 
@@ -577,7 +749,7 @@ export async function boot(): Promise<void> {
   const runPreflightChecks = async (blind: boolean) => {
     if (!sessionId) return
     diagnosticsDrawer.setPreflightReport(await orca.plugin.request('latex.preflight', { sessionId, blind }))
-    diagnosticsDrawer.setTab('preflight'); diagnosticsDrawer.setOpen(true); toolbar.setDiagnosticsOpen(true)
+    diagnosticsDrawer.setTab('preflight'); setDiagnosticsDrawerOpen(true)
   }
 
   const openBeamerPresenter = async () => { beamerPresenter = await openBeamerPresenterWithPane({ pane: ensurePdfPane(), notes: lastProjectData?.beamerNotes ?? [], existing: beamerPresenter }) }
@@ -604,14 +776,18 @@ export async function boot(): Promise<void> {
       fileSidebar.setOpen(true); toolbar.setFilesOpen(true); fileSidebar.setActiveTab?.('outline')
       if (projectKey) writeProjectSession(projectKey, { sidebarOpen: true, sidebarTab: 'outline' })
     },
-    toggleFocusMode: () => focusController.toggle(), toggleSuggesting: () => setSuggestingMode(!suggestingMode),
+    toggleFocusMode: () => focusController.toggle(),
+    isFocusModeActive: () => focusController.isActive(),
+    exitFocusMode: () => { if (focusController.isActive()) focusController.toggle(false) },
+    toggleSuggesting: () => setSuggestingMode(!suggestingMode),
     toggleSpellcheck: () => editorWiring.toggleSpellcheck(),
+    toggleDraftMode: () => void setDraftModeEnabled(!draftModeOn),
     setPdf2Up: (on: boolean) => ensurePdfPane().setLayoutMode?.(on ? 'two-up' : 'single'),
     isPdf2Up: () => ensurePdfPane().getLayoutMode?.() === 'two-up',
     setPdfFitPage: () => ensurePdfPane().setZoom('fit-page'),
     openTemplateModal: () => templateExport.openTemplateModal(), openBundleModal: () => templateExport.openBundleModal(),
     openPalette: (q?: string) => void openPalette(q), openShortcutsModal,
-    openDiagnosticsDrawer: () => { diagnosticsDrawer.setOpen(true); toolbar.setDiagnosticsOpen(true) },
+    openDiagnosticsDrawer: () => setDiagnosticsDrawerOpen(true),
     stepIssue, openReviewRail: () => reviewWiring.openReviewRail(),
     openReviewComposer: (m: 'comment' | 'suggestion') => reviewWiring.openReviewComposer(m),
     stepReviewItem: (d: 1 | -1) => reviewWiring.stepReviewItem(d),
@@ -634,11 +810,26 @@ export async function boot(): Promise<void> {
   }
 
   const disposeKeyboard = createKeyboardController(cmdDeps)
+
+  async function setDraftModeEnabled(enabled: boolean): Promise<void> {
+    draftModeOn = enabled
+    toolbar.setDraftMode?.(enabled)
+    try {
+      if (typeof orca !== 'undefined' && orca.settings?.set) {
+        await orca.settings.set('draftMode', enabled)
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    }
+  }
+
   const syncSettingsFromHost = () =>
     syncHostTypographyAndSpellcheck(
       (enabled) => editorWiring.setSpellcheckEnabled(enabled, { persist: false }),
       (s) => {
         reviewAuthor = s.reviewAuthor; agentEditLensOn = s.agentEditLens
+        draftModeOn = s.draftMode
+        toolbar.setDraftMode?.(draftModeOn)
         setAgentLensEnabled(primaryView, agentEditLensOn)
         if (secondaryView) setAgentLensEnabled(secondaryView, agentEditLensOn)
         pdfPane?.setLayoutDiffFlashEnabled(s.layoutDiffFlash)
@@ -703,10 +894,13 @@ export async function boot(): Promise<void> {
       }
       remoteCompileDisabledShown = false
       sessionId = attached.sessionId; if (attached.hostId) hostKey = attached.hostId
+      pushedPrimaryKey = ''; pushedSecKeys.clear()
       workspaceId = attached.workspaceId ?? null; projectDir = attached.projectDir || ''
       primaryRel = normRel(attached.rel || attached.file || ''); activeRel = primaryRel
       lastIsRemote = Boolean(attached.isRemote); projectKey = `${hostKey}:${projectDir}`
       fileSession.setLocation({ sessionId, projectDir, workspaceId, hostId: hostKey, primaryRelPath: primaryRel })
+      fileTabs.setPrimaryRel(primaryRel)
+      fileTabs.setActiveTab(primaryRel)
       imageStore.setSessionId(sessionId); imageStore.setLocation(dirOfRel(primaryRel), baseOfRel(primaryRel))
       imageStore.finishAttach()
 
@@ -729,7 +923,15 @@ export async function boot(): Promise<void> {
           if (treePrefs) fileSidebar.setTreePrefs(treePrefs)
         }),
         refreshProjectFiles()
-          .then(() => fileSession.restoreSecondaryDrafts())
+          .then(() => {
+            const validTabs = Array.isArray(persisted.openTabs)
+              ? persisted.openTabs
+                  .filter((r): r is string => typeof r === 'string' && editableProjectRels.has(normRel(r)))
+                  .slice(0, 20)
+              : []
+            if (validTabs.length > 0) fileTabs.setOpenTabs(validTabs)
+            return fileSession.restoreSecondaryDrafts()
+          })
           .catch((err) => console.warn('Lumen TeX: refreshProjectFiles failed', err)),
         reviewWiring.loadReviewState({ reconcile: true }),
         reviewWiring.refreshCollabStatus()
@@ -769,6 +971,11 @@ export async function boot(): Promise<void> {
       imageStore.beginAttach()
       docSession = await startDocumentSession()
       docSession.onReplace((nextText) => {
+        if (primaryDocSyncTimer !== null) {
+          window.clearTimeout(primaryDocSyncTimer)
+          primaryDocSyncTimer = null
+        }
+        primaryExternalGen += 1
         replaceText(primaryView, nextText); fileSession.setPrimaryState(primaryView.state)
         editorWiring.updateWordStats(); scheduleOverlaySync(20)
       })
@@ -788,6 +995,7 @@ export async function boot(): Promise<void> {
           }
         },
         onFlush: async () => {
+          flushPendingPrimaryChange()
           if (docSession) await docSession.flush().catch(() => undefined)
           if (activeRel && activeRel !== primaryRel) {
             // Never block Orca's short editor.flush timeout on remote SSH secondary-file saves.
@@ -799,8 +1007,27 @@ export async function boot(): Promise<void> {
         onCollabChanged: (st) => reviewCollab.handleCollabChanged(st),
         onAgentEdited: (ev) => reviewCollab.handleAgentEdited(ev),
         onResultsChanged: (ev) => reviewCollab.handleResultsChanged(ev),
+        onVisibilityChange: (visible) => {
+          if (sessionId) {
+            void orca.plugin.request('latex.visibility', { sessionId, visible: visible && layout.isPdfVisible() }).catch(() => undefined)
+          }
+        },
+        onWindowFocusOrVisible: () => {
+          if (!sessionId || cleaned || focusRefreshInFlight) return
+          const now = Date.now()
+          if (now - lastFocusRefreshAt < 1500) return
+          lastFocusRefreshAt = now
+          focusRefreshInFlight = true
+          void Promise.allSettled([
+            refreshProjectFiles(),
+            reviewWiring.refreshCollabStatus(),
+            reconcileCleanSecondaryBuffers()
+          ]).finally(() => {
+            focusRefreshInFlight = false
+          })
+        },
         onLocaleRefreshed: () => {
-          for (const c of [toolbar, fileSidebar, pdfPane, diagnosticsDrawer, reviewWiring, templateExport, editorWiring, shortcutsModal, palette, beamerPresenter]) c?.refreshLocale?.()
+          for (const c of [toolbar, fileTabs, fileSidebar, pdfPane, diagnosticsDrawer, reviewWiring, templateExport, editorWiring, shortcutsModal, palette, beamerPresenter]) c?.refreshLocale?.()
         }
       })
 
@@ -815,9 +1042,10 @@ export async function boot(): Promise<void> {
     if (cleaned) return
     cleaned = true; waitStopped = true
     if (overlayTimer !== null) window.clearTimeout(overlayTimer)
+    flushPendingPrimaryChange()
     disposeKeyboard(); disposeLifecycle?.(); docSession?.dispose()
     for (const d of [fileSession, buildSync, reviewCollab]) d.dispose()
-    for (const c of [layout, templateExport, editorWiring, reviewWiring, pdfPane, toolbar, fileSidebar, diagnosticsDrawer, palette, shortcutsModal, beamerPresenter, focusController, imageStore, pictureStore, primaryView, secondaryView]) c?.destroy()
+    for (const c of [layout, templateExport, editorWiring, reviewWiring, pdfPane, toolbar, fileTabs, fileSidebar, diagnosticsDrawer, palette, shortcutsModal, beamerPresenter, focusController, imageStore, pictureStore, primaryView, secondaryView]) c?.destroy()
     if (sessionId && typeof orca !== 'undefined' && orca.plugin?.request) void orca.plugin.request('latex.detach', { sessionId }).catch(() => undefined)
   }
 

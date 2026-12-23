@@ -150,6 +150,7 @@ export interface BuildSnapshot {
   isRemote: boolean
   hostLabel?: string | null
   upload: UploadState | null
+  draftMode?: boolean
   preservedPdf?: boolean
   result: {
     ok: boolean

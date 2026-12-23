@@ -1,7 +1,7 @@
 import { uiText } from '../i18n/index'
 import type { CollabStatus, CollabTierOverride, GhOutboxEntry, ReviewSharing } from '../protocol'
 import { createIcon } from './icons'
-import { getPortalRoot, positionAnchoredPopup } from './portal'
+import { getPortalRoot, notifyFloatingPopupOpened, positionAnchoredPopup, unregisterFloatingPopup } from './portal'
 
 export interface CollabBadgeOptions {
   onSetOverride: (override: CollabTierOverride) => Promise<void> | void
@@ -128,10 +128,43 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
   let currentStatus: CollabStatus | null = null
   let outboxEntries: GhOutboxEntry[] = []
   let popoverOpen = false
+  let destroyed = false
+  const popupToken = {}
+  const busyKeys = new Set<string>()
+
+  function runGuarded(key: string, btn: HTMLButtonElement, fn: () => Promise<void> | void): void {
+    if (busyKeys.has(key) || btn.disabled) return
+    busyKeys.add(key)
+    btn.disabled = true
+    btn.setAttribute('aria-busy', 'true')
+    void Promise.resolve()
+      .then(() => fn())
+      .catch(() => undefined)
+      .finally(() => {
+        busyKeys.delete(key)
+        if (destroyed) return
+        if (popoverOpen && !popover.contains(btn)) {
+          const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+          const activeKey = activeEl && popover.contains(activeEl) ? activeEl.dataset?.collabActionKey : undefined
+          renderPopover()
+          positionPopover()
+          if (activeKey) {
+            const replacement = Array.from(popover.querySelectorAll<HTMLButtonElement>('button')).find(
+              (b) => b.dataset?.collabActionKey === activeKey
+            )
+            replacement?.focus()
+          }
+        } else {
+          btn.disabled = false
+          btn.removeAttribute('aria-busy')
+        }
+      })
+  }
 
   function closePopover(): void {
     if (!popoverOpen) return
     popoverOpen = false
+    unregisterFloatingPopup(popupToken)
     popover.hidden = true
     pill.setAttribute('aria-expanded', 'false')
     if (popover.parentElement !== root) root.append(popover)
@@ -174,8 +207,9 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       moveBtn.type = 'button'
       moveBtn.className = 'lt-btn lt-btn-sm lt-primary-btn'
       moveBtn.textContent = uiText('collabMoveCredential')
+      moveBtn.disabled = busyKeys.has('moveCred')
       moveBtn.addEventListener('click', () => {
-        void Promise.resolve(options.onMoveEmbeddedCredential?.(embedded.name)).catch(() => undefined)
+        runGuarded('moveCred', moveBtn, () => options.onMoveEmbeddedCredential?.(embedded.name))
       })
       credRow.append(moveBtn)
       popover.append(credRow)
@@ -200,8 +234,9 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       btn.type = 'button'
       btn.className = st.override === ov.id ? 'lt-seg-btn is-active' : 'lt-seg-btn'
       btn.textContent = ov.label
+      btn.disabled = busyKeys.has('override')
       btn.addEventListener('click', () => {
-        void Promise.resolve(options.onSetOverride(ov.id)).catch(() => undefined)
+        runGuarded('override', btn, () => options.onSetOverride(ov.id))
       })
       modeGrid.append(btn)
     }
@@ -267,17 +302,21 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       const fetchBtn = document.createElement('button')
       fetchBtn.type = 'button'
       fetchBtn.className = 'lt-btn lt-btn-sm'
+      fetchBtn.dataset.collabActionKey = 'fetch'
       fetchBtn.append(createIcon('refresh'), document.createTextNode(uiText('collabFetch')))
+      fetchBtn.disabled = busyKeys.has('fetch')
       fetchBtn.addEventListener('click', () => {
-        void Promise.resolve(options.onFetch()).catch(() => undefined)
+        runGuarded('fetch', fetchBtn, () => options.onFetch())
       })
 
       const pullBtn = document.createElement('button')
       pullBtn.type = 'button'
       pullBtn.className = 'lt-btn lt-btn-sm'
+      pullBtn.dataset.collabActionKey = 'pull'
       pullBtn.textContent = uiText('collabPull')
+      pullBtn.disabled = busyKeys.has('pull')
       pullBtn.addEventListener('click', () => {
-        void Promise.resolve(options.onPull('ff-only')).catch(() => undefined)
+        runGuarded('pull', pullBtn, () => options.onPull('ff-only'))
       })
 
       const diverged = Boolean(st.sync && st.sync.ahead > 0 && st.sync.behind > 0)
@@ -285,12 +324,13 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       mergeBtn.type = 'button'
       mergeBtn.className = st.inMerge || diverged ? 'lt-btn lt-btn-sm lt-primary-btn' : 'lt-btn lt-btn-sm'
       mergeBtn.textContent = st.inMerge ? 'Resolve conflicts' : uiText('collabPullMerge')
+      mergeBtn.disabled = busyKeys.has('merge')
       mergeBtn.addEventListener('click', () => {
         closePopover()
         if (options.onOpenMerge) {
-          void Promise.resolve(options.onOpenMerge()).catch(() => undefined)
+          runGuarded('merge', mergeBtn, () => options.onOpenMerge?.())
         } else {
-          void Promise.resolve(options.onPull('merge')).catch(() => undefined)
+          runGuarded('merge', mergeBtn, () => options.onPull('merge'))
         }
       })
 
@@ -298,9 +338,10 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       pushBtn.type = 'button'
       pushBtn.className = st.inMerge || diverged ? 'lt-btn lt-btn-sm' : 'lt-btn lt-btn-sm lt-primary-btn'
       pushBtn.textContent = uiText('collabPush')
+      pushBtn.disabled = busyKeys.has('push')
       pushBtn.addEventListener('click', () => {
         closePopover()
-        void Promise.resolve(options.onRequestPush()).catch(() => undefined)
+        runGuarded('push', pushBtn, () => options.onRequestPush())
       })
 
       syncBtns.append(fetchBtn, pullBtn, mergeBtn, pushBtn)
@@ -347,8 +388,9 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
         syncGhBtn.type = 'button'
         syncGhBtn.className = 'lt-btn lt-btn-sm'
         syncGhBtn.textContent = uiText('ghSyncNow')
+        syncGhBtn.disabled = busyKeys.has('ghSync')
         syncGhBtn.addEventListener('click', () => {
-          void Promise.resolve(options.onSyncGithub?.()).catch(() => undefined)
+          runGuarded('ghSync', syncGhBtn, () => options.onSyncGithub?.())
         })
         ghActions.append(syncGhBtn)
       }
@@ -379,8 +421,9 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
           retryBtn.type = 'button'
           retryBtn.className = 'lt-btn lt-btn-sm'
           retryBtn.textContent = uiText('collabOutboxRetry')
+          retryBtn.disabled = busyKeys.has('outbox:all')
           retryBtn.addEventListener('click', () => {
-            void Promise.resolve(options.onOutboxAction?.('all', 'retry')).catch(() => undefined)
+            runGuarded('outbox:all', retryBtn, () => options.onOutboxAction?.('all', 'retry'))
           })
           summary.append(retryBtn)
         }
@@ -398,8 +441,10 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
             discardBtn.type = 'button'
             discardBtn.className = 'lt-btn lt-btn-sm'
             discardBtn.textContent = uiText('collabOutboxDiscard')
+            const outboxKey = `outbox:${entry.opId}`
+            discardBtn.disabled = busyKeys.has(outboxKey)
             discardBtn.addEventListener('click', () => {
-              void Promise.resolve(options.onOutboxAction?.(entry.opId, 'discard')).catch(() => undefined)
+              runGuarded(outboxKey, discardBtn, () => options.onOutboxAction?.(entry.opId, 'discard'))
             })
             row.append(discardBtn)
           }
@@ -420,15 +465,17 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
     privBtn.type = 'button'
     privBtn.className = st.review.sharing === 'private' ? 'lt-seg-btn is-active' : 'lt-seg-btn'
     privBtn.textContent = uiText('collabSharingPrivate')
+    privBtn.disabled = busyKeys.has('sharing')
     privBtn.addEventListener('click', () => {
-      void Promise.resolve(options.onSetSharing('private')).catch(() => undefined)
+      runGuarded('sharing', privBtn, () => options.onSetSharing('private'))
     })
     const shBtn = document.createElement('button')
     shBtn.type = 'button'
     shBtn.className = st.review.sharing === 'shared' ? 'lt-seg-btn is-active' : 'lt-seg-btn'
     shBtn.textContent = uiText('collabSharingShared')
+    shBtn.disabled = busyKeys.has('sharing')
     shBtn.addEventListener('click', () => {
-      void Promise.resolve(options.onSetSharing('shared')).catch(() => undefined)
+      runGuarded('sharing', shBtn, () => options.onSetSharing('shared'))
     })
     sharingRow.append(privBtn, shBtn)
     revSec.append(sharingRow)
@@ -440,8 +487,9 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       commitBtn.type = 'button'
       commitBtn.className = 'lt-btn lt-btn-sm'
       commitBtn.textContent = uiText('collabCommitReviewNotes', { n: st.review.uncommitted })
+      commitBtn.disabled = busyKeys.has('commitReview')
       commitBtn.addEventListener('click', () => {
-        void Promise.resolve(options.onCommitReview()).catch(() => undefined)
+        runGuarded('commitReview', commitBtn, () => options.onCommitReview())
       })
       revBtns.append(commitBtn)
     }
@@ -450,15 +498,17 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       previewBtn.type = 'button'
       previewBtn.className = 'lt-btn lt-btn-sm'
       previewBtn.textContent = uiText('collabMigratePreview')
+      previewBtn.disabled = busyKeys.has('migrate')
       previewBtn.addEventListener('click', () => {
-        void Promise.resolve(options.onMigrateReview(true)).catch(() => undefined)
+        runGuarded('migrate', previewBtn, () => options.onMigrateReview(true))
       })
       const runMigBtn = document.createElement('button')
       runMigBtn.type = 'button'
       runMigBtn.className = 'lt-btn lt-btn-sm'
       runMigBtn.textContent = uiText('collabMigrateRun')
+      runMigBtn.disabled = busyKeys.has('migrate')
       runMigBtn.addEventListener('click', () => {
-        void Promise.resolve(options.onMigrateReview(false)).catch(() => undefined)
+        runGuarded('migrate', runMigBtn, () => options.onMigrateReview(false))
       })
       revBtns.append(previewBtn, runMigBtn)
     }
@@ -492,24 +542,27 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
   }
 
   pill.addEventListener('click', () => {
-    popoverOpen = !popoverOpen
-    popover.hidden = !popoverOpen
-    pill.setAttribute('aria-expanded', popoverOpen ? 'true' : 'false')
     if (popoverOpen) {
-      renderPopover()
-      positionPopover()
-      if (options.onLoadOutbox && (currentStatus?.provider === 'github' || currentStatus?.provider === 'ghe')) {
-        void options
-          .onLoadOutbox()
-          .then((entries) => {
-            outboxEntries = entries
-            if (popoverOpen) {
-              renderPopover()
-              positionPopover()
-            }
-          })
-          .catch(() => undefined)
-      }
+      closePopover()
+      return
+    }
+    notifyFloatingPopupOpened(popupToken, closePopover)
+    popoverOpen = true
+    popover.hidden = false
+    pill.setAttribute('aria-expanded', 'true')
+    renderPopover()
+    positionPopover()
+    if (options.onLoadOutbox && (currentStatus?.provider === 'github' || currentStatus?.provider === 'ghe')) {
+      void options
+        .onLoadOutbox()
+        .then((entries) => {
+          outboxEntries = entries
+          if (popoverOpen) {
+            renderPopover()
+            positionPopover()
+          }
+        })
+        .catch(() => undefined)
     }
   })
 
@@ -550,6 +603,8 @@ export function createCollabBadge(options: CollabBadgeOptions): CollabBadgeContr
       setStatus(currentStatus)
     },
     destroy() {
+      destroyed = true
+      unregisterFloatingPopup(popupToken)
       document.removeEventListener('mousedown', onDocClick)
       document.removeEventListener('keydown', onDocKeyDown)
       window.removeEventListener('resize', onWindowResize)

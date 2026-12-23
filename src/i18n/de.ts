@@ -783,7 +783,22 @@ export const de: Translation = {
     collabOverleafTokenPlaceholder: 'Overleaf-Git-Token einfügen…',
     collabSaveTokenBtn: 'Token speichern',
     scaffoldKeptExistingNote: '{saved} (vorhanden beibehalten: {files})',
-    scaffoldAllKeptNote: 'Vorhandene Gerüstdateien beibehalten: {files}'
+    scaffoldAllKeptNote: 'Vorhandene Gerüstdateien beibehalten: {files}',
+    backToPrimaryFile: 'Zurück zu {file}',
+    fileTabsLabel: 'Geöffnete Dateien',
+    openFileInTab: 'Datei in Tab öffnen…',
+    closeTab: 'Tab schließen',
+    closeOtherTabs: 'Andere Tabs schließen',
+    unsavedTabPrompt: 'Änderungen in {file} vor dem Schließen speichern?',
+    saveAndClose: 'Speichern & Schließen',
+    discardChanges: 'Verwerfen',
+    noOtherProjectFiles: 'Keine passenden Projektdateien',
+    tabAlreadyOpen: 'Offen',
+    collabPullMergeCta: 'Pull / Zusammenführen…',
+    collabOpenSetupCta: 'Einrichtung öffnen…',
+    draftModeToggle: 'Schneller Entwurfsmodus (Platzhalter-Abbildungen)',
+    draftModeBadge: 'Entwurf',
+    draftModeBadgeTitle: 'Schneller Entwurfsmodus aktiv (Abbildungen als Rahmen; PDF-Upload pausiert). Zum Deaktivieren klicken.'
   },
 
   doc: {

@@ -32,10 +32,13 @@ function prunePreflights(): void {
 
 const MISSING_OVERLEAF_REMOTE_MSG =
   'No Overleaf Git remote configured. Add an Overleaf remote in Collaboration Setup, or switch mode to Auto/Git.'
+const DETACHED_HEAD_MSG = 'Detached HEAD: checkout or create a branch before pulling/pushing'
+const UNBORN_REPO_MSG = 'Repository has no commits yet. Create an initial commit first.'
 
 interface ResolvedSyncTarget {
   remote: string | null
-  localBranch: string
+  localBranch: string | null
+  detachedHead: boolean
   remoteBranch: string
   isOverleaf: boolean
   token?: string
@@ -46,7 +49,8 @@ async function resolveTargetRemoteAndToken(
   orca: OrcaWorkerApi,
   status: CollabStatus
 ): Promise<ResolvedSyncTarget> {
-  const localBranch = status.branch || 'master'
+  const localBranch = status.branch ?? null
+  const detachedHead = localBranch === null
 
   if (status.effective === 'overleaf') {
     const remote = status.overleaf?.remoteName || status.remotes.find((r) => r.kind === 'overleaf')?.name || null
@@ -54,6 +58,7 @@ async function resolveTargetRemoteAndToken(
       return {
         remote: null,
         localBranch,
+        detachedHead,
         remoteBranch: 'master',
         isOverleaf: true,
         missingOverleafRemote: true
@@ -61,7 +66,7 @@ async function resolveTargetRemoteAndToken(
     }
     const remoteBranch = status.sync?.remote === remote ? status.sync.remoteBranch : 'master'
     const token = (await readSecretSafe(orca, SECRET_GIT_TOKEN)) ?? undefined
-    return { remote, localBranch, remoteBranch, isOverleaf: true, token }
+    return { remote, localBranch, detachedHead, remoteBranch, isOverleaf: true, token }
   }
 
   const remote =
@@ -72,9 +77,10 @@ async function resolveTargetRemoteAndToken(
     'origin'
   const remoteInfo = status.remotes.find((r) => r.name === remote)
   const isOverleaf = remoteInfo?.kind === 'overleaf'
-  const remoteBranch = status.sync?.remote === remote ? status.sync.remoteBranch : isOverleaf ? 'master' : localBranch
+  const remoteBranch =
+    status.sync?.remote === remote ? status.sync.remoteBranch : isOverleaf ? 'master' : localBranch || 'main'
   const token = isOverleaf ? (await readSecretSafe(orca, SECRET_GIT_TOKEN)) ?? undefined : undefined
-  return { remote, localBranch, remoteBranch, isOverleaf, token }
+  return { remote, localBranch, detachedHead, remoteBranch, isOverleaf, token }
 }
 
 export async function collabFetch({
@@ -104,7 +110,7 @@ export async function collabFetch({
   const res = await backend.gitSync({
     action: 'fetch',
     remote,
-    branch: localBranch,
+    branch: localBranch || remoteBranch,
     targetBranch: remoteBranch,
     ...(overleafExclude.length > 0 ? { overleafExclude } : {}),
     ...(token ? { credential: { kind: 'askpass-token', token } } : {})
@@ -152,7 +158,7 @@ export async function collabMergePreview({
     return {
       remote: 'overleaf',
       remoteBranch: 'master',
-      localBranch,
+      localBranch: localBranch ?? '(detached HEAD)',
       isOverleaf: true,
       ahead: 0,
       behind: 0,
@@ -173,7 +179,7 @@ export async function collabMergePreview({
       .gitSync({
         action: 'counts',
         remote,
-        branch: localBranch,
+        branch: localBranch || remoteBranch,
         targetBranch: remoteBranch,
         ...(overleafExclude.length > 0 ? { overleafExclude } : {})
       })
@@ -192,7 +198,7 @@ export async function collabMergePreview({
   return {
     remote,
     remoteBranch,
-    localBranch,
+    localBranch: localBranch ?? '(detached HEAD)',
     isOverleaf,
     ahead: counts.ahead ?? status.sync?.ahead ?? 0,
     behind: counts.behind ?? status.sync?.behind ?? 0,
@@ -231,11 +237,17 @@ export async function collabPull({
 }> {
   const status = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true, emit: false })
   const backend = createCollabBackend(projectDir, transport, workspace)
-  const { remote, localBranch, remoteBranch, isOverleaf, token, missingOverleafRemote } =
+  const { remote, localBranch, detachedHead, remoteBranch, isOverleaf, token, missingOverleafRemote } =
     await resolveTargetRemoteAndToken(orca, status)
 
   if (missingOverleafRemote || !remote) {
     return { ok: false, message: MISSING_OVERLEAF_REMOTE_MSG, status }
+  }
+  if (!status.head) {
+    return { ok: false, message: UNBORN_REPO_MSG, status }
+  }
+  if (detachedHead || !localBranch) {
+    return { ok: false, message: DETACHED_HEAD_MSG, status }
   }
   if (isOverleaf && !token) {
     return { ok: false, message: 'Overleaf Git token required.', status }
@@ -429,7 +441,7 @@ export async function collabPushPreflight({
   prunePreflights()
   const status = await detectCollabStatus({ orca, projectDir, transport, workspace, refresh: true, emit: false })
   const backend = createCollabBackend(projectDir, transport, workspace)
-  const { remote, localBranch, remoteBranch, isOverleaf, missingOverleafRemote } =
+  const { remote, localBranch, detachedHead, remoteBranch, isOverleaf, missingOverleafRemote } =
     await resolveTargetRemoteAndToken(orca, status)
 
   if (missingOverleafRemote || !remote) {
@@ -444,6 +456,26 @@ export async function collabPushPreflight({
       reasons: [],
       affectedExternalThreads: [],
       blocked: MISSING_OVERLEAF_REMOTE_MSG
+    }
+  }
+
+  const targetKind =
+    status.remotes.find((r) => r.name === remote)?.kind ?? (isOverleaf ? 'overleaf' : 'generic-network')
+
+  if (!status.head || detachedHead || !localBranch) {
+    const uncommitted = backend.gitWorkingChanges ? await backend.gitWorkingChanges().catch(() => []) : []
+    return {
+      preflightId: randomUUID(),
+      expiresAt: Date.now() + PREFLIGHT_TTL_MS,
+      target: { remote, branch: remoteBranch, kind: targetKind },
+      commits: 0,
+      behind: 0,
+      files: [],
+      risk: 'none',
+      reasons: [],
+      affectedExternalThreads: [],
+      uncommitted,
+      blocked: !status.head ? UNBORN_REPO_MSG : DETACHED_HEAD_MSG
     }
   }
 
@@ -529,6 +561,14 @@ export async function collabPushPreflight({
     reasons.push(reason)
   }
 
+  const nonBinaryRels = diffStat.numstat
+    .filter((item) => !overleafExcludedSet.has(item.rel) && !item.binary)
+    .map((item) => item.rel)
+  const batchedLineCounts =
+    nonBinaryRels.length > 0 && backend.gitCountLinesBatch
+      ? await backend.gitCountLinesBatch({ rev: remoteRef, rels: nonBinaryRels }).catch(() => null)
+      : null
+
   for (const item of diffStat.numstat) {
     if (overleafExcludedSet.has(item.rel)) continue
     const fileDiff = hunksByFile.get(item.rel)
@@ -536,9 +576,13 @@ export async function collabPushPreflight({
     const eolChurn = eolRatio >= 0.3 && (item.added + item.deleted) > 0
     let remoteLineCount = item.deleted
     if (!item.binary) {
-      const remoteShown = await backend.gitShowFile({ rev: remoteRef, rel: item.rel }).catch(() => null)
-      if (remoteShown?.found) {
-        remoteLineCount = Math.max(1, remoteShown.text.split(/\r?\n/).length)
+      if (batchedLineCounts && typeof batchedLineCounts[item.rel] === 'number') {
+        remoteLineCount = Math.max(1, batchedLineCounts[item.rel])
+      } else if (!batchedLineCounts) {
+        const remoteShown = await backend.gitShowFile({ rev: remoteRef, rel: item.rel }).catch(() => null)
+        if (remoteShown?.found) {
+          remoteLineCount = Math.max(1, remoteShown.text.split(/\r?\n/).length)
+        }
       }
     }
     const rewriteRatio = remoteLineCount > 0 ? item.deleted / remoteLineCount : 0
@@ -575,8 +619,6 @@ export async function collabPushPreflight({
   }
 
   const preflightId = randomUUID()
-  const targetKind =
-    status.remotes.find((r) => r.name === remote)?.kind ?? (isOverleaf ? 'overleaf' : 'generic-network')
 
   const preflight: PushPreflight = {
     preflightId,
@@ -638,6 +680,20 @@ export async function collabPush({
     throw Object.assign(new Error('conflict: HEAD changed since preflight; run preflight again'), {
       code: 'conflict'
     })
+  }
+  if (!currentStatus.head) {
+    return {
+      ok: false,
+      message: UNBORN_REPO_MSG,
+      status: currentStatus
+    }
+  }
+  if (currentStatus.branch === null || !stored.localBranch) {
+    return {
+      ok: false,
+      message: DETACHED_HEAD_MSG,
+      status: currentStatus
+    }
   }
   if (stored.preflight.blocked || stored.preflight.behind > 0) {
     return {

@@ -783,7 +783,22 @@ export const es: Translation = {
     collabOverleafTokenPlaceholder: 'Pega el token Git de Overleaf…',
     collabSaveTokenBtn: 'Guardar token',
     scaffoldKeptExistingNote: '{saved} (existentes conservados: {files})',
-    scaffoldAllKeptNote: 'Archivos de plantilla existentes conservados: {files}'
+    scaffoldAllKeptNote: 'Archivos de plantilla existentes conservados: {files}',
+    backToPrimaryFile: 'Volver a {file}',
+    fileTabsLabel: 'Archivos abiertos',
+    openFileInTab: 'Abrir archivo en pestaña…',
+    closeTab: 'Cerrar pestaña',
+    closeOtherTabs: 'Cerrar otras pestañas',
+    unsavedTabPrompt: '¿Guardar los cambios en {file} antes de cerrar?',
+    saveAndClose: 'Guardar y cerrar',
+    discardChanges: 'Descartar',
+    noOtherProjectFiles: 'No hay archivos coincidentes',
+    tabAlreadyOpen: 'Abierto',
+    collabPullMergeCta: 'Pull / Fusionar…',
+    collabOpenSetupCta: 'Abrir configuración…',
+    draftModeToggle: 'Modo borrador rápido (figuras como marcadores)',
+    draftModeBadge: 'Borrador',
+    draftModeBadgeTitle: 'Modo borrador rápido activo (figuras como recuadros; subida de PDF en pausa). Haz clic para desactivar.'
   },
 
   doc: {

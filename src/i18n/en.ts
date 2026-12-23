@@ -798,7 +798,22 @@ export const en = {
     collabInitAndConnectBtn: 'Initialize Git & Connect Overleaf',
     collabOverleafTokenLabel: 'Overleaf Git Authentication Token (stored in Orca secrets)',
     collabOverleafTokenPlaceholder: 'Paste Overleaf Git token…',
-    collabSaveTokenBtn: 'Save Token'
+    collabSaveTokenBtn: 'Save Token',
+    backToPrimaryFile: 'Back to {file}',
+    fileTabsLabel: 'Open files',
+    openFileInTab: 'Open file in tab…',
+    closeTab: 'Close tab',
+    closeOtherTabs: 'Close other tabs',
+    unsavedTabPrompt: 'Save changes to {file} before closing?',
+    saveAndClose: 'Save & Close',
+    discardChanges: 'Discard',
+    noOtherProjectFiles: 'No matching project files',
+    tabAlreadyOpen: 'Open',
+    collabPullMergeCta: 'Pull / Merge…',
+    collabOpenSetupCta: 'Open Setup…',
+    draftModeToggle: 'Fast Draft Mode (placeholder figures)',
+    draftModeBadge: 'Draft',
+    draftModeBadgeTitle: 'Fast Draft Mode active (figures rendered as bounding boxes; PDF upload paused). Click to disable.'
   },
 
   /** What LaTeX prints for its constructs, in the document's language (babel's `\figurename`…). */

@@ -783,7 +783,22 @@ export const zhHant: Translation = {
     collabOverleafTokenPlaceholder: '貼上 Overleaf Git 權杖…',
     collabSaveTokenBtn: '儲存權杖',
     scaffoldKeptExistingNote: '{saved}（保留現有檔案：{files}）',
-    scaffoldAllKeptNote: '已保留現有範本檔案：{files}'
+    scaffoldAllKeptNote: '已保留現有範本檔案：{files}',
+    backToPrimaryFile: '返回 {file}',
+    fileTabsLabel: '已開啟的檔案',
+    openFileInTab: '在分頁中開啟檔案…',
+    closeTab: '關閉分頁',
+    closeOtherTabs: '關閉其他分頁',
+    unsavedTabPrompt: '關閉前是否儲存對 {file} 的變更？',
+    saveAndClose: '儲存並關閉',
+    discardChanges: '放棄',
+    noOtherProjectFiles: '沒有相符的專案檔案',
+    tabAlreadyOpen: '已開啟',
+    collabPullMergeCta: '拉取 / 合併…',
+    collabOpenSetupCta: '開啟設定…',
+    draftModeToggle: '快速草稿模式（圖片佔位框）',
+    draftModeBadge: '草稿',
+    draftModeBadgeTitle: '快速草稿模式已啟用（圖片僅算繪為佔位框，暫停上傳 PDF）。按一下即可關閉。'
   },
 
   doc: {

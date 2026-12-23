@@ -1748,3 +1748,118 @@ test('Cycle 4: collab.addRemote initializes git repository when initGit=true (lo
     await sshWorker.deactivate()
   }
 })
+
+test('R1 UX-5 & ADD-6: detached HEAD fails closed without master fallback; unborn repo blocks preflight/pull cleanly; gitCountLinesBatch matches gitShowFile', async () => {
+  // 1. Unborn repo (0 commits)
+  const unbornBare = path.join(tmp, 'unborn-bare.git')
+  const unbornRepo = path.join(tmp, 'unborn-repo')
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', unbornBare], { stdio: 'ignore' })
+  execFileSync('git', ['init', '-b', 'main', unbornRepo], { stdio: 'ignore' })
+  execFileSync('git', ['-C', unbornRepo, 'config', 'user.email', 'u@example.com'])
+  execFileSync('git', ['-C', unbornRepo, 'config', 'user.name', 'Unborn'])
+  execFileSync('git', ['-C', unbornRepo, 'remote', 'add', 'origin', unbornBare])
+  await fs.writeFile(path.join(unbornRepo, 'main.tex'), '\\documentclass{article}\\begin{document}Draft\\end{document}\n')
+
+  const host = mockHost({ capabilities: ['storage:own', 'settings:own', 'secrets:own'] })
+  const workerUnborn = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        registerCollabHandlers(orca, {
+          resolveTarget: async () => ({
+            projectDir: unbornRepo,
+            rootDir: unbornRepo,
+            workspace: null,
+            transport: new LocalTransport()
+          })
+        })
+      }
+    },
+    { host }
+  )
+  try {
+    const pfUnborn = (await workerUnborn.request('collab.pushPreflight', {})) as PushPreflight
+    assert.match(pfUnborn.blocked ?? '', /no commits yet/i)
+    assert.ok((pfUnborn.uncommitted ?? []).some((u) => u.rel === 'main.tex'))
+
+    const pullUnborn = (await workerUnborn.request('collab.pull', { mode: 'ff-only' })) as { ok: boolean; message?: string }
+    assert.equal(pullUnborn.ok, false)
+    assert.match(pullUnborn.message ?? '', /no commits yet/i)
+  } finally {
+    await workerUnborn.deactivate()
+  }
+
+  // 2. Detached HEAD (commits exist, branch === null) + batched line counting
+  const bare = path.join(tmp, 'det-bare.git')
+  const seed = path.join(tmp, 'det-seed')
+  const client = path.join(tmp, 'det-client')
+  execFileSync('git', ['init', '--bare', '--initial-branch=main', bare], { stdio: 'ignore' })
+  execFileSync('git', ['clone', bare, seed], { stdio: 'ignore' })
+  execFileSync('git', ['-C', seed, 'config', 'user.email', 's@example.com'])
+  execFileSync('git', ['-C', seed, 'config', 'user.name', 'Seed'])
+  execFileSync('git', ['-C', seed, 'checkout', '-B', 'main'], { stdio: 'ignore' })
+  await fs.writeFile(path.join(seed, 'main.tex'), 'Line 1\nLine 2\nLine 3\n')
+  await fs.writeFile(path.join(seed, 'notes.tex'), 'A\nB\nC\nD\nE\n')
+  execFileSync('git', ['-C', seed, 'add', '.'])
+  execFileSync('git', ['-C', seed, 'commit', '-m', 'init'])
+  execFileSync('git', ['-C', seed, 'push', '-u', 'origin', 'main'])
+
+  execFileSync('git', ['clone', bare, client], { stdio: 'ignore' })
+  execFileSync('git', ['-C', client, 'config', 'user.email', 'c@example.com'])
+  execFileSync('git', ['-C', client, 'config', 'user.name', 'Client'])
+
+  // Advance remote
+  await fs.writeFile(path.join(seed, 'main.tex'), 'Line 1\nRemote 2\nLine 3\n')
+  execFileSync('git', ['-C', seed, 'commit', '-am', 'remote update'])
+  execFileSync('git', ['-C', seed, 'push', 'origin', 'main'])
+
+  // Local commit on main, then detach HEAD
+  await fs.writeFile(path.join(client, 'main.tex'), 'Line 1\nLocal 2\nLine 3\nLine 4\n')
+  await fs.writeFile(path.join(client, 'notes.tex'), 'A\nB2\nC\nD\nE\n')
+  execFileSync('git', ['-C', client, 'commit', '-am', 'local update'])
+  execFileSync('git', ['-C', client, 'checkout', '--detach', 'HEAD'], { stdio: 'ignore' })
+
+  const host2 = mockHost({ capabilities: ['storage:own', 'settings:own', 'secrets:own'] })
+  const workerDet = await mountWorker(
+    {
+      default(orca: OrcaWorkerApi) {
+        registerCollabHandlers(orca, {
+          resolveTarget: async () => ({
+            projectDir: client,
+            rootDir: client,
+            workspace: null,
+            transport: new LocalTransport()
+          })
+        })
+      }
+    },
+    { host: host2 }
+  )
+  try {
+    // Fetch and MergePreview MUST still work on detached HEAD
+    const fetched = (await workerDet.request('collab.fetch', {})) as CollabStatus
+    assert.equal(fetched.branch, null)
+
+    const preview = (await workerDet.request('collab.mergePreview', {})) as MergePreview
+    assert.equal(preview.remote, 'origin')
+
+    // Pull MUST fail closed with detached HEAD error (never falling back to master)
+    const pullDet = (await workerDet.request('collab.pull', { mode: 'ff-only' })) as { ok: boolean; message?: string }
+    assert.equal(pullDet.ok, false)
+    assert.match(pullDet.message ?? '', /Detached HEAD/i)
+    assert.ok(!(pullDet.message ?? '').includes("couldn't find remote ref master"))
+
+    // PushPreflight MUST block with detached HEAD error
+    const pfDet = (await workerDet.request('collab.pushPreflight', {})) as PushPreflight
+    assert.match(pfDet.blocked ?? '', /Detached HEAD/i)
+
+    // Re-attach to main -> pushPreflight exercises batched gitCountLinesBatch cleanly
+    execFileSync('git', ['-C', client, 'checkout', 'main'], { stdio: 'ignore' })
+    const pfMain = (await workerDet.request('collab.pushPreflight', {})) as PushPreflight
+    const mainEntry = pfMain.files.find((f) => f.rel === 'main.tex')
+    const notesEntry = pfMain.files.find((f) => f.rel === 'notes.tex')
+    assert.ok(mainEntry && mainEntry.rewriteRatio > 0)
+    assert.ok(notesEntry && notesEntry.rewriteRatio > 0)
+  } finally {
+    await workerDet.deactivate()
+  }
+})

@@ -157,6 +157,7 @@ export interface CollabBackend {
   gitUntrackPaths?(params: { paths: string[] }): Promise<{ ok: boolean; stderr?: string }>
   gitDiffStat(params: { base: string; target: string; unified0?: boolean; file?: string }): Promise<GitDiffStatResult>
   gitShowFile(params: { rev: string; rel: string; maxBytes?: number }): Promise<{ found: boolean; text: string; sha256: string }>
+  gitCountLinesBatch?(params: { rev: string; rels: string[]; maxBytes?: number }): Promise<Record<string, number>>
   gitFetchCommit(params: { remote: string; oid: string }): Promise<{ ok: boolean; stderr?: string }>
   gitInfoExclude(action: 'add' | 'remove'): Promise<{ ok: boolean; path?: string }>
   gitCommitPaths(message: string): Promise<{ ok: boolean; commit?: string; stderr?: string }>
@@ -800,6 +801,80 @@ export async function withLocalReviewWriteLock<T>(realRoot: string, fn: () => Pr
   }
 }
 
+function fieldAfterNSpaces(line: string, n: number): string {
+  let pos = 0
+  for (let count = 0; count < n; count += 1) {
+    const idx = line.indexOf(' ', pos)
+    if (idx === -1) return ''
+    pos = idx + 1
+  }
+  return line.slice(pos)
+}
+
+function parsePorcelainV2BranchZ(buf: Buffer): {
+  head: string | null
+  branch: string | null
+  ab: { ahead: number; behind: number } | null
+  uncommittedCount: number
+  reviewUncommitted: number
+} {
+  const tokens = buf.toString('utf8').split('\0')
+  let head: string | null = null
+  let branch: string | null = null
+  let ab: { ahead: number; behind: number } | null = null
+  let uncommittedCount = 0
+  let reviewUncommitted = 0
+
+  let i = 0
+  while (i < tokens.length) {
+    const tok = tokens[i]
+    i += 1
+    if (!tok) continue
+    if (tok.startsWith('# ')) {
+      if (tok.startsWith('# branch.oid ')) {
+        const oid = tok.slice('# branch.oid '.length).trim()
+        head = oid && oid !== '(initial)' ? oid : null
+      } else if (tok.startsWith('# branch.head ')) {
+        const br = tok.slice('# branch.head '.length).trim()
+        branch = br && br !== '(detached)' ? br : null
+      } else if (tok.startsWith('# branch.ab ')) {
+        const m = /^\+(\d+)\s+-(\d+)$/.exec(tok.slice('# branch.ab '.length).trim())
+        if (m) {
+          ab = { ahead: Number.parseInt(m[1], 10) || 0, behind: Number.parseInt(m[2], 10) || 0 }
+        }
+      }
+      continue
+    }
+
+    let rel = ''
+    if (tok.startsWith('1 ')) {
+      rel = fieldAfterNSpaces(tok, 8)
+    } else if (tok.startsWith('2 ')) {
+      rel = fieldAfterNSpaces(tok, 9)
+      i += 1
+    } else if (tok.startsWith('u ')) {
+      rel = fieldAfterNSpaces(tok, 10)
+    } else if (tok.startsWith('? ')) {
+      rel = tok.slice(2)
+    } else {
+      continue
+    }
+
+    if (!rel) continue
+    uncommittedCount += 1
+    if (
+      rel === '.lumen-review.json' ||
+      rel === '.lumen-review' ||
+      rel === '.lumen-review/' ||
+      rel.startsWith('.lumen-review/')
+    ) {
+      reviewUncommitted += 1
+    }
+  }
+
+  return { head, branch, ab, uncommittedCount, reviewUncommitted }
+}
+
 export class LocalCollabBackend implements CollabBackend {
   readonly kind = 'local' as const
   readonly projectDir: string
@@ -812,7 +887,17 @@ export class LocalCollabBackend implements CollabBackend {
     const realRoot = await fs.realpath(this.projectDir).catch(() => this.projectDir)
     const gitBin = await getLocalGitBin()
 
-    const [overleafSyncFile, revLegacy, revV2, rpRes, brRes, cfgRes, statusRes, userNameRes] = await Promise.all([
+    const [
+      overleafSyncFile,
+      revLegacy,
+      revV2,
+      rpRes,
+      statusV2Res,
+      cfgRes,
+      remoteRefsRes,
+      lsRes,
+      ignRes
+    ] = await Promise.all([
       fs
         .readFile(path.join(realRoot, '.overleaf-sync'), 'utf8')
         .then((s) => s.slice(0, 64 * 1024))
@@ -825,51 +910,34 @@ export class LocalCollabBackend implements CollabBackend {
         .stat(path.join(realRoot, '.lumen-review', 'manifest.json'))
         .then((s) => s.isFile())
         .catch(() => false),
-      runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--show-toplevel', '--git-dir', 'HEAD'], {
+      runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--show-toplevel', '--git-dir'], {
         cwd: realRoot,
         timeoutMs: 6000
       }),
-      runArgv(gitBin, ['-C', realRoot, 'symbolic-ref', '-q', '--short', 'HEAD'], {
+      runArgv(gitBin, ['-C', realRoot, 'status', '--porcelain=v2', '--branch', '-z'], {
         cwd: realRoot,
         timeoutMs: 6000
       }),
       runArgv(
         gitBin,
-        ['-C', realRoot, 'config', '--get-regexp', '^(remote\\..*\\.(url|pushurl)|branch\\..*\\.(remote|merge))$'],
+        ['-C', realRoot, 'config', '--get-regexp', '^(remote\\..*\\.(url|pushurl)|branch\\..*\\.(remote|merge)|user\\.name)$'],
         { cwd: realRoot, timeoutMs: 6000 }
       ),
-      runArgv(gitBin, ['-C', realRoot, 'status', '--porcelain=v1', '--', '.lumen-review', '.lumen-review.json'], {
+      runArgv(gitBin, ['-C', realRoot, 'for-each-ref', '--format=%(refname)%09%(symref)', 'refs/remotes'], {
         cwd: realRoot,
-        timeoutMs: 6000
+        timeoutMs: 5000
       }),
-      runArgv(gitBin, ['-C', realRoot, 'config', '--get', 'user.name'], { cwd: realRoot, timeoutMs: 4000 })
-    ])
-
-    let topLevel: string | null = null
-    let gitDirRaw = '.git'
-    let head: string | null = null
-    let isGitRepo = false
-
-    if (rpRes.code === 0) {
-      isGitRepo = true
-      const lines = rpRes.stdout.toString('utf8').split(/\r?\n/)
-      topLevel = lines[0]?.trim() || realRoot
-      gitDirRaw = lines[1]?.trim() || '.git'
-      head = lines[2]?.trim() || null
-    } else {
-      const unborn = await runArgv(gitBin, ['-C', realRoot, 'rev-parse', '--show-toplevel', '--git-dir'], {
+      runArgv(gitBin, ['-C', realRoot, 'ls-files', '--', '.lumen-review', '.lumen-review.json'], {
+        cwd: realRoot,
+        timeoutMs: 5000
+      }),
+      runArgv(gitBin, ['-C', realRoot, 'check-ignore', '-q', '.lumen-review/manifest.json'], {
         cwd: realRoot,
         timeoutMs: 5000
       })
-      if (unborn.code === 0) {
-        isGitRepo = true
-        const lines = unborn.stdout.toString('utf8').split(/\r?\n/)
-        topLevel = lines[0]?.trim() || realRoot
-        gitDirRaw = lines[1]?.trim() || '.git'
-      }
-    }
+    ])
 
-    if (!isGitRepo) {
+    if (rpRes.code !== 0) {
       return {
         isGitRepo: false,
         topLevel: null,
@@ -889,23 +957,38 @@ export class LocalCollabBackend implements CollabBackend {
       }
     }
 
-    const realTop = await fs.realpath(topLevel!).catch(() => topLevel!)
+    const rpLines = rpRes.stdout.toString('utf8').split(/\r?\n/)
+    const topLevel = rpLines[0]?.trim() || realRoot
+    const gitDirRaw = rpLines[1]?.trim() || '.git'
+
+    const parsedV2 =
+      statusV2Res.code === 0
+        ? parsePorcelainV2BranchZ(statusV2Res.stdout)
+        : { head: null, branch: null, ab: null, uncommittedCount: 0, reviewUncommitted: 0 }
+    const head = parsedV2.head
+    const branch = parsedV2.branch
+
+    const realTop = await fs.realpath(topLevel).catch(() => topLevel)
     const relToTop = path.relative(realTop, realRoot).split(path.sep).join('/')
     const projectRelToTop = relToTop === '.' ? '' : relToTop
     const gitDir = path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(realRoot, gitDirRaw)
 
-    const branch = brRes.code === 0 ? brRes.stdout.toString('utf8').trim() || null : null
     const remotesMap = new Map<
       string,
       { name: string; fetchUrl: string; pushUrl: string | null; hadEmbeddedCredential?: boolean }
     >()
     const branchCfg = new Map<string, { remote?: string; merge?: string }>()
+    let gitUserName: string | null = null
 
     for (const line of cfgRes.stdout.toString('utf8').split(/\r?\n/)) {
       const idx = line.search(/\s/)
       if (idx === -1) continue
       const k = line.slice(0, idx)
       const v = line.slice(idx).trim()
+      if (k === 'user.name') {
+        gitUserName = v || null
+        continue
+      }
       const rm = /^remote\.([^.]+)\.(url|pushurl)$/.exec(k)
       if (rm) {
         const [, rname, rfield] = rm
@@ -954,11 +1037,6 @@ export class LocalCollabBackend implements CollabBackend {
       gitConfigMtimeMs,
       mergeHeadExists,
       cherryPickHeadExists,
-      allStatusRes,
-      trackingCounts,
-      remoteRefsRes,
-      lsRes,
-      ignRes,
       aliasEntries
     ] = await Promise.all([
       fs
@@ -977,43 +1055,12 @@ export class LocalCollabBackend implements CollabBackend {
         .stat(path.join(gitDir, 'CHERRY_PICK_HEAD'))
         .then(() => true)
         .catch(() => false),
-      runArgv(gitBin, ['-C', realRoot, 'status', '--porcelain=v1', '-z'], {
-        cwd: realRoot,
-        timeoutMs: 5000
-      }),
-        head && upstream
-          ? runArgv(gitBin, ['-C', realRoot, 'rev-list', '--left-right', '--count', 'HEAD...@{u}'], {
-              cwd: realRoot,
-              timeoutMs: 5000
-            }).then((res) => {
-              if (res.code !== 0) return null
-              const parts = res.stdout.toString('utf8').trim().split(/\s+/)
-              if (parts.length < 2) return null
-              return {
-                ahead: Number.parseInt(parts[0], 10) || 0,
-                behind: Number.parseInt(parts[1], 10) || 0
-              }
-            })
-          : Promise.resolve(null),
-        remotes.length > 0
-          ? runArgv(gitBin, ['-C', realRoot, 'for-each-ref', '--format=%(refname)%09%(symref)', 'refs/remotes'], {
-              cwd: realRoot,
-              timeoutMs: 5000
-            })
-          : Promise.resolve({ code: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }),
-        runArgv(gitBin, ['-C', realRoot, 'ls-files', '--', '.lumen-review', '.lumen-review.json'], {
-          cwd: realRoot,
-          timeoutMs: 5000
-        }),
-        runArgv(gitBin, ['-C', realRoot, 'check-ignore', '-q', '.lumen-review/manifest.json'], {
-          cwd: realRoot,
-          timeoutMs: 5000
-        }),
-        Promise.all(
-          [...aliasCandidates].map(async (alias) => [alias, await resolveSshAlias(alias)] as const)
-        )
-      ])
+      aliasCandidates.size > 0
+        ? Promise.all([...aliasCandidates].map(async (alias) => [alias, await resolveSshAlias(alias)] as const))
+        : Promise.resolve([] as Array<readonly [string, string | null]>)
+    ])
 
+    const trackingCounts = head && upstream ? parsedV2.ab : null
     const remoteBranches =
       remoteRefsRes.code === 0
         ? parseRemoteDefaultBranches(
@@ -1030,16 +1077,9 @@ export class LocalCollabBackend implements CollabBackend {
 
     const tracked = lsRes.code === 0 && lsRes.stdout.toString('utf8').trim().length > 0
     const ignored = ignRes.code === 0
-    const uncommitted =
-      statusRes.code === 0
-        ? statusRes.stdout
-            .toString('utf8')
-            .split(/\r?\n/)
-            .filter((ln) => ln.trim().length > 0).length
-        : 0
-
+    const uncommitted = parsedV2.reviewUncommitted
     const inMerge = mergeHeadExists || cherryPickHeadExists
-    const uncommittedCount = allStatusRes.code === 0 ? parsePorcelainStatusZ(allStatusRes.stdout).length : 0
+    const uncommittedCount = parsedV2.uncommittedCount
 
     return {
       isGitRepo: true,
@@ -1055,7 +1095,7 @@ export class LocalCollabBackend implements CollabBackend {
       overleafSyncFile,
       review: { legacy: revLegacy, v2: revV2, tracked, ignored, uncommitted },
       ghPath: null,
-      gitUserName: userNameRes.code === 0 ? userNameRes.stdout.toString('utf8').trim() || null : null,
+      gitUserName,
       sshAliases,
       remoteBranches,
       ...(inMerge ? { inMerge: true } : {}),
@@ -1893,6 +1933,103 @@ export class LocalCollabBackend implements CollabBackend {
     }
   }
 
+  async gitCountLinesBatch({
+    rev,
+    rels,
+    maxBytes = 4 * 1024 * 1024
+  }: {
+    rev: string
+    rels: string[]
+    maxBytes?: number
+  }): Promise<Record<string, number>> {
+    if (rels.length === 0) return {}
+    const realRoot = await fs.realpath(this.projectDir)
+    const gitBin = await getLocalGitBin()
+    const safeRev = SAFE_OID_RE.test(rev) ? rev : validateGitRev(rev, 'rev')
+    const validated: Array<{ orig: string; query: string }> = []
+    for (const rel of rels) {
+      const segs = relativeSegments(rel)
+      if (!segs || segs.length === 0) continue
+      validated.push({ orig: rel, query: `${safeRev}:${segs.join('/')}` })
+    }
+    if (validated.length === 0) return {}
+
+    const maxOut = Math.min(64 * 1024 * 1024, Math.max(1024 * 1024, validated.length * (maxBytes + 128)))
+    const stdout = await new Promise<Buffer>((resolve, reject) => {
+      const child = spawn(gitBin, ['-C', realRoot, 'cat-file', '--batch'], {
+        cwd: realRoot,
+        shell: false,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe']
+      })
+      const chunks: Buffer[] = []
+      let total = 0
+      let overflowed = false
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+        reject(new Error('git cat-file --batch timed out'))
+      }, 20_000)
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        total += buf.length
+        if (total > maxOut) {
+          overflowed = true
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // ignore
+          }
+          return
+        }
+        chunks.push(buf)
+      })
+      child.on('error', (err) => {
+        clearTimeout(timer)
+        reject(err)
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (overflowed || code !== 0) {
+          reject(new Error(`git cat-file --batch failed (${code})`))
+          return
+        }
+        resolve(Buffer.concat(chunks, total))
+      })
+      child.stdin?.on('error', () => {})
+      child.stdin?.end(`${validated.map((v) => v.query).join('\n')}\n`)
+    })
+
+    const counts: Record<string, number> = {}
+    let pos = 0
+    for (const item of validated) {
+      if (pos >= stdout.length) break
+      const nl = stdout.indexOf(0x0a, pos)
+      if (nl === -1) break
+      const header = stdout.subarray(pos, nl).toString('utf8')
+      pos = nl + 1
+      if (header.endsWith(' missing') || header.endsWith(' ambiguous')) {
+        continue
+      }
+      const sp1 = header.indexOf(' ')
+      const sp2 = sp1 >= 0 ? header.indexOf(' ', sp1 + 1) : -1
+      if (sp1 === -1 || sp2 === -1) break
+      const objType = header.slice(sp1 + 1, sp2)
+      const size = Number.parseInt(header.slice(sp2 + 1), 10)
+      if (!Number.isFinite(size) || size < 0 || pos + size > stdout.length) break
+      const content = stdout.subarray(pos, pos + size)
+      pos += size
+      if (pos < stdout.length && stdout[pos] === 0x0a) pos += 1
+      if (objType === 'blob' && size <= maxBytes && !content.includes(0)) {
+        counts[item.orig] = Math.max(1, content.toString('utf8').split(/\r?\n/).length)
+      }
+    }
+    return counts
+  }
+
   async gitFetchCommit({ remote, oid }: { remote: string; oid: string }): Promise<{ ok: boolean; stderr?: string }> {
     const realRoot = await fs.realpath(this.projectDir)
     const gitBin = await getLocalGitBin()
@@ -2341,6 +2478,12 @@ export class SshCollabBackend implements CollabBackend {
 
   async gitShowFile(params: { rev: string; rel: string; maxBytes?: number }): Promise<{ found: boolean; text: string; sha256: string }> {
     return this.exec<{ found: boolean; text: string; sha256: string }>('git_show_file', params)
+  }
+
+  async gitCountLinesBatch(params: { rev: string; rels: string[]; maxBytes?: number }): Promise<Record<string, number>> {
+    if (params.rels.length === 0) return {}
+    const res = await this.exec<{ counts?: Record<string, number> }>('git_count_lines_batch', params)
+    return res.counts ?? {}
   }
 
   async gitFetchCommit(params: { remote: string; oid: string }): Promise<{ ok: boolean; stderr?: string }> {

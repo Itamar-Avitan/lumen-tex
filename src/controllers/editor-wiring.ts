@@ -67,6 +67,7 @@ export function buildAgentLensOptions(onCountChange: (count: number) => void): A
 }
 
 const INLINE_RPC_TEXT_BYTES = 32 * 1024
+const CHUNK_PIPELINE_CONCURRENCY = 4
 const encoder = new TextEncoder()
 
 function makeUuid(): string {
@@ -82,10 +83,15 @@ export async function uploadLargeText(text: string): Promise<{ text?: string; te
   }
   const textId = makeUuid()
   const count = Math.ceil(text.length / (24 * 1024))
-  for (let i = 0; i < count; i += 1) {
-    const part = text.slice(i * 24 * 1024, (i + 1) * 24 * 1024)
-    await orca.plugin.request('latex.text', { uploadId: textId, index: i, count, part })
-  }
+  let nextIdx = 0
+  const workers = Array.from({ length: Math.min(CHUNK_PIPELINE_CONCURRENCY, count) }, async () => {
+    while (nextIdx < count) {
+      const i = nextIdx++
+      const part = text.slice(i * 24 * 1024, (i + 1) * 24 * 1024)
+      await orca.plugin.request('latex.text', { uploadId: textId, index: i, count, part })
+    }
+  })
+  await Promise.all(workers)
   return { textId }
 }
 
@@ -122,24 +128,49 @@ export async function pickFromZoteroAndInsert(opts: {
   }
 }
 
+function decodeBase64Bytes(b64: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(b64, 'base64')
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+  }
+  const bin = atob(b64)
+  const len = bin.length
+  const out = new Uint8Array(len)
+  for (let j = 0; j < len; j += 1) out[j] = bin.charCodeAt(j)
+  return out
+}
+
 export async function fetchPdfFromWorker(sessionId: string, rev: number, chunks: number): Promise<Uint8Array | null> {
   if (!rev || chunks <= 0 || !sessionId) return null
-  const parts: Uint8Array[] = []
+  const parts: Array<Uint8Array | null> = new Array(chunks).fill(null)
+  let nextIdx = 0
+  let aborted = false
+
+  const workers = Array.from({ length: Math.min(CHUNK_PIPELINE_CONCURRENCY, chunks) }, async () => {
+    while (!aborted) {
+      const idx = nextIdx++
+      if (idx >= chunks) break
+      const chunk = await orca.plugin.request('latex.chunk', { sessionId, rev, index: idx })
+      if (!chunk?.data) {
+        aborted = true
+        return
+      }
+      parts[idx] = decodeBase64Bytes(chunk.data)
+    }
+  })
+  await Promise.all(workers)
+  if (aborted) return null
+
   let total = 0
-  for (let i = 0; i < chunks; i += 1) {
-    const chunk = await orca.plugin.request('latex.chunk', { sessionId, rev, index: i })
-    if (!chunk?.data) return null
-    const bin = atob(chunk.data)
-    const buf = new Uint8Array(bin.length)
-    for (let j = 0; j < bin.length; j += 1) buf[j] = bin.charCodeAt(j)
-    parts.push(buf)
-    total += buf.byteLength
+  for (const p of parts) {
+    if (!p) return null
+    total += p.byteLength
   }
   const merged = new Uint8Array(total)
   let off = 0
   for (const p of parts) {
-    merged.set(p, off)
-    off += p.byteLength
+    merged.set(p!, off)
+    off += p!.byteLength
   }
   return merged
 }
@@ -343,8 +374,19 @@ export interface WordStatsResult {
   lines: number
 }
 
+function countLinesFast(text: string): number {
+  if (!text) return 1
+  let lines = 1
+  let pos = text.indexOf('\n')
+  while (pos !== -1) {
+    lines += 1
+    pos = text.indexOf('\n', pos + 1)
+  }
+  return lines
+}
+
 export function computeWordStats(text: string, isTex: boolean): WordStatsResult {
-  const lines = text ? text.split('\n').length : 1
+  const lines = countLinesFast(text)
   const source = isTex ? text.replace(/(^|[^\\])%.*$/gm, '$1') : text
   const chars = source.length
   let words = 0
@@ -406,6 +448,7 @@ export interface EditorWiringDeps {
   onAfterBibChange?: () => void
   showToast: (message: string, variant?: 'info' | 'success' | 'error') => void
   onSpellcheckChanged?: (enabled: boolean) => void
+  onWordStatsChanged?: (stats: WordStatsResult) => void
 }
 
 export interface EditorWiringController {
@@ -413,6 +456,7 @@ export interface EditorWiringController {
   setSpellcheckEnabled(enabled: boolean, opts?: { persist?: boolean }): void
   toggleSpellcheck(): void
   updateWordStats(): void
+  scheduleWordStatsUpdate(delayMs?: number): void
   insertSymbol(cmd: string): void
   insertTableSize(rows: number, cols: number): void
   runFormatAction(action: FormatAction): void
@@ -435,6 +479,7 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
   let zoteroAvailable = false
   let activePastePill: HTMLElement | null = null
   let pastePillTimer: number | null = null
+  let wordStatsTimer: number | null = null
 
   function insertCiteKeyIntoView(view: EditorView, key: string): void {
     const sel = view.state.selection.main
@@ -605,10 +650,23 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
   }
 
   function updateWordStats(): void {
+    if (wordStatsTimer !== null) {
+      window.clearTimeout(wordStatsTimer)
+      wordStatsTimer = null
+    }
     const view = deps.getActiveView()
     const rel = deps.getActiveRel()
     const stats = computeWordStats(view.state.doc.toString(), deps.isTexFile(rel))
     deps.getToolbar().setWordStats?.({ words: stats.words, chars: stats.chars })
+    deps.onWordStatsChanged?.(stats)
+  }
+
+  function scheduleWordStatsUpdate(delayMs = 180): void {
+    if (wordStatsTimer !== null) window.clearTimeout(wordStatsTimer)
+    wordStatsTimer = window.setTimeout(() => {
+      wordStatsTimer = null
+      updateWordStats()
+    }, delayMs)
   }
 
   function insertSymbol(cmd: string): void {
@@ -910,6 +968,7 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
       )
     },
     updateWordStats,
+    scheduleWordStatsUpdate,
     insertSymbol,
     insertTableSize,
     runFormatAction,
@@ -928,6 +987,10 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
       citeModal?.refreshLocale()
     },
     destroy() {
+      if (wordStatsTimer !== null) {
+        window.clearTimeout(wordStatsTimer)
+        wordStatsTimer = null
+      }
       dismissPastePill()
       citeModal?.destroy()
       citeModal = null

@@ -803,7 +803,22 @@ export const ru: Translation = {
     collabOverleafTokenPlaceholder: 'Вставьте токен Overleaf Git…',
     collabSaveTokenBtn: 'Сохранить токен',
     scaffoldKeptExistingNote: '{saved} (существующие сохранены: {files})',
-    scaffoldAllKeptNote: 'Существующие файлы шаблона сохранены: {files}'
+    scaffoldAllKeptNote: 'Существующие файлы шаблона сохранены: {files}',
+    backToPrimaryFile: 'Назад к {file}',
+    fileTabsLabel: 'Открытые файлы',
+    openFileInTab: 'Открыть файл во вкладке…',
+    closeTab: 'Закрыть вкладку',
+    closeOtherTabs: 'Закрыть другие вкладки',
+    unsavedTabPrompt: 'Сохранить изменения в {file} перед закрытием?',
+    saveAndClose: 'Сохранить и закрыть',
+    discardChanges: 'Отбросить',
+    noOtherProjectFiles: 'Подходящие файлы не найдены',
+    tabAlreadyOpen: 'Открыто',
+    collabPullMergeCta: 'Pull / Слияние…',
+    collabOpenSetupCta: 'Открыть настройку…',
+    draftModeToggle: 'Быстрый черновой режим (рамки вместо рисунков)',
+    draftModeBadge: 'Черновик',
+    draftModeBadgeTitle: 'Быстрый черновой режим активен (рисунки заменены рамками; выгрузка PDF приостановлена). Нажмите, чтобы отключить.'
   },
 
   doc: {

@@ -1,4 +1,6 @@
 // Accessible WAI-ARIA floating context menu for the editor.
+import { notifyFloatingPopupOpened, unregisterFloatingPopup } from './portal'
+
 export type ContextMenuItem =
   | { kind: 'separator' }
   | {
@@ -39,11 +41,13 @@ export function openContextMenu(
   menu.style.top = `${Math.round(coords.y)}px`
 
   const itemEls: HTMLButtonElement[] = []
+  const popupToken = {}
   let closed = false
 
   const cleanupAndClose = (activated: boolean) => {
     if (closed) return
     closed = true
+    unregisterFloatingPopup(popupToken)
     window.removeEventListener('pointerdown', onOutsidePointerDown, true)
     window.removeEventListener('blur', onWindowBlur)
     options.scrollEl?.removeEventListener('scroll', onScroll)
@@ -167,6 +171,7 @@ export function openContextMenu(
 
   const parent = options.container ?? document.body
   parent.append(menu)
+  notifyFloatingPopupOpened(popupToken, () => cleanupAndClose(false))
 
   // Viewport clamping & flip
   const rect = menu.getBoundingClientRect()

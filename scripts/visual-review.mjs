@@ -243,22 +243,33 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
     dispose() {}
   };
 
+  const settingsState = {
+    autoCompile: false,
+    reviewAuthor: 'Harness Reviewer',
+    pdfReaderMode: 'paper',
+    agentEditLens: true,
+    layoutDiffFlash: true,
+    venueBudgetAuto: true,
+    draftMode: false
+  };
+  const settingsListeners = new Set();
+
   window.orca = {
     document: {
       session() { return docSession; }
     },
     settings: {
       async get() {
-        return {
-          autoCompile: false,
-          reviewAuthor: 'Harness Reviewer',
-          pdfReaderMode: 'paper',
-          agentEditLens: true,
-          layoutDiffFlash: true,
-          venueBudgetAuto: true
-        };
+        return { ...settingsState };
       },
-      onDidChange() { return { dispose() {} }; }
+      async set(k, v) {
+        settingsState[k] = v;
+        for (const fn of settingsListeners) fn();
+      },
+      onDidChange(fn) {
+        settingsListeners.add(fn);
+        return { dispose() { settingsListeners.delete(fn); } };
+      }
     },
     storage: {
       async get(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
@@ -295,6 +306,8 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
         return { dispose() {} };
       },
       async request(name, data) {
+        (window.__lumenRpcCalls || (window.__lumenRpcCalls = [])).push({ name, data });
+        const mock = window.__lumenHarnessMock || {};
         switch (name) {
           case 'tex.tools':
             return {
@@ -479,6 +492,7 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
               sync: { ahead: 1, behind: 0, fetchedAt: Date.now() }
             };
           case 'collab.pushPreflight':
+            if (typeof mock.collabPushPreflight === 'function') return await mock.collabPushPreflight(data);
             return {
               preflightId: 'pf-harness',
               expiresAt: Date.now() + 60000,
@@ -496,6 +510,26 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
               })),
               affectedExternalThreads: [],
               blocked: null
+            };
+          case 'collab.pull':
+            if (typeof mock.collabPull === 'function') return await mock.collabPull(data);
+            return { ok: true, status: { projectDir: '/tmp/lumen-harness', isGitRepo: true, effective: 'overleaf', detected: 'overleaf', override: 'auto', provider: 'overleaf', readiness: 'ready', remote: 'overleaf', branch: 'main', remoteBranch: 'master', inMerge: false, capabilities: ['sync', 'push-preflight', 'overleaf-bridge'], remotes: [{ name: 'overleaf', kind: 'overleaf', url: 'https://git.overleaf.com/0123456789abcdef01234567', displayUrl: 'git.overleaf.com/012345…' }], review: { layout: 'v2', sharing: 'private', tracked: false, uncommitted: 0 }, outbox: { pending: 0, needsPush: 0, failed: 0 }, setup: [], sync: { ahead: 0, behind: 0, fetchedAt: Date.now() } } };
+          case 'collab.push':
+            if (typeof mock.collabPush === 'function') return await mock.collabPush(data);
+            return { ok: true, status: { projectDir: '/tmp/lumen-harness', isGitRepo: true, effective: 'overleaf', detected: 'overleaf', override: 'auto', provider: 'overleaf', readiness: 'ready', remote: 'overleaf', branch: 'main', remoteBranch: 'master', inMerge: false, capabilities: ['sync', 'push-preflight', 'overleaf-bridge'], remotes: [{ name: 'overleaf', kind: 'overleaf', url: 'https://git.overleaf.com/0123456789abcdef01234567', displayUrl: 'git.overleaf.com/012345…' }], review: { layout: 'v2', sharing: 'private', tracked: false, uncommitted: 0 }, outbox: { pending: 0, needsPush: 0, failed: 0 }, setup: [], sync: { ahead: 0, behind: 0, fetchedAt: Date.now() } } };
+          case 'collab.mergePreview':
+            if (typeof mock.collabMergePreview === 'function') return await mock.collabMergePreview(data);
+            return {
+              remote: 'overleaf',
+              branch: 'main',
+              remoteBranch: 'master',
+              inMerge: false,
+              localChanges: ['main.tex'],
+              remoteChanges: ['main.tex'],
+              dirtyFiles: [],
+              overlapDirtyFiles: [],
+              conflicts: [],
+              canSmartMerge: true
             };
           case 'latex.preflight':
             return {
@@ -965,8 +999,10 @@ with sync_playwright() as p:
 
     rail_pdf_1280 = page.evaluate("""() => {
       const rail = document.querySelector('.lt-review-rail');
+      const resizer = document.querySelector('.lt-rail-resizer');
       if (!rail || rail.hidden) return { ok: false, reason: 'rail hidden' };
       const railRect = rail.getBoundingClientRect();
+      const resizerRect = resizer ? resizer.getBoundingClientRect() : null;
       const narrow = rail.classList.contains('lt-rail-narrow');
       const lines = Array.from(document.querySelectorAll('.cm-line'));
       const intersections = [];
@@ -991,20 +1027,109 @@ with sync_playwright() as p:
         ok: true,
         narrow,
         railRect: { left: railRect.left, right: railRect.right, width: railRect.width },
+        resizerRect: resizerRect ? { x: resizerRect.left + resizerRect.width / 2, y: resizerRect.top + resizerRect.height / 2, width: resizerRect.width } : null,
         lineCount: lines.length,
         intersections
       };
     }""")
+    # Drag .lt-rail-resizer wider and narrower alongside open PDF without snapping shut!
+    rail_drag_1280 = {"dragged": False}
+    if rail_pdf_1280.get("resizerRect") and rail_pdf_1280["resizerRect"]["width"] > 0:
+        rx = rail_pdf_1280["resizerRect"]["x"]
+        ry = rail_pdf_1280["resizerRect"]["y"]
+        w_before = rail_pdf_1280["railRect"]["width"]
+        # Drag left (wider) by 50px
+        page.mouse.move(rx, ry)
+        page.mouse.down()
+        page.mouse.move(rx - 50, ry, steps=6)
+        page.mouse.up()
+        page.wait_for_timeout(120)
+        after_wider = page.evaluate("""() => {
+          const r = document.querySelector('.lt-review-rail');
+          const rr = r.getBoundingClientRect();
+          return { width: rr.width, narrow: r.classList.contains('lt-rail-narrow'), overflow: document.documentElement.scrollWidth > window.innerWidth };
+        }""")
+        # Drag right (narrower) back by 70px
+        rr2 = page.evaluate("""() => {
+          const res = document.querySelector('.lt-rail-resizer').getBoundingClientRect();
+          return { x: res.left + res.width / 2, y: res.top + res.height / 2 };
+        }""")
+        page.mouse.move(rr2["x"], rr2["y"])
+        page.mouse.down()
+        page.mouse.move(rr2["x"] + 70, rr2["y"], steps=6)
+        page.mouse.up()
+        page.wait_for_timeout(120)
+        after_narrower = page.evaluate("""() => {
+          const r = document.querySelector('.lt-review-rail');
+          const rr = r.getBoundingClientRect();
+          return { width: rr.width, narrow: r.classList.contains('lt-rail-narrow'), overflow: document.documentElement.scrollWidth > window.innerWidth };
+        }""")
+        rail_drag_1280 = {
+            "dragged": True,
+            "wBefore": round(w_before, 1),
+            "afterWider": after_wider,
+            "afterNarrower": after_narrower,
+            "widerStayedWide": (not after_wider["narrow"]) and after_wider["width"] >= w_before + 15 and (not after_wider["overflow"]),
+            "narrowerStayedWide": (not after_narrower["narrow"]) and after_narrower["width"] >= 188 and after_narrower["width"] <= after_wider["width"] - 20 and (not after_narrower["overflow"])
+        }
     record(
-        "review_rail_1280_with_pdf_narrow_no_line_clip",
+        "review_rail_1280_with_pdf_wide_resizable_no_line_clip",
         bool(
             rail_pdf_1280.get("ok")
-            and rail_pdf_1280.get("narrow")
+            and (not rail_pdf_1280.get("narrow"))
+            and rail_pdf_1280.get("railRect", {}).get("width", 0) >= 188
             and rail_pdf_1280.get("lineCount", 0) > 0
             and len(rail_pdf_1280.get("intersections", [])) == 0
+            and rail_drag_1280.get("widerStayedWide")
+            and rail_drag_1280.get("narrowerStayedWide")
         ),
-        json.dumps(rail_pdf_1280)
+        json.dumps({"initial": rail_pdf_1280, "drag": rail_drag_1280})
     )
+
+    # At 900x700 with PDF open (editor col ~445px < 490px), Review Rail collapses to narrow strip AND expands as overlay via .lt-rail-narrow-expand!
+    page.set_viewport_size({"width": 900, "height": 700})
+    page.wait_for_timeout(220)
+    rail_900_narrow = page.evaluate("""() => {
+      const r = document.querySelector('.lt-review-rail');
+      const expBtn = document.querySelector('.lt-rail-narrow-expand');
+      return {
+        narrow: Boolean(r && r.classList.contains('lt-rail-narrow')),
+        width: r ? r.getBoundingClientRect().width : 0,
+        hasExpandBtn: Boolean(expBtn && expBtn.offsetParent !== null)
+      };
+    }""")
+    rail_900_expanded = {}
+    if rail_900_narrow.get("hasExpandBtn"):
+        page.click(".lt-rail-narrow-expand")
+        page.wait_for_timeout(160)
+        rail_900_expanded = page.evaluate("""() => {
+          const r = document.querySelector('.lt-review-rail');
+          return {
+            expandedOverlay: Boolean(r && r.classList.contains('lt-rail-overlay')),
+            width: r ? r.getBoundingClientRect().width : 0,
+            overflow: document.documentElement.scrollWidth > window.innerWidth
+          };
+        }""")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(140)
+    rail_900_collapsed = page.evaluate("""() => {
+      const r = document.querySelector('.lt-review-rail');
+      return Boolean(r && r.classList.contains('lt-rail-narrow') && !r.classList.contains('lt-rail-overlay'));
+    }""")
+    record(
+        "review_rail_900_with_pdf_narrow_and_expand_overlay",
+        bool(
+            rail_900_narrow.get("narrow")
+            and rail_900_narrow.get("hasExpandBtn")
+            and rail_900_expanded.get("expandedOverlay")
+            and rail_900_expanded.get("width", 0) >= 188
+            and (not rail_900_expanded.get("overflow"))
+            and rail_900_collapsed
+        ),
+        json.dumps({"narrow": rail_900_narrow, "expanded": rail_900_expanded, "collapsedAfterEsc": rail_900_collapsed})
+    )
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.wait_for_timeout(180)
 
     contrast_js = """() => {
       function parseRgb(str) {
@@ -1577,7 +1702,7 @@ with sync_playwright() as p:
     if method_row.count() > 0 and main_row.count() > 0:
         method_row.first.click()
         page.wait_for_timeout(220)
-        sec_banner_before = page.evaluate("() => document.querySelector('.lt-secondary-banner')?.textContent || ''")
+        sec_banner_before = page.evaluate("() => document.querySelector('.lt-file-tab.is-active')?.getAttribute('data-rel') || ''")
         page.locator(".cm-editor:visible .cm-content").first.click()
         page.keyboard.type("UNSAVED_SECONDARY_MARKER ")
         page.wait_for_timeout(120)
@@ -1988,6 +2113,797 @@ with sync_playwright() as p:
             and submitted.get("effort") == "high"
         )
     record("ask_agent_modal_paired_host_and_model_effort", ask_modal_ok, json.dumps(ask_modal_detail))
+
+    # ---- 6f. Permanent R1 Interactive Stress Tests (UX-1..UX-11, ADD-1..ADD-5)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.wait_for_timeout(150)
+
+    # Restore healthy build with 1 synthetic diagnostic issue so F8 & DiagnosticsDrawer are testable
+    page.evaluate("""() => {
+      window.__lumenHarness.missingTools = false;
+      window.__lumenHarness.emitPlugin('build.changed', {
+        version: 100,
+        root: '/tmp/lumen-harness/main.tex',
+        rootDir: '/tmp/lumen-harness',
+        projectDir: '/tmp/lumen-harness',
+        hostKey: 'local',
+        workspaceId: 'ws-harness',
+        name: 'main.tex',
+        engine: 'xelatex',
+        status: 'failed',
+        rev: 2,
+        pdfSize: 430,
+        chunks: 1,
+        outDir: '/tmp/lumen-harness/build',
+        isRemote: false,
+        upload: null,
+        result: {
+          ok: false,
+          produced: true,
+          durationMs: 40,
+          usedLatexmk: true,
+          issues: [{ severity: 'error', file: 'main.tex', line: 10, message: 'Synthetic undefined control sequence' }],
+          requirements: [],
+          logTail: ''
+        }
+      });
+    }""")
+    page.wait_for_timeout(200)
+
+    # UX-1 & ADD-1: DiagnosticsDrawer <-> ReviewDrawer mutual exclusion, zero detachment, full-height side drawer
+    # Close any open drawer first
+    page.evaluate("""() => {
+      const closeDiag = document.querySelector('.lt-diagnostics-drawer:not([hidden]) .lt-icon-btn');
+      if (closeDiag) closeDiag.click();
+      const closeRev = document.querySelector('.lt-review-drawer:not([hidden]) .lt-icon-btn');
+      if (closeRev) closeRev.click();
+    }""")
+    page.wait_for_timeout(120)
+    page.click(".lt-errors-btn")
+    page.wait_for_timeout(180)
+    ux1_step1 = page.evaluate("""() => {
+      const diag = document.querySelector('.lt-diagnostics-drawer');
+      const r = diag ? diag.getBoundingClientRect() : null;
+      const errBtn = document.querySelector('.lt-errors-btn');
+      return {
+        connected: Boolean(diag && diag.isConnected),
+        open: Boolean(diag && !diag.hidden),
+        width: r ? Math.round(r.width) : 0,
+        height: r ? Math.round(r.height) : 0,
+        btnActive: errBtn?.getAttribute('aria-pressed') === 'true'
+      };
+    }""")
+    # Switch to ReviewDrawer via overflow -> diff
+    overflow_btn.click()
+    page.wait_for_timeout(100)
+    page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='diff']").click()
+    page.wait_for_timeout(180)
+    ux1_step2 = page.evaluate("""() => {
+      const diag = document.querySelector('.lt-diagnostics-drawer');
+      const rev = document.querySelector('.lt-review-drawer');
+      const errBtn = document.querySelector('.lt-errors-btn');
+      return {
+        diagConnected: Boolean(diag && diag.isConnected),
+        diagHidden: Boolean(diag && diag.hidden),
+        revOpen: Boolean(rev && !rev.hidden),
+        errBtnActive: errBtn?.getAttribute('aria-pressed') === 'true'
+      };
+    }""")
+    # Reopen DiagnosticsDrawer from toolbar button
+    page.click(".lt-errors-btn")
+    page.wait_for_timeout(180)
+    ux1_step3 = page.evaluate("""() => {
+      const diag = document.querySelector('.lt-diagnostics-drawer');
+      const rev = document.querySelector('.lt-review-drawer');
+      const r = diag ? diag.getBoundingClientRect() : null;
+      return {
+        diagConnected: Boolean(diag && diag.isConnected),
+        diagOpen: Boolean(diag && !diag.hidden),
+        revHidden: Boolean(!rev || rev.hidden),
+        width: r ? Math.round(r.width) : 0,
+        height: r ? Math.round(r.height) : 0
+      };
+    }""")
+    # Switch back to ReviewDrawer, then press F8 to verify F8 switches cleanly to DiagnosticsDrawer
+    overflow_btn.click()
+    page.wait_for_timeout(100)
+    page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='diff']").click()
+    page.wait_for_timeout(150)
+    page.locator(".cm-editor:visible .cm-content").first.click()
+    page.keyboard.press("F8")
+    page.wait_for_timeout(180)
+    ux1_f8 = page.evaluate("""() => {
+      const diag = document.querySelector('.lt-diagnostics-drawer');
+      const rev = document.querySelector('.lt-review-drawer');
+      return {
+        diagOpen: Boolean(diag && !diag.hidden && diag.isConnected),
+        revHidden: Boolean(!rev || rev.hidden)
+      };
+    }""")
+    # Switch to ReviewDrawer, then open Preflight to verify mutual exclusion
+    overflow_btn.click()
+    page.wait_for_timeout(100)
+    page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='diff']").click()
+    page.wait_for_timeout(150)
+    overflow_btn.click()
+    page.wait_for_timeout(100)
+    page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='preflight']").click()
+    page.wait_for_timeout(200)
+    ux1_preflight = page.evaluate("""() => {
+      const diag = document.querySelector('.lt-diagnostics-drawer');
+      const rev = document.querySelector('.lt-review-drawer');
+      return {
+        diagOpen: Boolean(diag && !diag.hidden && diag.isConnected),
+        revHidden: Boolean(!rev || rev.hidden)
+      };
+    }""")
+    # Close DiagnosticsDrawer cleanly
+    page.evaluate("() => document.querySelector('.lt-diagnostics-drawer:not([hidden]) .lt-icon-btn')?.click()")
+    page.wait_for_timeout(120)
+    ux1_ok = (
+        ux1_step1["connected"] and ux1_step1["open"] and ux1_step1["width"] >= 260 and ux1_step1["height"] >= 600 and ux1_step1["btnActive"]
+        and ux1_step2["diagConnected"] and ux1_step2["diagHidden"] and ux1_step2["revOpen"] and not ux1_step2["errBtnActive"]
+        and ux1_step3["diagConnected"] and ux1_step3["diagOpen"] and ux1_step3["revHidden"] and ux1_step3["width"] >= 260 and ux1_step3["height"] >= 600
+        and ux1_f8["diagOpen"] and ux1_f8["revHidden"]
+        and ux1_preflight["diagOpen"] and ux1_preflight["revHidden"]
+    )
+    record("ux1_add1_drawer_mutual_exclusion_and_full_height", ux1_ok, json.dumps({
+        "step1": ux1_step1, "step2": ux1_step2, "step3": ux1_step3, "f8": ux1_f8, "preflight": ux1_preflight
+    }))
+
+    # UX-2 & UX-11 & ADD-4: Modal shortcut suppression + Focus mode CM wiring + Escape exit
+    compile_count_before = page.evaluate("() => (window.__lumenRpcCalls || []).filter(c => c.name === 'latex.compile').length")
+    page.locator(".lt-cite-btn:visible").first.click()
+    page.wait_for_timeout(150)
+    # Focus the Cancel button inside CiteModal so searchInput's bare-Enter handler does not consume Mod+Enter
+    page.locator(".lt-cite-modal .lt-cite-footer button").last.focus()
+    page.keyboard.press("F8")
+    page.keyboard.press("Control+Enter")
+    page.keyboard.press("Meta+Enter")
+    page.keyboard.press("Control+Shift+P")
+    page.keyboard.press("Meta+Shift+P")
+    page.wait_for_timeout(180)
+    ux2_state = page.evaluate("""() => {
+      const diag = document.querySelector('.lt-diagnostics-drawer');
+      const pal = document.querySelector('.lt-palette-dialog');
+      const cite = document.querySelector('.lt-cite-modal[aria-modal="true"]');
+      const compileCountAfter = (window.__lumenRpcCalls || []).filter(c => c.name === 'latex.compile').length;
+      return {
+        citeStillOpen: Boolean(cite && cite.offsetParent !== null),
+        diagHidden: Boolean(!diag || diag.hidden),
+        paletteHidden: Boolean(!pal || pal.offsetParent === null),
+        compileCountAfter
+      };
+    }""")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(120)
+    ux2_ok = (
+        ux2_state["citeStillOpen"]
+        and ux2_state["diagHidden"]
+        and ux2_state["paletteHidden"]
+        and ux2_state["compileCountAfter"] == compile_count_before
+    )
+    record("ux2_global_shortcuts_suppressed_behind_modal", ux2_ok, json.dumps({"before": compile_count_before, **ux2_state}))
+
+    # Focus mode CM wiring (UX-11) & Escape exit (ADD-4)
+    # Ensure at least two blank-line-delimited paragraphs exist so other paragraphs dim in Focus mode
+    page.locator(".cm-editor:visible .cm-content").first.click()
+    page.keyboard.press("End")
+    page.keyboard.type("\n\nFocus paragraph check.\n")
+    page.wait_for_timeout(100)
+    overflow_btn.click()
+    page.wait_for_timeout(100)
+    page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='focus']").click()
+    page.wait_for_timeout(200)
+    focus_active_state = page.evaluate("""() => ({
+      ltFocus: Boolean(document.querySelector('.lt-app.lt-focus')),
+      cmFocusActive: Boolean(document.querySelector('.cm-lt-focus-active')),
+      cmFocusDimCount: document.querySelectorAll('.cm-lt-focus-dim').length
+    })""")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(180)
+    focus_after_esc = page.evaluate("""() => ({
+      ltFocus: Boolean(document.querySelector('.lt-app.lt-focus')),
+      cmFocusActive: Boolean(document.querySelector('.cm-lt-focus-active'))
+    })""")
+    record(
+        "ux11_add4_focus_mode_cm_wired_and_escape_exits",
+        focus_active_state["ltFocus"] and focus_active_state["cmFocusActive"] and focus_active_state["cmFocusDimCount"] > 0 and (not focus_after_esc["ltFocus"]) and (not focus_after_esc["cmFocusActive"]),
+        json.dumps({"active": focus_active_state, "afterEsc": focus_after_esc})
+    )
+
+    # UX-3: Split divider drag, blur cleanup, keyboard resize, double-click reset & rail resizer
+    if page.locator(".lt-pdf-pane").evaluate("el => el.hidden"):
+        page.click(".lt-toolbar .lt-toggle-btn[title*='PDF']")
+        page.wait_for_timeout(180)
+    div_box = page.locator(".lt-split-divider").bounding_box()
+    width_before = page.locator(".lt-editor-col").bounding_box()["width"]
+    page.mouse.move(div_box["x"] + div_box["width"] / 2, div_box["y"] + div_box["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(220, div_box["y"] + 80, steps=4)
+    width_left = page.locator(".lt-editor-col").bounding_box()["width"]
+    page.mouse.move(1040, div_box["y"] + 80, steps=4)
+    width_right = page.locator(".lt-editor-col").bounding_box()["width"]
+    page.mouse.up()
+    page.wait_for_timeout(100)
+
+    # Window blur mid-drag clears .lt-resizing & .is-dragging
+    div_box2 = page.locator(".lt-split-divider").bounding_box()
+    page.mouse.move(div_box2["x"] + div_box2["width"] / 2, div_box2["y"] + div_box2["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(div_box2["x"] - 30, div_box2["y"] + 40)
+    during_drag = page.evaluate("""() => ({
+      bodyResizing: document.body.classList.contains('lt-resizing'),
+      divDragging: document.querySelector('.lt-split-divider')?.classList.contains('is-dragging')
+    })""")
+    page.evaluate("() => window.dispatchEvent(new Event('blur'))")
+    page.mouse.up()
+    page.wait_for_timeout(100)
+    after_blur = page.evaluate("""() => ({
+      bodyResizing: document.body.classList.contains('lt-resizing'),
+      divDragging: document.querySelector('.lt-split-divider')?.classList.contains('is-dragging')
+    })""")
+
+    # Keyboard resize + double-click 50/50 reset
+    page.locator(".lt-split-divider").focus()
+    val_start = int(page.locator(".lt-split-divider").get_attribute("aria-valuenow") or "50")
+    page.keyboard.press("ArrowLeft")
+    val_left = int(page.locator(".lt-split-divider").get_attribute("aria-valuenow") or "50")
+    page.keyboard.press("ArrowRight")
+    page.keyboard.press("ArrowRight")
+    val_right = int(page.locator(".lt-split-divider").get_attribute("aria-valuenow") or "50")
+    page.keyboard.press("Home")
+    val_home = int(page.locator(".lt-split-divider").get_attribute("aria-valuenow") or "50")
+    page.locator(".lt-split-divider").dblclick()
+    page.wait_for_timeout(100)
+    val_reset = int(page.locator(".lt-split-divider").get_attribute("aria-valuenow") or "0")
+
+    # .lt-rail-resizer bounded drag & keyboard resize (hide PDF so wide rail is active)
+    page.click(".lt-toolbar .lt-toggle-btn[title*='PDF']")
+    page.wait_for_timeout(180)
+    if page.locator(".lt-review-rail").evaluate("el => el.hidden"):
+        page.click(".lt-review-btn")
+        page.wait_for_timeout(180)
+    rail_res_box = page.locator(".lt-rail-resizer").bounding_box()
+    rail_w0 = int(page.locator(".lt-rail-resizer").get_attribute("aria-valuenow") or "0")
+    page.mouse.move(rail_res_box["x"] + rail_res_box["width"] / 2, rail_res_box["y"] + 80)
+    page.mouse.down()
+    page.mouse.move(rail_res_box["x"] - 60, rail_res_box["y"] + 80, steps=3)
+    page.mouse.up()
+    rail_w_drag = int(page.locator(".lt-rail-resizer").get_attribute("aria-valuenow") or "0")
+    page.locator(".lt-rail-resizer").focus()
+    page.keyboard.press("Home")
+    rail_w_home = int(page.locator(".lt-rail-resizer").get_attribute("aria-valuenow") or "0")
+    page.keyboard.press("End")
+    rail_w_end = int(page.locator(".lt-rail-resizer").get_attribute("aria-valuenow") or "0")
+    page.locator(".lt-rail-resizer").dblclick()
+    page.click(".lt-toolbar .lt-toggle-btn[title*='PDF']")
+    page.wait_for_timeout(180)
+
+    ux3_ok = (
+        width_left < width_before and width_right > width_left
+        and during_drag["bodyResizing"] and during_drag["divDragging"]
+        and (not after_blur["bodyResizing"]) and (not after_blur["divDragging"])
+        and val_left < val_start and val_right > val_left and val_home == 22 and val_reset == 50
+        and rail_w_drag >= rail_w0 and rail_w_home < rail_w_end and rail_w_home >= 188
+    )
+    record("ux3_split_divider_and_rail_resizer_drag_blur_kbd_reset", ux3_ok, json.dumps({
+        "widthBefore": width_before, "widthLeft": width_left, "widthRight": width_right,
+        "duringDrag": during_drag, "afterBlur": after_blur,
+        "vals": [val_start, val_left, val_right, val_home, val_reset],
+        "railVals": [rail_w0, rail_w_drag, rail_w_home, rail_w_end]
+    }))
+
+    # UX-4 & ADD-3 & UX-6: Diverged Pull -> MergeModal, rapid double-click Pull dedup, Push behind>0 CTA, expired preflightId inline recovery
+    page.evaluate("""() => {
+      window.__lumenPullCalls = 0;
+      window.__lumenHarnessMock = {
+        async collabPull() {
+          window.__lumenPullCalls += 1;
+          await new Promise(r => setTimeout(r, 140));
+          return {
+            ok: false,
+            diverged: true,
+            message: 'Local and remote diverged',
+            status: {
+              projectDir: '/tmp/lumen-harness', isGitRepo: true, effective: 'overleaf', detected: 'overleaf',
+              override: 'auto', provider: 'overleaf', readiness: 'ready', remote: 'overleaf', branch: 'main',
+              remoteBranch: 'master', inMerge: false, capabilities: ['sync', 'push-preflight', 'overleaf-bridge'],
+              remotes: [{ name: 'overleaf', kind: 'overleaf', url: 'https://git.overleaf.com/0123456789abcdef01234567', displayUrl: 'git.overleaf.com/012345…' }],
+              review: { layout: 'v2', sharing: 'private', tracked: false, uncommitted: 0 },
+              outbox: { pending: 0, needsPush: 0, failed: 0 }, setup: [],
+              sync: { ahead: 1, behind: 2, fetchedAt: Date.now() }
+            }
+          };
+        }
+      };
+    }""")
+    page.locator(".lt-collab-pill").click()
+    page.wait_for_timeout(120)
+    # Rapid triple-click on Pull button in CollabBadge popover while in-flight
+    page.evaluate("""() => {
+      const btn = Array.from(document.querySelectorAll('.lt-collab-popover button')).find(b => (b.textContent || '').trim() === 'Pull');
+      if (btn) { btn.click(); btn.click(); btn.click(); }
+    }""")
+    page.wait_for_timeout(280)
+    ux4_ux6_state = page.evaluate("""() => {
+      const dlg = document.querySelector('.lt-merge-dialog[aria-modal="true"]');
+      return {
+        pullCalls: window.__lumenPullCalls || 0,
+        mergeModalOpen: Boolean(dlg && dlg.offsetParent !== null)
+      };
+    }""")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(140)
+
+    # Behind > 0 Push preflight shows inline Pull / Merge CTA
+    page.evaluate("""() => {
+      window.__lumenHarnessMock.collabPushPreflight = async () => ({
+        preflightId: 'pf-behind',
+        expiresAt: Date.now() + 60000,
+        target: { remote: 'overleaf', branch: 'master', kind: 'overleaf' },
+        commits: 1,
+        behind: 2,
+        risk: 'medium',
+        reasons: ['Remote branch has 2 newer commit(s).'],
+        files: [],
+        uncommitted: [],
+        affectedExternalThreads: [],
+        blocked: 'Remote is ahead by 2 commit(s). Pull and merge before pushing.'
+      });
+    }""")
+    if page.locator(".lt-collab-popover").evaluate("el => Boolean(el && el.hidden)"):
+        page.locator(".lt-collab-pill").click()
+        page.wait_for_timeout(120)
+    page.locator(".lt-collab-popover button", has_text="Push").first.click()
+    page.wait_for_timeout(200)
+    add3_behind = page.evaluate("""() => {
+      const dlg = document.querySelector('.lt-push-preflight-dialog');
+      const cta = Array.from(dlg?.querySelectorAll('button') || []).find(b => (b.textContent || '').includes('Pull / Merge'));
+      return { open: Boolean(dlg), hasPullMergeCta: Boolean(cta && cta.offsetParent !== null) };
+    }""")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(140)
+
+    # Expired preflightId / Push error keeps dialog open with inline recovery/error instead of vanishing silently
+    page.evaluate("""() => {
+      let pfCalls = 0;
+      window.__lumenHarnessMock.collabPushPreflight = async () => {
+        pfCalls += 1;
+        return {
+          preflightId: 'pf-fresh-' + pfCalls,
+          expiresAt: Date.now() + 60000,
+          target: { remote: 'overleaf', branch: 'master', kind: 'overleaf' },
+          commits: 1,
+          behind: 0,
+          risk: 'low',
+          reasons: ['1 commit ready to push.'],
+          files: [],
+          uncommitted: [],
+          affectedExternalThreads: [],
+          blocked: null
+        };
+      };
+      window.__lumenHarnessMock.collabPush = async () => ({
+        ok: false,
+        message: 'conflict: HEAD changed since preflight',
+        status: {
+          projectDir: '/tmp/lumen-harness', isGitRepo: true, effective: 'overleaf', detected: 'overleaf',
+          override: 'auto', provider: 'overleaf', readiness: 'ready', remote: 'overleaf', branch: 'main',
+          remoteBranch: 'master', inMerge: false, capabilities: ['sync', 'push-preflight', 'overleaf-bridge'],
+          remotes: [{ name: 'overleaf', kind: 'overleaf', url: 'https://git.overleaf.com/0123456789abcdef01234567', displayUrl: 'git.overleaf.com/012345…' }],
+          review: { layout: 'v2', sharing: 'private', tracked: false, uncommitted: 0 },
+          outbox: { pending: 0, needsPush: 0, failed: 0 }, setup: [],
+          sync: { ahead: 1, behind: 0, fetchedAt: Date.now() }
+        }
+      });
+    }""")
+    if page.locator(".lt-collab-popover").evaluate("el => Boolean(el && el.hidden)"):
+        page.locator(".lt-collab-pill").click()
+        page.wait_for_timeout(120)
+    page.locator(".lt-collab-popover button", has_text="Push").first.click()
+    page.wait_for_timeout(200)
+    page.locator(".lt-push-preflight-dialog .lt-drawer-dialog-footer .lt-primary-btn").click()
+    page.wait_for_timeout(220)
+    add3_expired = page.evaluate("""() => {
+      const dlg = document.querySelector('.lt-push-preflight-dialog');
+      const err = dlg?.querySelector('.lt-inline-status.is-failed');
+      return {
+        dialogStillOpen: Boolean(dlg && dlg.offsetParent !== null),
+        inlineError: err && !err.hidden ? (err.textContent || '') : ''
+      };
+    }""")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(140)
+    page.evaluate("() => { window.__lumenHarnessMock = {}; }")
+    ux4_ok = (
+        ux4_ux6_state["pullCalls"] == 1
+        and ux4_ux6_state["mergeModalOpen"]
+        and add3_behind["open"] and add3_behind["hasPullMergeCta"]
+        and add3_expired["dialogStillOpen"] and "HEAD changed since preflight" in add3_expired["inlineError"]
+    )
+    record("ux4_ux6_add3_git_pull_dedup_merge_and_push_recovery", ux4_ok, json.dumps({
+        "pull": ux4_ux6_state, "behind": add3_behind, "expired": add3_expired
+    }))
+
+    # UX-7: Floating popover coordination (PdfPane Outline -> Toolbar Insert -> CollabBadge)
+    page.locator(".lt-pdf-header button[title*='Outline'], .lt-pdf-header button[aria-label*='Outline']").first.click()
+    page.wait_for_timeout(120)
+    pop1 = page.evaluate("() => !document.querySelector('.lt-outline-popover')?.hidden")
+    page.locator(".lt-insert-btn").first.click()
+    page.wait_for_timeout(120)
+    pop2 = page.evaluate("""() => ({
+      outlineHidden: Boolean(document.querySelector('.lt-outline-popover')?.hidden),
+      insertOpen: Boolean(document.querySelector('.lt-insert-menu') && !document.querySelector('.lt-insert-menu').hidden)
+    })""")
+    page.locator(".lt-collab-pill").first.click()
+    page.wait_for_timeout(120)
+    pop3 = page.evaluate("""() => {
+      const openCount = ['.lt-outline-popover', '.lt-insert-menu', '.lt-collab-popover', '.lt-overflow-menu', '.lt-pdf-overflow-menu']
+        .filter(sel => { const el = document.querySelector(sel); return Boolean(el && !el.hidden); }).length;
+      return {
+        insertHidden: Boolean(document.querySelector('.lt-insert-menu')?.hidden),
+        collabOpen: Boolean(document.querySelector('.lt-collab-popover') && !document.querySelector('.lt-collab-popover').hidden),
+        openCount
+      };
+    }""")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(100)
+    record(
+        "ux7_single_floating_popover_at_once",
+        pop1 and pop2["outlineHidden"] and pop2["insertOpen"] and pop3["insertHidden"] and pop3["collabOpen"] and pop3["openCount"] == 1,
+        json.dumps({"pop1": pop1, "pop2": pop2, "pop3": pop3})
+    )
+
+    # UX-8: visibilitychange hidden -> visible emits latex.visibility RPCs
+    vis_before = page.evaluate("() => (window.__lumenRpcCalls || []).filter(c => c.name === 'latex.visibility').length")
+    page.evaluate("""() => {
+      let state = 'hidden';
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state });
+      document.dispatchEvent(new Event('visibilitychange'));
+      state = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      delete document.visibilityState;
+    }""")
+    page.wait_for_timeout(150)
+    vis_calls = page.evaluate(f"() => (window.__lumenRpcCalls || []).filter(c => c.name === 'latex.visibility').slice({vis_before}).map(c => c.data?.visible)")
+    record("ux8_visibilitychange_emits_latex_visibility", vis_calls == [False, True], json.dumps({"vis_calls": vis_calls}))
+
+    # UX-9: In-house multi-file tabs (quick-open '+', switching between main/bib/tex, dirty dot, Save & Close, clean close)
+    # Close sidebar first to prove tabs work completely standalone
+    if not page.locator(".lt-file-sidebar").evaluate("el => el.hidden"):
+        page.locator(".lt-file-sidebar .lt-sidebar-header .lt-icon-btn").last.click()
+        page.wait_for_timeout(120)
+    # Open references.bib via the '+' quick-open button on the tab strip
+    page.locator(".lt-file-tabs-add").click()
+    page.wait_for_timeout(140)
+    page.locator(".lt-file-tabs-picker-item", has_text="references.bib").first.click()
+    page.wait_for_timeout(200)
+    # Switch to method.tex tab (already opened earlier, or open via '+')
+    if page.locator(".lt-file-tab[data-rel='sections/method.tex']").count() == 0:
+        page.locator(".lt-file-tabs-add").click()
+        page.wait_for_timeout(120)
+        page.locator(".lt-file-tabs-picker-item", has_text="sections/method.tex").first.click()
+        page.wait_for_timeout(200)
+    else:
+        page.locator(".lt-file-tab[data-rel='sections/method.tex']").first.click()
+        page.wait_for_timeout(180)
+    # Save method.tex so it starts clean
+    page.locator(".cm-editor:visible .cm-content").first.click()
+    page.keyboard.press("Control+s")
+    page.keyboard.press("Meta+s")
+    page.wait_for_timeout(200)
+    tabs_before_edit = page.evaluate("""() => {
+      const bar = document.querySelector('.lt-file-tabs');
+      const rels = Array.from(document.querySelectorAll('.lt-file-tab')).map(t => t.getAttribute('data-rel'));
+      const activeRel = document.querySelector('.lt-file-tab.is-active')?.getAttribute('data-rel') || '';
+      const methodDirty = Boolean(document.querySelector(".lt-file-tab[data-rel='sections/method.tex'] .lt-file-tab-dirty"));
+      return { visible: Boolean(bar && !bar.hidden), rels, activeRel, methodDirty };
+    }""")
+    page.locator(".cm-editor:visible .cm-content").first.click()
+    page.keyboard.type("DIRTY_DOT_TEST ")
+    page.wait_for_timeout(150)
+    shot_tabs = os.path.join(out_dir, "harness-file-tabs.png")
+    page.screenshot(path=shot_tabs)
+    results["screenshots"].append(shot_tabs)
+    tabs_after_edit = page.evaluate("""() => ({
+      methodDirty: Boolean(document.querySelector(".lt-file-tab[data-rel='sections/method.tex'] .lt-file-tab-dirty"))
+    })""")
+    # Click main.tex tab directly to switch back in 1 click
+    page.locator(".lt-file-tab[data-rel='main.tex']").click()
+    page.wait_for_timeout(180)
+    tabs_after_primary = page.evaluate("""() => ({
+      activeRel: document.querySelector('.lt-file-tab.is-active')?.getAttribute('data-rel') || '',
+      methodStillDirty: Boolean(document.querySelector(".lt-file-tab[data-rel='sections/method.tex'] .lt-file-tab-dirty"))
+    })""")
+    # Close dirty method.tex tab -> confirm dialog -> Save & Close
+    page.locator(".lt-file-tab[data-rel='sections/method.tex'] .lt-file-tab-close").click()
+    page.wait_for_timeout(140)
+    confirm_seen = page.locator(".lt-file-tabs-confirm").count() > 0
+    if confirm_seen:
+        page.locator(".lt-file-tabs-confirm .lt-primary-btn").click()
+        page.wait_for_timeout(200)
+    # Close clean references.bib tab -> closes immediately without confirm
+    page.locator(".lt-file-tab[data-rel='references.bib'] .lt-file-tab-close").click()
+    page.wait_for_timeout(150)
+    tabs_after_close = page.evaluate("""() => ({
+      rels: Array.from(document.querySelectorAll('.lt-file-tab')).map(t => t.getAttribute('data-rel')),
+      activeRel: document.querySelector('.lt-file-tab.is-active')?.getAttribute('data-rel') || ''
+    })""")
+    ux9_ok = (
+        tabs_before_edit["visible"]
+        and "main.tex" in tabs_before_edit["rels"]
+        and "references.bib" in tabs_before_edit["rels"]
+        and "sections/method.tex" in tabs_before_edit["rels"]
+        and tabs_before_edit["activeRel"] == "sections/method.tex"
+        and not tabs_before_edit["methodDirty"]
+        and tabs_after_edit["methodDirty"]
+        and tabs_after_primary["activeRel"] == "main.tex"
+        and tabs_after_primary["methodStillDirty"]
+        and confirm_seen
+        and tabs_after_close["rels"] == ["main.tex"]
+        and tabs_after_close["activeRel"] == "main.tex"
+    )
+    record("ux9_in_house_file_tabs_switch_dirty_close_and_picker", ux9_ok, json.dumps({
+        "before": tabs_before_edit, "afterEdit": tabs_after_edit, "afterPrimary": tabs_after_primary, "confirmSeen": confirm_seen, "afterClose": tabs_after_close
+    }))
+
+    # UX-10 & ADD-2: Simultaneous FileSidebar + ReviewRail + ReviewDrawer + PdfPane across wide/short/narrow viewports
+    if page.locator(".lt-file-sidebar").evaluate("el => el.hidden"):
+        overflow_btn.click()
+        page.wait_for_timeout(100)
+        page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='files']").click()
+        page.wait_for_timeout(140)
+    if page.locator(".lt-review-rail").evaluate("el => el.hidden"):
+        page.click(".lt-review-btn")
+        page.wait_for_timeout(140)
+    if page.locator(".lt-review-drawer").evaluate("el => !el || el.hidden"):
+        overflow_btn.click()
+        page.wait_for_timeout(100)
+        page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='diff']").click()
+        page.wait_for_timeout(140)
+    if page.locator(".lt-pdf-pane").evaluate("el => el.hidden"):
+        page.click(".lt-toolbar .lt-toggle-btn[title*='PDF']")
+        page.wait_for_timeout(140)
+
+    layout_matrix = []
+    for vw, vh in [(1920, 1080), (1280, 800), (1280, 480), (900, 700), (740, 700), (500, 700)]:
+        page.set_viewport_size({"width": vw, "height": vh})
+        page.wait_for_timeout(180)
+        probe = page.evaluate("""() => {
+          const sels = [
+            ['sidebar', '.lt-file-sidebar'],
+            ['editor', '.lt-editor-col'],
+            ['pdf', '.lt-pdf-pane'],
+            ['drawer', '.lt-review-drawer']
+          ];
+          const rects = [];
+          for (const [name, sel] of sels) {
+            const el = document.querySelector(sel);
+            if (!el || el.hidden) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width > 0.5 && r.height > 0.5) {
+              rects.push({ name, left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+            }
+          }
+          const overlaps = [];
+          for (let i = 0; i < rects.length; i++) {
+            for (let j = i + 1; j < rects.length; j++) {
+              const a = rects[i], b = rects[j];
+              const hit = !(a.right <= b.left + 1 || b.right <= a.left + 1 || a.bottom <= b.top + 1 || b.bottom <= a.top + 1);
+              if (hit) overlaps.push([a.name, b.name, a, b]);
+            }
+          }
+          return {
+            vw: window.innerWidth,
+            vh: window.innerHeight,
+            scrollWidth: document.documentElement.scrollWidth,
+            overflow: document.documentElement.scrollWidth > window.innerWidth,
+            isNarrow: Boolean(document.querySelector('.lt-main-split')?.classList.contains('is-narrow')),
+            overlaps,
+            panelCount: rects.length
+          };
+        }""")
+        layout_matrix.append(probe)
+
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.wait_for_timeout(150)
+    page.evaluate("""() => {
+      document.querySelector('.lt-file-sidebar:not([hidden]) .lt-sidebar-header .lt-icon-btn:last-child')?.click();
+      document.querySelector('.lt-review-drawer:not([hidden]) .lt-icon-btn')?.click();
+    }""")
+    page.wait_for_timeout(120)
+    ux10_ok = all(
+        (not m["overflow"]) and len(m["overlaps"]) == 0 and m["panelCount"] >= 4 and (m["vw"] >= 760 or m["isNarrow"])
+        for m in layout_matrix
+    )
+    record("ux10_add2_simultaneous_panels_zero_overlap_and_overflow", ux10_ok, json.dumps(layout_matrix))
+
+    # UX-11: Full 3-pane (LaTeX + Tabs | Review Notes | PDF) resize stress + Draft Mode toggle/badge + rapid panel storm
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.wait_for_timeout(180)
+    # Open references.bib & sections/method.tex tabs alongside main.tex, plus Review Rail + PDF
+    if page.locator(".lt-review-rail").evaluate("el => el.hidden"):
+        page.click(".lt-review-btn")
+        page.wait_for_timeout(120)
+    if page.locator(".lt-pdf-pane").evaluate("el => el.hidden"):
+        page.click(".lt-toolbar .lt-toggle-btn[title*='PDF']")
+        page.wait_for_timeout(140)
+    page.locator(".lt-file-tabs-add").click()
+    page.wait_for_timeout(120)
+    page.locator(".lt-file-tabs-picker-item", has_text="references.bib").first.click()
+    page.wait_for_timeout(160)
+    page.locator(".lt-file-tabs-add").click()
+    page.wait_for_timeout(120)
+    page.locator(".lt-file-tabs-picker-item", has_text="method.tex").first.click()
+    page.wait_for_timeout(160)
+    page.locator(".lt-file-tab[data-rel='main.tex']").click()
+    page.wait_for_timeout(180)
+
+    # Toggle Fast Draft Mode ON via overflow menu -> amber Draft badge visible -> capture 3-pane screenshot
+    overflow_btn.click()
+    page.wait_for_timeout(120)
+    draft_item = page.locator(".lt-overflow-menu .lt-overflow-item[data-overflow-id='draft-mode']")
+    draft_item.click()
+    page.wait_for_timeout(160)
+    draft_on_state = page.evaluate("""() => {
+      const chip = document.querySelector('.lt-draft-mode-chip');
+      const item = document.querySelector(".lt-overflow-menu .lt-overflow-item[data-overflow-id='draft-mode']");
+      return {
+        chipVisible: Boolean(chip && !chip.hidden && chip.offsetParent !== null),
+        chipText: chip ? chip.textContent?.trim() : '',
+        ariaChecked: item ? item.getAttribute('aria-checked') : ''
+      };
+    }""")
+
+    shot_3pane = os.path.join(out_dir, "harness-3pane-review-pdf-tabs.png")
+    page.screenshot(path=shot_3pane)
+    results["screenshots"].append(shot_3pane)
+
+    # Drag BOTH .lt-split-divider (PDF <-> LaTeX+Review) AND .lt-rail-resizer (LaTeX <-> Review) at 1440x900
+    def _probe_3pane():
+        return page.evaluate("""() => {
+          const ed = document.querySelector('.cm-editor:not([hidden])');
+          const rail = document.querySelector('.lt-review-rail');
+          const pdf = document.querySelector('.lt-pdf-pane');
+          const er = ed ? ed.getBoundingClientRect() : { width: 0, right: 0 };
+          const rr = rail ? rail.getBoundingClientRect() : { width: 0, left: 0, right: 0 };
+          const pr = pdf ? pdf.getBoundingClientRect() : { width: 0, left: 0 };
+          return {
+            editorW: Math.round(er.width),
+            railW: Math.round(rr.width),
+            pdfW: Math.round(pr.width),
+            railNarrow: Boolean(rail && rail.classList.contains('lt-rail-narrow')),
+            noOverlapEdRail: er.right <= rr.left + 2,
+            noOverlapRailPdf: rr.right <= pr.left + 12,
+            overflow: document.documentElement.scrollWidth > window.innerWidth
+          };
+        }""")
+
+    p3_initial = _probe_3pane()
+    # Drag split divider right by +140px (giving LaTeX + Review more room)
+    div_box = page.locator(".lt-split-divider").bounding_box()
+    page.mouse.move(div_box["x"] + div_box["width"] / 2, div_box["y"] + div_box["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(div_box["x"] + 140, div_box["y"] + div_box["height"] / 2, steps=8)
+    page.mouse.up()
+    page.wait_for_timeout(140)
+    p3_after_div_right = _probe_3pane()
+
+    # Now drag rail resizer left by -90px (widening Review Notes cleanly!)
+    r_box = page.locator(".lt-rail-resizer").bounding_box()
+    page.mouse.move(r_box["x"] + r_box["width"] / 2, r_box["y"] + r_box["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(r_box["x"] - 90, r_box["y"] + r_box["height"] / 2, steps=8)
+    page.mouse.up()
+    page.wait_for_timeout(140)
+    p3_after_rail_wide = _probe_3pane()
+
+    # Drag split divider back left by -260px (making PDF wide while Review auto-clamps smoothly!)
+    div_box2 = page.locator(".lt-split-divider").bounding_box()
+    page.mouse.move(div_box2["x"] + div_box2["width"] / 2, div_box2["y"] + div_box2["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(div_box2["x"] - 260, div_box2["y"] + div_box2["height"] / 2, steps=8)
+    page.mouse.up()
+    page.wait_for_timeout(140)
+    p3_after_div_left = _probe_3pane()
+
+    # Double-click split divider to reset 50/50
+    page.locator(".lt-split-divider").dblclick()
+    page.wait_for_timeout(140)
+    p3_after_reset = _probe_3pane()
+
+    # Click Draft badge chip directly -> turns Draft Mode OFF
+    page.locator(".lt-draft-mode-chip").click()
+    page.wait_for_timeout(140)
+    draft_off_state = page.evaluate("""() => {
+      const chip = document.querySelector('.lt-draft-mode-chip');
+      const item = document.querySelector(".lt-overflow-menu .lt-overflow-item[data-overflow-id='draft-mode']");
+      return {
+        chipHidden: Boolean(!chip || chip.hidden),
+        ariaChecked: item ? item.getAttribute('aria-checked') : ''
+      };
+    }""")
+
+    # Rapid panel toggle storm (3 rounds of Files / Review / Diff / Diagnostics / Tabs / Modals)
+    for _ in range(3):
+        page.click(".lt-files-btn")
+        page.wait_for_timeout(40)
+        page.click(".lt-errors-btn")
+        page.wait_for_timeout(40)
+        page.click(".lt-review-btn")
+        page.wait_for_timeout(40)
+        page.locator(".lt-file-tab[data-rel='references.bib']").click()
+        page.wait_for_timeout(50)
+        page.locator(".lt-file-tab[data-rel='main.tex']").click()
+        page.wait_for_timeout(50)
+        page.click(".lt-files-btn")
+        page.wait_for_timeout(40)
+        page.click(".lt-errors-btn")
+        page.wait_for_timeout(40)
+        page.click(".lt-review-btn")
+        page.wait_for_timeout(40)
+    storm_after = page.evaluate("""() => ({
+      overflow: document.documentElement.scrollWidth > window.innerWidth,
+      activeTab: document.querySelector('.lt-file-tab.is-active')?.getAttribute('data-rel') || '',
+      openModals: Array.from(document.querySelectorAll('[aria-modal="true"]')).filter(el => !el.hidden && el.offsetParent !== null).length
+    })""")
+
+    # Clean up extra tabs & restore 1280x800 for remaining checks
+    for rel in ["references.bib", "sections/method.tex"]:
+        close_btn = page.locator(f".lt-file-tab[data-rel='{rel}'] .lt-file-tab-close")
+        if close_btn.count() > 0:
+            close_btn.first.click()
+            page.wait_for_timeout(90)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.wait_for_timeout(140)
+
+    ux11_ok = (
+        draft_on_state["chipVisible"]
+        and draft_on_state["ariaChecked"] == "true"
+        and draft_off_state["chipHidden"]
+        and draft_off_state["ariaChecked"] == "false"
+        and (not p3_initial["railNarrow"])
+        and p3_initial["railW"] >= 188
+        and p3_after_div_right["editorW"] + p3_after_div_right["railW"] > p3_initial["editorW"] + p3_initial["railW"] + 60
+        and (not p3_after_rail_wide["railNarrow"])
+        and p3_after_rail_wide["railW"] >= p3_after_div_right["railW"] + 50
+        and p3_after_div_left["pdfW"] > p3_after_div_right["pdfW"] + 150
+        and all(
+            (not p["overflow"]) and p["noOverlapEdRail"] and p["noOverlapRailPdf"]
+            for p in [p3_initial, p3_after_div_right, p3_after_rail_wide, p3_after_div_left, p3_after_reset]
+        )
+        and (not storm_after["overflow"])
+        and storm_after["activeTab"] == "main.tex"
+        and storm_after["openModals"] == 0
+    )
+    record("ux11_three_pane_resize_draft_mode_and_panel_storm", ux11_ok, json.dumps({
+        "draftOn": draft_on_state,
+        "draftOff": draft_off_state,
+        "p3Initial": p3_initial,
+        "p3DivRight": p3_after_div_right,
+        "p3RailWide": p3_after_rail_wide,
+        "p3DivLeft": p3_after_div_left,
+        "p3Reset": p3_after_reset,
+        "stormAfter": storm_after
+    }))
+
+    # ADD-5: AskAgentModal submit button disabled when prompt is empty/whitespace
+    page.locator(".lt-ask-agent-btn:visible").first.click()
+    page.wait_for_timeout(200)
+    page.fill(".lt-ask-agent-dialog textarea", "")
+    add5_empty = page.locator(".lt-ask-agent-dialog .lt-primary-btn").is_disabled()
+    page.fill(".lt-ask-agent-dialog textarea", "   \n  ")
+    add5_ws = page.locator(".lt-ask-agent-dialog .lt-primary-btn").is_disabled()
+    page.fill(".lt-ask-agent-dialog textarea", "Check theorem")
+    add5_filled = not page.locator(".lt-ask-agent-dialog .lt-primary-btn").is_disabled()
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(120)
+    record(
+        "add5_ask_agent_submit_disabled_when_empty_or_whitespace",
+        add5_empty and add5_ws and add5_filled,
+        json.dumps({"emptyDisabled": add5_empty, "wsDisabled": add5_ws, "filledEnabled": add5_filled})
+    )
 
     # 7) Zero raw {placeholder} leaks in rendered UI chrome
     placeholder_leaks = page.evaluate("""() => {

@@ -13,8 +13,11 @@ export interface CommandsDeps {
   toggleSidebar: () => void
   openOutlineTab: () => void
   toggleFocusMode: () => void
+  isFocusModeActive?: () => boolean
+  exitFocusMode?: () => void
   toggleSuggesting: () => void
   toggleSpellcheck: () => void
+  toggleDraftMode?: () => void
   setPdf2Up: (enabled: boolean) => void
   isPdf2Up: () => boolean
   setPdfFitPage: () => void
@@ -126,6 +129,16 @@ export function buildPaletteActions(deps: CommandsDeps): PaletteAction[] {
       keywords: ['spell', 'grammar', 'check'],
       run: () => deps.toggleSpellcheck()
     },
+    ...(deps.toggleDraftMode
+      ? [
+          {
+            id: 'toggle-draft-mode',
+            title: uiText('draftModeToggle'),
+            keywords: ['draft', 'fast', 'figures', 'images', 'speed', 'compile'],
+            run: () => deps.toggleDraftMode?.()
+          }
+        ]
+      : []),
     {
       id: 'new-from-template',
       title: uiText('newFromTemplate'),
@@ -259,11 +272,54 @@ export function buildPaletteActions(deps: CommandsDeps): PaletteAction[] {
   ]
 }
 
+function isElementVisible(el: Element): boolean {
+  const htmlEl = el as HTMLElement
+  if (htmlEl.hidden) return false
+  if (typeof htmlEl.closest === 'function' && htmlEl.closest('[hidden]')) return false
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && typeof Element !== 'undefined' && el instanceof Element) {
+    try {
+      const style = window.getComputedStyle(el)
+      if (style.display === 'none' || style.visibility === 'hidden') return false
+    } catch {
+      // Ignore in non-browser mocks
+    }
+  }
+  return true
+}
+
+function hasVisibleModal(): boolean {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false
+  const modals = document.querySelectorAll('[aria-modal="true"]')
+  for (const m of modals) {
+    if (isElementVisible(m)) return true
+  }
+  return false
+}
+
+function hasVisibleFloatingPopup(): boolean {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false
+  const popups = document.querySelectorAll(
+    '.lt-portal-popup, .lt-collab-popover, .lt-popover, .lt-context-menu, .lt-findbar, .cm-search, .cm-tooltip-autocomplete'
+  )
+  for (const p of popups) {
+    if (isElementVisible(p)) return true
+  }
+  return false
+}
+
 export function createKeyboardController(deps: CommandsDeps): () => void {
   const onWindowKeyDown = (e: KeyboardEvent) => {
     const activeEl = document.activeElement as HTMLElement | null
-    const inPdfFindInput = Boolean(activeEl?.closest('.lt-pdf-find-input'))
+    const inPdfFindInput = Boolean(activeEl?.closest?.('.lt-pdf-find-input'))
     const isMod = e.metaKey || e.ctrlKey
+
+    if (hasVisibleModal()) {
+      if (matchesShortcut(e, 'save')) {
+        e.preventDefault()
+        e.stopPropagation()
+      }
+      return
+    }
 
     // Mod-F inside PDF Find input or PDF pane opens/selects PDF Find
     if (isMod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
@@ -325,16 +381,17 @@ export function createKeyboardController(deps: CommandsDeps): () => void {
       return
     }
 
-    if (isEditableEventTarget(e.target) && !activeEl?.closest('.cm-editor')) {
-      return
-    }
-
     if (matchesShortcut(e, 'save')) {
       e.preventDefault()
       e.stopPropagation()
       void deps.saveActiveFile()
       return
     }
+
+    if (isEditableEventTarget(e.target) && !activeEl?.closest?.('.cm-editor')) {
+      return
+    }
+
     if (matchesShortcut(e, 'add-comment')) {
       e.preventDefault()
       deps.openReviewComposer('comment')
@@ -356,8 +413,25 @@ export function createKeyboardController(deps: CommandsDeps): () => void {
     }
   }
 
+  const onWindowKeyDownBubble = (e: KeyboardEvent) => {
+    if (
+      e.key === 'Escape' &&
+      !e.defaultPrevented &&
+      deps.isFocusModeActive?.() &&
+      !hasVisibleModal() &&
+      !hasVisibleFloatingPopup()
+    ) {
+      e.preventDefault()
+      deps.exitFocusMode?.()
+    }
+  }
+
   window.addEventListener('keydown', onWindowKeyDown, true)
-  return () => window.removeEventListener('keydown', onWindowKeyDown, true)
+  window.addEventListener('keydown', onWindowKeyDownBubble, false)
+  return () => {
+    window.removeEventListener('keydown', onWindowKeyDown, true)
+    window.removeEventListener('keydown', onWindowKeyDownBubble, false)
+  }
 }
 
 export function extractIssuesFromSnapshot(snapshot: BuildSnapshot | null): Issue[] {

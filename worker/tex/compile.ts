@@ -54,6 +54,8 @@ export interface CompileOptions {
   tex: TexDistributionInfo
   searchDirs: string[]
   useLatexmk: boolean
+  fastPass?: boolean
+  draftMode?: boolean
   outDir: string
   projectDir?: string
   overlayDir?: string
@@ -711,6 +713,136 @@ function buildEnv(options: CompileOptions, dir: string, aliasMap: Map<string, st
   }
 }
 
+interface CompileMetaRecord {
+  key?: string
+  cwdDir?: string
+  workDir?: string
+  workBaseDir?: string
+  overlayDir?: string
+  overlayBaseDir?: string
+  stageBaseDir?: string
+  overlays?: Record<string, string>
+}
+
+async function hashRelFile(baseDir: string | undefined, rel: string): Promise<string | null> {
+  if (!baseDir) return null
+  const abs = path.resolve(baseDir, rel)
+  if (!isInside(path.resolve(baseDir), abs)) return null
+  const buf = await readFile(abs).catch(() => null)
+  if (!buf) return null
+  return createHash('sha256').update(buf).digest('hex')
+}
+
+function rewritePathPrefix(rawPath: string, replacements: ReadonlyArray<[string, string]>, outDirResolved: string): string {
+  const norm = path.resolve(rawPath)
+  if (isInside(outDirResolved, norm)) return rawPath
+  for (const [fromPrefix, toPrefix] of replacements) {
+    if (norm === fromPrefix) return toPrefix
+    if (norm.startsWith(fromPrefix + path.sep)) {
+      return path.join(toPrefix, norm.slice(fromPrefix.length + 1))
+    }
+  }
+  return rawPath
+}
+
+async function normalizeLatexmkStateFiles({
+  outDir,
+  base,
+  prevMeta,
+  cwdDir,
+  workDir,
+  workBaseDir,
+  overlayDir,
+  overlayBaseDir,
+  stageBaseDir
+}: {
+  outDir: string
+  base: string
+  prevMeta: CompileMetaRecord | null
+  cwdDir: string
+  workDir?: string
+  workBaseDir?: string
+  overlayDir?: string
+  overlayBaseDir?: string
+  stageBaseDir: string
+}): Promise<void> {
+  if (!prevMeta?.cwdDir || prevMeta.cwdDir === cwdDir) return
+  const outDirResolved = path.resolve(outDir)
+  const rawPairs: Array<[string | undefined, string | undefined]> = [
+    [prevMeta.workBaseDir, workBaseDir ?? prevMeta.stageBaseDir ?? stageBaseDir],
+    [prevMeta.workDir, workDir ?? dirForMeta(prevMeta, stageBaseDir)],
+    [prevMeta.overlayBaseDir, overlayBaseDir ?? prevMeta.stageBaseDir ?? stageBaseDir],
+    [prevMeta.overlayDir, overlayDir ?? dirForMeta(prevMeta, stageBaseDir)],
+    [prevMeta.cwdDir, cwdDir]
+  ]
+  const seenFrom = new Set<string>()
+  const replacements: Array<[string, string]> = []
+  for (const [rawFrom, rawTo] of rawPairs) {
+    if (!rawFrom || !rawTo) continue
+    const fromP = path.resolve(rawFrom)
+    const toP = path.resolve(rawTo)
+    if (fromP === toP || seenFrom.has(fromP)) continue
+    seenFrom.add(fromP)
+    replacements.push([fromP, toP])
+  }
+  if (replacements.length === 0) return
+  replacements.sort((a, b) => b[0].length - a[0].length)
+
+  const fdbPath = path.join(outDir, `${base}.fdb_latexmk`)
+  const fdbText = await readFile(fdbPath, 'utf8').catch(() => null)
+  if (fdbText !== null) {
+    let changed = false
+    const nextLines = fdbText.split(/\r?\n/).map((line) => {
+      if (!line.includes('"')) return line
+      return line.replace(/"([^"]+)"/g, (full, quoted: string) => {
+        if (!path.isAbsolute(quoted)) return full
+        const next = rewritePathPrefix(quoted, replacements, outDirResolved)
+        if (next !== quoted) {
+          changed = true
+          return `"${next}"`
+        }
+        return full
+      })
+    })
+    if (changed) {
+      await writeFile(fdbPath, nextLines.join('\n')).catch(() => {})
+    }
+  }
+
+  const flsPath = path.join(outDir, `${base}.fls`)
+  const flsText = await readFile(flsPath, 'utf8').catch(() => null)
+  if (flsText !== null) {
+    let changed = false
+    const nextLines = flsText.split(/\r?\n/).map((line) => {
+      if (line.startsWith('PWD ')) {
+        const next = rewritePathPrefix(line.slice(4), replacements, outDirResolved)
+        if (next !== line.slice(4)) {
+          changed = true
+          return `PWD ${next}`
+        }
+      } else if (line.startsWith('INPUT ') || line.startsWith('OUTPUT ')) {
+        const sp = line.indexOf(' ')
+        const raw = line.slice(sp + 1)
+        if (path.isAbsolute(raw)) {
+          const next = rewritePathPrefix(raw, replacements, outDirResolved)
+          if (next !== raw) {
+            changed = true
+            return `${line.slice(0, sp + 1)}${next}`
+          }
+        }
+      }
+      return line
+    })
+    if (changed) {
+      await writeFile(flsPath, nextLines.join('\n')).catch(() => {})
+    }
+  }
+}
+
+function dirForMeta(prevMeta: CompileMetaRecord, fallbackStageBase: string): string {
+  return prevMeta.stageBaseDir ?? fallbackStageBase
+}
+
 async function compileOnce(
   options: CompileOptions,
   format: PreparedFormat | null,
@@ -738,15 +870,29 @@ async function compileOnce(
   const baseHash = createHash('sha256').update(base).digest('hex').slice(0, 12)
   const engineCommand = options.tools[options.engine]
   const missingEngine = engineCommand ? null : options.engine
+  const auxPathForFast = path.join(outDir, `${base}.aux`)
+  const useFastDirect = Boolean(
+    options.fastPass &&
+      !options.forceRebuild &&
+      !options.trustProjectLatexmkrc &&
+      (await exists(auxPathForFast))
+  )
+  const latexmkBin = options.useLatexmk && !useFastDirect ? options.tools.latexmk : null
   if (missingEngine) {
     toolError = `${options.engine} is not installed.`
-  } else if (options.useLatexmk && options.tools.latexmk) {
+  } else if (latexmkBin) {
     const rc = latexmkRcArgs({ dir, trustProjectRc: Boolean(options.trustProjectLatexmkrc) })
     const metaPath = path.join(outDir, `.lumen-compile-meta-${baseHash}.json`)
     const overlayFiles =
       options.overlayFiles !== undefined
         ? [...new Set(options.overlayFiles)].sort()
         : await listOverlayFiles(options.overlayDir)
+    const hasOverlayBase = Boolean(
+      options.overlayBaseDir && options.projectDir && options.overlayBaseDir !== options.overlayDir
+    )
+    const ovReadBase = hasOverlayBase ? options.overlayBaseDir! : options.overlayDir
+    const stageBaseDir = hasOverlayBase ? options.projectDir! : dir
+
     const metaKey = createHash('sha256')
       .update(
         JSON.stringify({
@@ -755,17 +901,70 @@ async function compileOnce(
           latexmk: options.tools.latexmk,
           shellEscape: options.shellEscape,
           trustProjectLatexmkrc: Boolean(options.trustProjectLatexmkrc),
+          draftMode: Boolean(options.draftMode),
           rc,
-          formatName: format?.name ?? null,
-          cwdDir,
-          overlayFiles
+          formatName: format?.name ?? null
         })
       )
       .digest('hex')
     const prevMeta = await readFile(metaPath, 'utf8')
-      .then((s) => JSON.parse(s) as { key?: string })
+      .then((s) => JSON.parse(s) as CompileMetaRecord)
       .catch(() => null)
-    const forceRebuild = Boolean(options.forceRebuild) || prevMeta?.key !== metaKey
+
+    const currOverlayEntries = await Promise.all(
+      overlayFiles.map(async (rel) => [rel, (await hashRelFile(ovReadBase, rel)) ?? 'missing'] as const)
+    )
+    const currOverlays: Record<string, string> = {}
+    for (const [rel, sha] of currOverlayEntries) currOverlays[rel] = sha
+
+    let forceRebuild = Boolean(options.forceRebuild) || prevMeta?.key !== metaKey
+    if (!forceRebuild) {
+      const prevOverlays = prevMeta?.overlays ?? {}
+      // 1. Removed overlays: content-identical save (disk === prevOverlaySha) preserves incremental state;
+      //    revert/discard or external disk edit (disk !== prevOverlaySha) MUST trigger rebuild (-g) even on older mtime.
+      const removedRels = Object.keys(prevOverlays).filter((rel) => !(rel in currOverlays))
+      if (removedRels.length > 0) {
+        const diskHashes = await Promise.all(removedRels.map((rel) => hashRelFile(stageBaseDir, rel)))
+        for (let i = 0; i < removedRels.length; i += 1) {
+          if (diskHashes[i] !== prevOverlays[removedRels[i]]) {
+            forceRebuild = true
+            break
+          }
+        }
+      }
+      // 2. When workDir is NOT active (direct compileDocument with overlayDir only), added/modified overlays
+      //    whose content differs from disk/previous must force -g so latexmk discovers the overlay file.
+      if (!forceRebuild && !options.workDir && overlayFiles.length > 0) {
+        for (const rel of overlayFiles) {
+          if (rel in prevOverlays) {
+            if (prevOverlays[rel] !== currOverlays[rel]) {
+              forceRebuild = true
+              break
+            }
+          } else {
+            const diskSha = await hashRelFile(stageBaseDir, rel)
+            if (diskSha !== currOverlays[rel]) {
+              forceRebuild = true
+              break
+            }
+          }
+        }
+      }
+    }
+
+    if (!forceRebuild) {
+      await normalizeLatexmkStateFiles({
+        outDir,
+        base,
+        prevMeta,
+        cwdDir,
+        workDir: options.workDir,
+        workBaseDir: options.workBaseDir,
+        overlayDir: options.overlayDir,
+        overlayBaseDir: options.overlayBaseDir,
+        stageBaseDir
+      })
+    }
 
     const args = buildLatexmkArgs({
       engine: options.engine,
@@ -782,7 +981,7 @@ async function compileOnce(
     if (outDir === dir && outDir !== cwdDir && !args.some((a) => a.startsWith('-outdir='))) {
       args.splice(args.length - 1, 0, `-outdir=${outDir}`)
     }
-    const result = await runProcessWithGroupKill(options.tools.latexmk, args, {
+    const result = await runProcessWithGroupKill(latexmkBin, args, {
       cwd: cwdDir,
       env,
       signal: options.signal,
@@ -791,7 +990,17 @@ async function compileOnce(
     })
     steps.push({ tool: 'latexmk', code: result.code, timedOut: result.timedOut, output: result.output.slice(-4000) })
     if (!result.aborted && !result.timedOut && result.code === 0) {
-      await writeFile(metaPath, JSON.stringify({ key: metaKey })).catch(() => {})
+      const nextMeta: CompileMetaRecord = {
+        key: metaKey,
+        cwdDir,
+        ...(options.workDir ? { workDir: options.workDir } : {}),
+        ...(options.workBaseDir ? { workBaseDir: options.workBaseDir } : {}),
+        ...(options.overlayDir ? { overlayDir: options.overlayDir } : {}),
+        ...(options.overlayBaseDir ? { overlayBaseDir: options.overlayBaseDir } : {}),
+        stageBaseDir,
+        overlays: currOverlays
+      }
+      await writeFile(metaPath, JSON.stringify(nextMeta)).catch(() => {})
     }
     if (result.code !== 0 && !(await exists(logPath))) toolError = result.output.trim().slice(-2000)
   } else {
