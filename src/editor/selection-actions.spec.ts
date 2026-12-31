@@ -320,3 +320,32 @@ test('context menu offers smart-convert for selected table/URL in .tex files and
     'BibTeX selection must not trigger smart-convert'
   )
 })
+
+test('context menu includes Toggle comment, Indent/Outdent, Re-indent, Wrap in environment, and contextual Align table', () => {
+  const tableDoc = '\\begin{tabular}{ll}\n  A & B \\\\\n  Longer & C \\\\\n\\end{tabular}'
+  const posInTable = tableDoc.indexOf('Longer')
+  const state = EditorState.create({
+    doc: tableDoc,
+    selection: { anchor: posInTable },
+    extensions: [selectionActionsExtension({ isTexFile: () => true })]
+  })
+  const items = buildEditorContextMenuItems({ state } as unknown as EditorView, posInTable)
+  const ids = new Set(items.filter((i): i is Extract<typeof i, { id: string }> => 'id' in i).map((i) => i.id))
+  assert.equal(ids.has('toggle-comment'), true)
+  assert.equal(ids.has('indent-more'), true)
+  assert.equal(ids.has('indent-less'), true)
+  assert.equal(ids.has('reindent-selection'), true)
+  assert.equal(ids.has('wrap-environment'), true)
+  assert.equal(ids.has('align-table'), true)
+
+  // Outside a table, align-table stays out of the menu while comment & indent remain
+  const plainState = EditorState.create({
+    doc: 'Hello world',
+    selection: { anchor: 2 },
+    extensions: [selectionActionsExtension({ isTexFile: () => true })]
+  })
+  const plainItems = buildEditorContextMenuItems({ state: plainState } as unknown as EditorView, 2)
+  const plainIds = new Set(plainItems.filter((i): i is Extract<typeof i, { id: string }> => 'id' in i).map((i) => i.id))
+  assert.equal(plainIds.has('toggle-comment'), true)
+  assert.equal(plainIds.has('align-table'), false)
+})

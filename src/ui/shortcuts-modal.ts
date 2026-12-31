@@ -22,6 +22,8 @@ function groupTitle(group: ShortcutGroup): string {
   switch (group) {
     case 'Write':
       return uiText('shortcutsGroupWrite')
+    case 'Edit':
+      return uiText('shortcutsGroupEdit')
     case 'Review':
       return uiText('shortcutsGroupReview')
     case 'Build':

@@ -884,6 +884,8 @@ process.stdin.on('end', () => {
       await fs.writeFile(sshLog, '')
       await fs.writeFile(path.join(hostDir, 'sections', 'extra.tex'), '% edited on host disk (longer)\n')
       await waitForOp((ops) => ops.some((o) => o.op === 'read_tex' && o.rel === 'sections/extra.tex'))
+      // Let Poll 2 finish committing remoteStats for sections/extra.tex before latex.update bumps pollGen
+      await new Promise((r) => setTimeout(r, 60))
 
       // 2. Keep an active overlay on main.tex so pollRemoteInputs calls read_tex when host disk changes;
       //    when pollGen increments while read_tex is in flight, Poll 3 must NOT commit pendingStats
@@ -1508,5 +1510,71 @@ process.exit(0);
   } finally {
     process.env.PATH = origPath
     await fs.rm(sshTmp, { recursive: true, force: true })
+  }
+})
+
+test('Instant Resume: warm lingering build re-attaches immediately without locate scan or duplicate compile', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-warm-resume-'))
+  const mainTex = path.join(dir, 'main.tex')
+  const initialDoc = '\\documentclass{article}\n\\begin{document}\nWarm resume hello world.\n\\end{document}\n'
+  await fs.writeFile(mainTex, initialDoc)
+
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own', 'secrets:own'],
+    settings: { autoCompile: false },
+    results: {
+      'workspace.list': {
+        workspaces: [{ id: 'ws-warm', kind: 'worktree', name: 'warm', path: dir, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'workspace.readContext': { workspaceId: 'ws-warm', displayName: 'warm', branch: 'main', terminals: [] }
+    }
+  })
+
+  const worker = await mountWorker(workerMain, { host })
+  try {
+    // 1. First attach locates the file normally
+    const att1 = (await worker.request('latex.attach', { text: initialDoc })) as {
+      sessionId: string
+      rel: string
+      state: { version: number; status: string }
+    }
+    assert.ok(att1.sessionId)
+    assert.equal(att1.rel, 'main.tex')
+
+    // Wait for initial attach build attempt to settle so build.result is populated
+    let st = att1.state
+    for (let i = 0; i < 10 && (st.status === 'idle' || st.status === 'compiling'); i += 1) {
+      st = (await worker.request('latex.wait', { sessionId: att1.sessionId, since: st.version })) as typeof st
+    }
+
+    // Also make an unsaved edit via latex.update before detaching (simulates switching Orca tabs mid-edit)
+    const unsavedDoc = '\\documentclass{article}\n\\begin{document}\nWarm resume unsaved draft!\n\\end{document}\n'
+    await worker.request('latex.update', { sessionId: att1.sessionId, text: unsavedDoc })
+
+    // 2. Detach (simulates Orca unmounting the hidden isolated iframe when switching away)
+    await worker.request('latex.detach', { sessionId: att1.sessionId })
+
+    const listCallsBeforeResume = host.callsOf('workspace.list').length
+    // 3. Re-attach with the unsaved text -> must hit warm lingering build in memory (0 workspace.list / locate calls!)
+    const att2 = (await worker.request('latex.attach', { text: unsavedDoc })) as {
+      sessionId: string
+      rel: string
+      projectDir: string
+      state: { version: number }
+    }
+    assert.ok(att2.sessionId)
+    assert.notEqual(att2.sessionId, att1.sessionId)
+    assert.equal(att2.rel, 'main.tex')
+    assert.equal(att2.projectDir, dir)
+    assert.equal(
+      host.callsOf('workspace.list').length,
+      listCallsBeforeResume,
+      'warm re-attach must match lingering build in memory without running locate() / workspace.list'
+    )
+    await worker.request('latex.detach', { sessionId: att2.sessionId })
+  } finally {
+    await worker.deactivate()
+    await fs.rm(dir, { recursive: true, force: true })
   }
 })

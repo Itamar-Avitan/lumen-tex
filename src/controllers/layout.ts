@@ -1,6 +1,7 @@
 import type { EditorView } from '@codemirror/view'
 import type { PluginPanelEvents } from 'orca'
 import { checkAndRefreshLocale, onLocaleChange, uiText } from '../i18n/index'
+import { normalizeCiteFormatSettings, type CiteFormatSettings } from '../latex/cite-format'
 import { computeVenueBudgetStatus, detectVenueBudget, type VenueBudgetStatus } from '../latex/venues'
 import type { BeamerPresenterController } from '../ui/beamer-presenter'
 import {
@@ -19,15 +20,18 @@ import {
   type OutlineHeatmapMeta,
   type PdfLayoutMode,
   type PdfPaneController,
+  type PdfPlace,
   type PdfReaderMode,
   type PdfZoomMode
 } from '../ui/pdf-pane'
-import { createToolbar, type EditorMode, type ToolbarController, type VenueBudgetOverride } from '../ui/toolbar'
+import { createToolbar, type EditAction, type EditorMode, type ToolbarController, type VenueBudgetOverride } from '../ui/toolbar'
 import { createFileSidebar, type FileSidebarController } from '../ui/file-sidebar'
 
 export type Mode = 'split' | 'editor' | 'pdf'
 
 const MODE_PREF_KEY = 'lumen-tex:mode'
+const EDITOR_MODE_PREF_KEY = 'lumen-tex:editor-mode'
+const SMART_INDENT_PREF_KEY = 'lumen-tex:smart-indent'
 const PDF_VISIBLE_PREF_KEY = 'lumen-tex:pdf-visible'
 const SPLIT_RATIO_PREF_KEY = 'lumen-tex:split-ratio'
 const SESSION_PREFIX = 'lumen-tex:session:'
@@ -36,13 +40,23 @@ const DOC_SESSION_PREFIX = 'lumen-tex:doc:'
 export interface PersistedProjectSession {
   activeRel?: string
   openTabs?: string[]
+  editorMode?: EditorMode
   sidebarOpen?: boolean
   sidebarTab?: 'files' | 'outline'
+  reviewOpen?: boolean
+  pdfVisible?: boolean
+  splitRatio?: number
   spellcheck?: boolean
+  smartIndent?: boolean
+  primaryCursor?: { anchor: number; head: number }
+  primaryScrollTop?: number
+  hasBuiltPdf?: boolean
   pdfZoom?: PdfZoomMode
   pdfPage?: number
+  pdfPlace?: PdfPlace
   readerMode?: PdfReaderMode
   layoutMode?: PdfLayoutMode
+  updatedAt?: number
 }
 
 export interface PersistedDocSession {
@@ -68,6 +82,31 @@ export function writeBoolPref(key: string, value: boolean): void {
   } catch {
     // Ignore storage unavailability
   }
+}
+
+export function readEditorModePref(): EditorMode {
+  try {
+    const raw = localStorage.getItem(EDITOR_MODE_PREF_KEY)
+    return raw === 'code' || raw === 'visual' ? raw : 'visual'
+  } catch {
+    return 'visual'
+  }
+}
+
+export function writeEditorModePref(mode: EditorMode): void {
+  try {
+    localStorage.setItem(EDITOR_MODE_PREF_KEY, mode)
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function readSmartIndentPref(): boolean {
+  return readBoolPref(SMART_INDENT_PREF_KEY, true)
+}
+
+export function writeSmartIndentPref(enabled: boolean): void {
+  writeBoolPref(SMART_INDENT_PREF_KEY, enabled)
 }
 
 export function readModePref(): Mode {
@@ -150,10 +189,12 @@ export function writeProjectSession(projectKey: string, patch: Partial<Persisted
   if (!projectKey) return
   try {
     const current = readProjectSession(projectKey)
-    const next = { ...current, ...patch }
+    const next = { ...current, ...patch, updatedAt: Date.now() }
     localStorage.setItem(`${SESSION_PREFIX}${projectKey}`, JSON.stringify(next))
     if (typeof orca !== 'undefined' && orca.storage?.set) {
-      void orca.storage.set(`${SESSION_PREFIX}${projectKey}`, next).catch(() => undefined)
+      void orca.storage
+        .set(`${SESSION_PREFIX}${projectKey}`, next as unknown as Parameters<typeof orca.storage.set>[1])
+        .catch(() => undefined)
     }
   } catch {
     // Ignore storage unavailability
@@ -162,12 +203,20 @@ export function writeProjectSession(projectKey: string, patch: Partial<Persisted
 
 export async function hydrateProjectSessionFromStorage(projectKey: string): Promise<PersistedProjectSession> {
   const local = readProjectSession(projectKey)
-  if (Object.keys(local).length > 0 || !projectKey) return local
+  if (!projectKey) return local
   try {
     if (typeof orca !== 'undefined' && orca.storage?.get) {
       const remote = await orca.storage.get(`${SESSION_PREFIX}${projectKey}`)
       if (remote && typeof remote === 'object') {
-        const merged = remote as PersistedProjectSession
+        const rem = remote as PersistedProjectSession
+        const localTs = typeof local.updatedAt === 'number' ? local.updatedAt : 0
+        const remTs = typeof rem.updatedAt === 'number' ? rem.updatedAt : 0
+        const merged: PersistedProjectSession =
+          Object.keys(local).length === 0
+            ? rem
+            : remTs >= localTs
+              ? { ...local, ...rem }
+              : { ...rem, ...local }
         try {
           localStorage.setItem(`${SESSION_PREFIX}${projectKey}`, JSON.stringify(merged))
         } catch {
@@ -260,6 +309,7 @@ export interface SplitLayoutDeps {
   dividerEl: HTMLElement
   getPdfPane: () => PdfPaneController | null
   onPdfVisibleChanged?: (visible: boolean) => void
+  onSplitRatioChanged?: (ratio: number) => void
   onModeChanged?: (mode: Mode) => void
   onFocusModeChanged?: (active: boolean) => void
 }
@@ -268,8 +318,9 @@ export interface SplitLayoutController {
   getMode(): Mode
   isPdfVisible(): boolean
   getSplitRatio(): number
+  setSplitRatio(ratio: number, opts?: { persist?: boolean }): void
   setPreferredMode(mode: Mode): void
-  setPdfPaneVisible(visible: boolean): void
+  setPdfPaneVisible(visible: boolean, opts?: { persist?: boolean }): void
   toggleEditorMode(): void
   applySplitLayout(): void
   setFocusModeVisual(active: boolean): void
@@ -467,6 +518,8 @@ export interface ManagedToolbarDeps {
   setModeOnViews: (mode: EditorMode) => void
   setSuggestingMode: (next: boolean) => void
   setSpellcheckEnabled: (enabled: boolean) => void
+  setSmartIndentEnabled?: (enabled: boolean) => void
+  runEditAction?: (action: EditAction) => void
   setDraftMode?: (enabled: boolean) => void
   togglePdf: () => void
   toggleFiles: () => void
@@ -500,9 +553,12 @@ export function mountManagedToolbar(deps: ManagedToolbarDeps): ToolbarController
     onModeChange: (mode) => {
       deps.setEditorMode(mode)
       deps.setModeOnViews(mode)
+      tb.setMode(mode)
     },
     onSuggestingChange: deps.setSuggestingMode,
     onToggleSpellcheck: deps.setSpellcheckEnabled,
+    onToggleSmartIndent: deps.setSmartIndentEnabled,
+    onEditAction: deps.runEditAction,
     onToggleDraftMode: deps.setDraftMode,
     onTogglePdf: deps.togglePdf,
     onToggleFiles: deps.toggleFiles,
@@ -607,6 +663,7 @@ export function mountManagedPdfPane(deps: ManagedPdfPaneDeps): PdfPaneController
     initialReaderMode: savedSess.readerMode,
     initialLayoutMode: savedSess.layoutMode,
     initialZoomMode: savedSess.pdfZoom,
+    suppressWelcome: Boolean(savedSess.hasBuiltPdf),
     initialResolvedTheme: deps.getResolvedTheme(),
     onInverseSync: deps.onInverseSync,
     onOpenDiagnostics: deps.onOpenDiagnostics,
@@ -628,7 +685,7 @@ export function mountManagedPdfPane(deps: ManagedPdfPaneDeps): PdfPaneController
       const place = pane.getPlace()
       writeProjectSession(pk, {
         ...(zm !== undefined ? { pdfZoom: zm } : {}),
-        ...(place ? { pdfPage: place.index + 1 } : {})
+        ...(place ? { pdfPage: place.index + 1, pdfPlace: place } : {})
       })
     },
     onPresentBeamer: deps.onPresentBeamer,
@@ -671,13 +728,37 @@ export function applyPersistedUiState(opts: {
   fileSidebar: FileSidebarController
   pane: PdfPaneController
   setSpellcheck: (on: boolean) => void
+  setSmartIndent?: (on: boolean) => void
+  setEditorMode?: (mode: EditorMode) => void
+  setPdfVisible?: (visible: boolean) => void
+  setSplitRatio?: (ratio: number) => void
+  setReviewOpen?: (open: boolean) => void
 }): void {
   if (typeof opts.persisted.sidebarOpen === 'boolean') opts.fileSidebar.setOpen(opts.persisted.sidebarOpen)
   if (opts.persisted.sidebarTab) opts.fileSidebar.setActiveTab?.(opts.persisted.sidebarTab)
   if (typeof opts.persisted.spellcheck === 'boolean') opts.setSpellcheck(opts.persisted.spellcheck)
+  if (typeof opts.persisted.smartIndent === 'boolean') opts.setSmartIndent?.(opts.persisted.smartIndent)
+  if (opts.persisted.editorMode === 'visual' || opts.persisted.editorMode === 'code') {
+    opts.setEditorMode?.(opts.persisted.editorMode)
+  }
+  if (typeof opts.persisted.splitRatio === 'number' && Number.isFinite(opts.persisted.splitRatio)) {
+    opts.setSplitRatio?.(opts.persisted.splitRatio)
+  }
+  if (typeof opts.persisted.pdfVisible === 'boolean') {
+    opts.setPdfVisible?.(opts.persisted.pdfVisible)
+  }
+  if (typeof opts.persisted.reviewOpen === 'boolean') {
+    opts.setReviewOpen?.(opts.persisted.reviewOpen)
+  }
   if (opts.persisted.readerMode) opts.pane.setReaderMode(opts.persisted.readerMode)
   if (opts.persisted.layoutMode) opts.pane.setLayoutMode?.(opts.persisted.layoutMode)
   if (opts.persisted.pdfZoom !== undefined) opts.pane.setZoomMode?.(opts.persisted.pdfZoom)
+  if (opts.persisted.hasBuiltPdf) opts.pane.setSuppressWelcome?.(true)
+  if (opts.persisted.pdfPlace) {
+    opts.pane.setPlace(opts.persisted.pdfPlace)
+  } else if (typeof opts.persisted.pdfPage === 'number' && opts.persisted.pdfPage > 1) {
+    opts.pane.setPlace({ index: Math.max(0, Math.round(opts.persisted.pdfPage) - 1), fraction: 0, left: 0, zoom: 'fit' })
+  }
 }
 
 export function bindHostLifecycleListeners(opts: {
@@ -776,6 +857,8 @@ export interface HostSyncedSettings {
   agentEditLens: boolean
   layoutDiffFlash: boolean
   draftMode: boolean
+  autoOpenErrorsDrawer: boolean
+  citeFormatSettings: CiteFormatSettings
 }
 
 export async function syncHostTypographyAndSpellcheck(
@@ -804,8 +887,19 @@ export async function syncHostTypographyAndSpellcheck(
     const layoutDiffFlash =
       allSettings && typeof allSettings.layoutDiffFlash === 'boolean' ? allSettings.layoutDiffFlash : true
     const draftMode = allSettings && typeof allSettings.draftMode === 'boolean' ? allSettings.draftMode : false
+    const autoOpenErrorsDrawer =
+      allSettings && typeof allSettings.autoOpenErrorsDrawer === 'boolean' ? allSettings.autoOpenErrorsDrawer : false
+    const citeFormatSettings = normalizeCiteFormatSettings(allSettings)
     onSpellcheck(spellcheck)
-    onSettings?.({ spellcheck, reviewAuthor, agentEditLens, layoutDiffFlash, draftMode })
+    onSettings?.({
+      spellcheck,
+      reviewAuthor,
+      agentEditLens,
+      layoutDiffFlash,
+      draftMode,
+      autoOpenErrorsDrawer,
+      citeFormatSettings
+    })
   } catch {
     // Ignore settings errors in harnesses
   }
@@ -906,6 +1000,9 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
 
   const stopDrag = () => {
     if (!dragging) return
+    if (dragging) {
+      deps.onSplitRatioChanged?.(splitRatio)
+    }
     dragging = false
     if (pointerId >= 0) {
       try {
@@ -937,6 +1034,7 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
       splitRatio = next
       writeSplitRatio(next)
       applySplitLayout()
+      deps.onSplitRatioChanged?.(next)
     }
   }
 
@@ -945,6 +1043,7 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
     splitRatio = 0.5
     writeSplitRatio(0.5)
     applySplitLayout()
+    deps.onSplitRatioChanged?.(0.5)
   }
 
   const onResize = () => applySplitLayout()
@@ -977,6 +1076,15 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
     getMode: () => preferredMode,
     isPdfVisible: () => pdfVisible,
     getSplitRatio: () => splitRatio,
+    setSplitRatio(ratio: number, opts?: { persist?: boolean }) {
+      const clamped = Math.max(0.22, Math.min(0.78, ratio))
+      splitRatio = clamped
+      if (opts?.persist !== false) {
+        writeSplitRatio(clamped)
+        deps.onSplitRatioChanged?.(clamped)
+      }
+      applySplitLayout()
+    },
     setPreferredMode(mode: Mode) {
       preferredMode = mode
       writeModePref(mode)
@@ -988,15 +1096,15 @@ export function createSplitLayoutController(deps: SplitLayoutDeps): SplitLayoutC
       applySplitLayout()
       deps.onModeChanged?.(mode)
     },
-    setPdfPaneVisible(visible: boolean) {
+    setPdfPaneVisible(visible: boolean, opts?: { persist?: boolean }) {
       pdfVisible = visible
-      writePdfVisiblePref(visible)
+      if (opts?.persist !== false) writePdfVisiblePref(visible)
       if (visible && preferredMode === 'editor') {
         preferredMode = 'split'
-        writeModePref('split')
+        if (opts?.persist !== false) writeModePref('split')
       }
       applySplitLayout()
-      deps.onPdfVisibleChanged?.(visible)
+      if (opts?.persist !== false) deps.onPdfVisibleChanged?.(visible)
     },
     toggleEditorMode() {
       if (!pdfVisible || preferredMode === 'editor') {

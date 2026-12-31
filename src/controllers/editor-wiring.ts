@@ -1,20 +1,29 @@
+import { copyLineDown, deleteLine, indentLess, indentMore, moveLineDown, moveLineUp, toggleComment } from '@codemirror/commands'
 import type { EditorState, Extension } from '@codemirror/state'
-import { keymap, EditorView } from '@codemirror/view'
+import { EditorView } from '@codemirror/view'
 import { diagnosticsExtension } from '../editor/diagnostics'
 import { imageLoader } from '../editor/image-loader'
 import { pictureRenderer } from '../editor/picture-spec'
-import { insertBlock, insertInlineMath, insertLink, insertSnippet, jumpToLine, setHeading, toggleFormat } from '../editor/commands'
+import { insertBlock, insertInlineMath, insertLink, insertList, insertSnippet, jumpToLine, setHeading, toggleFormat } from '../editor/commands'
 import type { JumpTarget } from '../editor/jump-target'
-import { createEditor, isTexFile as editorIsTexFile, setMode, setSpellcheck, type Mode } from '../editor/setup'
+import { alignTableColumns, reindentLatexSelection, wrapInEnvironment } from '../editor/latex-edit'
+import { createEditor, isTexFile as editorIsTexFile, setMode, setSmartIndent, setSpellcheck, type Mode } from '../editor/setup'
 import { uiText } from '../i18n/index'
 import { imageName, isImageFile, type ImageStore } from '../images'
+import {
+  computeCitationInsertion,
+  DEFAULT_CITE_FORMAT_SETTINGS,
+  describeCiteFormatPreview,
+  detectCiteBraceContext,
+  type CiteFormatSettings
+} from '../latex/cite-format'
 import { addBooktabsPackage, detectSmartPaste, wrapImageAsFigure, type SmartPasteMatch } from '../latex/paste-transforms'
 import type { CitationEntry, Issue, IssueQuickFix, Loc, TexLocation } from '../protocol'
 import type { AgentLensOptions } from '../editor/agent-lens'
 import { smartPasteActionLabel, type EditorActionsHost } from '../editor/selection-actions'
 import { createCiteModal, type CiteModalController, type CiteResolveOutput, type CrossrefSearchResult } from '../ui/cite-modal'
 import { createIcon } from '../ui/icons'
-import type { FormatAction, ToolbarController } from '../ui/toolbar'
+import type { EditAction, FormatAction, ToolbarController } from '../ui/toolbar'
 
 export function buildEditorActionsHost(opts: {
   getActiveView: () => EditorView
@@ -26,6 +35,7 @@ export function buildEditorActionsHost(opts: {
   openReviewComposer: (mode: 'comment' | 'suggestion') => void
   openCiteModal: (opts?: { initialQuery?: string }) => void
   onSmartConvertSelection?: (view: EditorView, from: number, to: number, text: string) => void | Promise<void>
+  getCiteFormatSettings?: () => CiteFormatSettings
   openAskAgentForSelection: () => void
   syncForward: (line?: number) => Promise<void>
   jumpToTarget: (target: JumpTarget) => Promise<void>
@@ -42,6 +52,7 @@ export function buildEditorActionsHost(opts: {
       opts.openCiteModal({ initialQuery })
     },
     onSmartConvertSelection: opts.onSmartConvertSelection,
+    getCiteFormatSettings: opts.getCiteFormatSettings,
     onAskAgent: () => opts.openAskAgentForSelection(),
     canJumpToPdf: () => ({ ok: opts.hasPdf(), reason: opts.hasPdf() ? undefined : uiText('noCompiledPdfYet') }),
     syncForward: (line) => opts.syncForward(line),
@@ -103,6 +114,7 @@ export async function pickFromZoteroAndInsert(opts: {
   view: EditorView
   query?: string
   insertCite?: boolean
+  citeFormatSettings?: CiteFormatSettings
   showToast: (message: string, variant?: 'info' | 'success' | 'error') => void
 }): Promise<string[]> {
   try {
@@ -117,9 +129,18 @@ export async function pickFromZoteroAndInsert(opts: {
     const keys = res?.keys ?? []
     if (opts.insertCite !== false && keys.length > 0) {
       const sel = opts.view.state.selection.main
-      const citeText = `\\cite{${keys.join(', ')}}`
-      opts.view.dispatch({ changes: { from: sel.from, to: sel.to, insert: citeText }, userEvent: 'input.cite' })
-      opts.view.focus()
+      const { insert } = computeCitationInsertion({
+        docText: opts.view.state.doc.toString(),
+        from: sel.from,
+        to: sel.to,
+        keys,
+        settings: opts.citeFormatSettings ?? DEFAULT_CITE_FORMAT_SETTINGS,
+        source: 'zotero'
+      })
+      if (insert !== null) {
+        opts.view.dispatch({ changes: { from: sel.from, to: sel.to, insert }, userEvent: 'input.cite' })
+        opts.view.focus()
+      }
     }
     return keys
   } catch {
@@ -217,7 +238,6 @@ export function buildSharedEditorExtensions(opts: {
   return [
     imageLoader.of(opts.imageStore),
     pictureRenderer.of(opts.pictureStore),
-    keymap.of([{ key: 'Mod-Shift-l', run: () => { opts.onSyncForward(); return true } }]),
     EditorView.domEventHandlers({
       paste(event, view) {
         if (view.state.readOnly) return false
@@ -434,6 +454,7 @@ export interface EditorWiringDeps {
   getCitations?: () => readonly CitationEntry[]
   getBibFiles?: () => readonly string[]
   getPackages?: () => readonly string[]
+  getCiteFormatSettings?: () => CiteFormatSettings
   pastePillHostEl?: HTMLElement | null
   getActiveRel: () => string
   getActiveView: () => EditorView
@@ -448,6 +469,8 @@ export interface EditorWiringDeps {
   onAfterBibChange?: () => void
   showToast: (message: string, variant?: 'info' | 'success' | 'error') => void
   onSpellcheckChanged?: (enabled: boolean) => void
+  initialSmartIndent?: boolean
+  onSmartIndentChanged?: (enabled: boolean) => void
   onWordStatsChanged?: (stats: WordStatsResult) => void
 }
 
@@ -455,11 +478,15 @@ export interface EditorWiringController {
   isSpellcheckEnabled(): boolean
   setSpellcheckEnabled(enabled: boolean, opts?: { persist?: boolean }): void
   toggleSpellcheck(): void
+  isSmartIndentEnabled(): boolean
+  setSmartIndentEnabled(enabled: boolean, opts?: { persist?: boolean }): void
+  toggleSmartIndent(): void
   updateWordStats(): void
   scheduleWordStatsUpdate(delayMs?: number): void
   insertSymbol(cmd: string): void
   insertTableSize(rows: number, cols: number): void
   runFormatAction(action: FormatAction): void
+  runEditAction(action: EditAction): void
   jumpToTarget(target: JumpTarget): Promise<void>
   openCiteModal(opts?: { initialQuery?: string }): void
   refreshCiteEntries(): void
@@ -475,6 +502,7 @@ export interface EditorWiringController {
 
 export function createEditorWiringController(deps: EditorWiringDeps): EditorWiringController {
   let spellcheckEnabled = true
+  let smartIndentEnabled = deps.initialSmartIndent ?? true
   let citeModal: CiteModalController | null = null
   let zoteroAvailable = false
   let activePastePill: HTMLElement | null = null
@@ -483,10 +511,23 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
 
   function insertCiteKeyIntoView(view: EditorView, key: string): void {
     const sel = view.state.selection.main
-    const citeText = `\\cite{${key}}`
-    view.dispatch({ changes: { from: sel.from, to: sel.to, insert: citeText }, userEvent: 'input.cite' })
-    view.focus()
-    updateWordStats()
+    const { insert } = computeCitationInsertion({
+      docText: view.state.doc.toString(),
+      from: sel.from,
+      to: sel.to,
+      keys: key,
+      settings: deps.getCiteFormatSettings?.() ?? DEFAULT_CITE_FORMAT_SETTINGS,
+      source: 'cite-modal'
+    })
+    if (insert !== null) {
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert },
+        selection: { anchor: sel.from + insert.length },
+        userEvent: 'input.cite'
+      })
+      view.focus()
+      updateWordStats()
+    }
   }
 
   async function resolveBibIdentifier(query: string) {
@@ -649,6 +690,21 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
     }
   }
 
+  function syncSmartIndentViews(): void {
+    setSmartIndent(deps.getPrimaryView(), smartIndentEnabled)
+    const sec = deps.getSecondaryView()
+    if (sec) setSmartIndent(sec, smartIndentEnabled)
+    deps.getToolbar().setSmartIndentEnabled?.(smartIndentEnabled)
+  }
+
+  function setSmartIndentEnabled(enabled: boolean, opts: { persist?: boolean } = {}): void {
+    smartIndentEnabled = Boolean(enabled)
+    syncSmartIndentViews()
+    if (opts.persist !== false) {
+      deps.onSmartIndentChanged?.(smartIndentEnabled)
+    }
+  }
+
   function updateWordStats(): void {
     if (wordStatsTimer !== null) {
       window.clearTimeout(wordStatsTimer)
@@ -707,6 +763,55 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
         break
       case 'link':
         insertLink(view)
+        break
+    }
+    view.focus()
+  }
+
+  function runEditAction(action: EditAction): void {
+    const view = deps.getActiveView()
+    if (view.state.readOnly) {
+      deps.showToast(uiText('readOnly'), 'info')
+      return
+    }
+    switch (action) {
+      case 'toggle-comment':
+        toggleComment(view)
+        break
+      case 'indent':
+        indentMore(view)
+        break
+      case 'outdent':
+        indentLess(view)
+        break
+      case 'reindent':
+        reindentLatexSelection(view)
+        break
+      case 'wrap-env':
+        wrapInEnvironment(view)
+        break
+      case 'align-table':
+        if (!alignTableColumns(view)) {
+          deps.showToast(uiText('alignTableNotInTable'), 'info')
+        }
+        break
+      case 'bullet-list':
+        insertList(view, 'itemize')
+        break
+      case 'numbered-list':
+        insertList(view, 'enumerate')
+        break
+      case 'move-line-up':
+        moveLineUp(view)
+        break
+      case 'move-line-down':
+        moveLineDown(view)
+        break
+      case 'duplicate-line':
+        copyLineDown(view)
+        break
+      case 'delete-line':
+        deleteLine(view)
         break
     }
     view.focus()
@@ -793,14 +898,28 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
           const res = await resolveBibIdentifier(smart.identifier.raw)
           const key = (res?.key || res?.duplicateOf || '').trim()
           if (res?.ok !== false && key && targetView.dom.isConnected && matchesRange()) {
-            const citeText = `\\cite{${key}}`
-            targetView.dispatch({
-              changes: { from, to, insert: citeText },
-              selection: { anchor: from + citeText.length },
-              userEvent: 'input.paste.smart'
+            const citeSettings = deps.getCiteFormatSettings?.() ?? DEFAULT_CITE_FORMAT_SETTINGS
+            const { insert } = computeCitationInsertion({
+              docText: targetView.state.doc.toString(),
+              from,
+              to,
+              keys: key,
+              settings: citeSettings,
+              source: 'doi-paste'
             })
-            targetView.focus()
-            updateWordStats()
+            if (insert !== null) {
+              targetView.dispatch({
+                changes: { from, to, insert },
+                selection: { anchor: from + insert.length },
+                userEvent: 'input.paste.smart'
+              })
+              targetView.focus()
+              updateWordStats()
+            } else {
+              const targetFile = res?.bibFile || deps.getBibFiles?.()[0] || 'references.bib'
+              deps.showToast(uiText('citeAdded', { key, file: targetFile }), 'success')
+              targetView.focus()
+            }
             return true
           }
         } catch {
@@ -852,7 +971,14 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
     const convertBtn = document.createElement('button')
     convertBtn.type = 'button'
     convertBtn.className = 'lt-btn lt-btn-sm lt-primary-btn lt-paste-convert-btn'
-    convertBtn.textContent = smartPasteActionLabel(smart.kind)
+    const citePreview =
+      smart.kind === 'citation'
+        ? describeCiteFormatPreview(deps.getCiteFormatSettings?.() ?? DEFAULT_CITE_FORMAT_SETTINGS, {
+            forDoiPaste: true,
+            insideCiteBraces: detectCiteBraceContext(targetView.state.doc.toString(), from, to).inside
+          })
+        : undefined
+    convertBtn.textContent = smartPasteActionLabel(smart.kind, citePreview)
     convertBtn.addEventListener('mousedown', (e) => e.preventDefault())
     convertBtn.addEventListener('click', () => {
       if (convertBtn.disabled) return
@@ -967,11 +1093,21 @@ export function createEditorWiringController(deps: EditorWiringDeps): EditorWiri
         'info'
       )
     },
+    isSmartIndentEnabled: () => smartIndentEnabled,
+    setSmartIndentEnabled,
+    toggleSmartIndent() {
+      setSmartIndentEnabled(!smartIndentEnabled, { persist: true })
+      deps.showToast(
+        uiText('smartIndentStatus', { state: smartIndentEnabled ? uiText('toggleOn') : uiText('toggleOff') }),
+        'info'
+      )
+    },
     updateWordStats,
     scheduleWordStatsUpdate,
     insertSymbol,
     insertTableSize,
     runFormatAction,
+    runEditAction,
     jumpToTarget,
     openCiteModal,
     refreshCiteEntries() {

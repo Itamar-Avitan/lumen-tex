@@ -798,7 +798,25 @@ export const pt: Translation = {
     collabOpenSetupCta: 'Abrir configuração…',
     draftModeToggle: 'Modo rascunho rápido (figuras como quadros)',
     draftModeBadge: 'Rascunho',
-    draftModeBadgeTitle: 'Modo rascunho rápido ativo (figuras como caixas delimitadoras; envio do PDF pausado). Clique para desativar.'
+    draftModeBadgeTitle: 'Modo rascunho rápido ativo (figuras como caixas delimitadoras; envio do PDF pausado). Clique para desativar.',
+    shortcutsGroupEdit: 'Edição e recuo',
+    editToolsAriaLabel: 'Ferramentas de edição e recuo',
+    editToolsMenuTitle: 'Edição, recuo e ferramentas LaTeX',
+    editToggleComment: 'Alternar comentário (%)',
+    editIndentLines: 'Aumentar recuo',
+    editOutdentLines: 'Diminuir recuo',
+    editReindent: 'Reindentar seleção / ambiente',
+    editWrapEnvironment: 'Envolver em \\begin{…}…\\end{…}',
+    editAlignTable: 'Alinhar colunas da tabela (&)',
+    alignTableNotInTable: 'Posicione o cursor em um ambiente tabular/align ou selecione linhas com & para alinhar as colunas.',
+    insertBulletList: 'Lista com marcadores (itemize)',
+    insertNumberedList: 'Lista numerada (enumerate)',
+    editMoveLineUp: 'Mover linha para cima',
+    editMoveLineDown: 'Mover linha para baixo',
+    editDuplicateLine: 'Duplicar linha',
+    editDeleteLine: 'Excluir linha',
+    smartIndentToggle: 'Recuo automático e \\item',
+    smartIndentStatus: 'Recuo automático e \\item: {state}'
   },
 
   doc: {

@@ -65,7 +65,9 @@ import { isWslUncPath } from './transport/ssh-resolve'
 const MAX_CHAINED_REBUILDS = 3
 const WAIT_MS = 25_000
 const SESSION_TTL_MS = 90_000
-const BUILD_LINGER_MS = 60_000
+const BUILD_LINGER_MS = 15 * 60_000
+const MAX_LINGERING_BUILDS = 6
+const MAX_LAST_KNOWN_TEXTS_PER_BUILD = 16
 const REMOTE_SYNC_MS = 4_000
 const UPLOAD_TTL_MS = 60_000
 const MAX_UPLOAD_PARTS = 4096
@@ -180,6 +182,8 @@ interface BuildRecord {
   overlays: Map<string, string>
   virtualOverlays: Map<string, string>
   saved: Map<string, string>
+  lastKnownTexts: Map<string, string>
+  detachedAt?: number
   sessions: Set<string>
   waiters: Array<() => void>
   abort: AbortController
@@ -212,6 +216,7 @@ interface SessionRecord {
   file: string
   build: BuildRecord
   lastSeen: number
+  lastText?: string
   visible?: boolean
   jump?: { line: number; at: number } | null
 }
@@ -1727,6 +1732,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         overlays: new Map(),
         virtualOverlays: new Map(),
         saved: new Map(),
+        lastKnownTexts: new Map(),
         sessions: new Set(),
         waiters: [],
         abort: new AbortController(),
@@ -1774,6 +1780,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       overlays: new Map(),
       virtualOverlays: new Map(),
       saved: new Map(),
+      lastKnownTexts: new Map(),
       sessions: new Set(),
       waiters: [],
       abort: new AbortController(),
@@ -1793,6 +1800,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const existing = builds.get(id.key)
     if (existing) {
       clearTimeout(existing.linger)
+      existing.linger = undefined
+      existing.detachedAt = undefined
       return existing
     }
     if (!opening.has(id.key)) {
@@ -1808,19 +1817,70 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return session
   }
 
+  function rememberBuildText(build: BuildRecord, file: string, text: string | null | undefined): void {
+    if (!file || typeof text !== 'string') return
+    build.lastKnownTexts.delete(file)
+    build.lastKnownTexts.set(file, text)
+    while (build.lastKnownTexts.size > MAX_LAST_KNOWN_TEXTS_PER_BUILD) {
+      const oldest = build.lastKnownTexts.keys().next().value as string | undefined
+      if (!oldest) break
+      build.lastKnownTexts.delete(oldest)
+    }
+  }
+
+  function evictExcessLingeringBuilds(): void {
+    const lingering = [...builds.values()]
+      .filter((b) => b.sessions.size === 0)
+      .sort((a, b) => (a.detachedAt ?? 0) - (b.detachedAt ?? 0))
+    while (lingering.length > MAX_LINGERING_BUILDS) {
+      const victim = lingering.shift()
+      if (victim) dropBuild(victim)
+    }
+  }
+
+  function findWarmBuildForText(text: string): { build: BuildRecord; file: string } | null {
+    if (!text) return null
+    const matches: Array<{ build: BuildRecord; file: string }> = []
+    for (const build of builds.values()) {
+      // Check root file first, then any recently attached / overlaid files on this warm build
+      const candidates = new Set<string>([
+        build.root,
+        ...build.overlays.keys(),
+        ...build.lastKnownTexts.keys(),
+        ...build.remoteDiskTexts.keys()
+      ])
+      for (const file of candidates) {
+        if (
+          build.overlays.get(file) === text ||
+          build.lastKnownTexts.get(file) === text ||
+          build.remoteDiskTexts.get(file) === text
+        ) {
+          matches.push({ build, file })
+          break
+        }
+      }
+    }
+    if (matches.length === 1) return matches[0]
+    return null
+  }
+
   function detach(session: SessionRecord): void {
     sessions.delete(session.id)
     const build = session.build
+    const knownText = session.lastText ?? build.overlays.get(session.file) ?? build.remoteDiskTexts.get(session.file)
+    rememberBuildText(build, session.file, knownText)
     build.sessions.delete(session.id)
     if (![...build.sessions].some((id) => sessions.get(id)?.file === session.file)) {
       build.overlays.delete(session.file)
     }
     if (build.sessions.size === 0) {
+      build.detachedAt = Date.now()
       clearTimeout(build.linger)
       build.linger = setTimeout(() => {
         if (build.sessions.size === 0) dropBuild(build)
       }, BUILD_LINGER_MS)
       build.linger.unref?.()
+      evictExcessLingeringBuilds()
     }
     if (sessions.size === 0) {
       void syncStatusBar(orca, { visible: false })
@@ -1849,6 +1909,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const before = build.overlays.get(file) ?? disk
     build.saved.delete(file)
+    rememberBuildText(build, file, text)
     if (disk === text) build.overlays.delete(file)
     else build.overlays.set(file, text)
     return before !== text
@@ -1920,7 +1981,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           const oldAbs = joinProj(ev.fromRel)
           const newAbs = joinProj(ev.toRel)
           const remapAbs = (k: string) => (k === oldAbs ? newAbs : k.startsWith(`${oldAbs}${sep}`) ? `${newAbs}${k.slice(oldAbs.length)}` : k)
-          for (const map of [rec.overlays, rec.saved] as Array<Map<string, string>>) {
+          for (const map of [rec.overlays, rec.saved, rec.lastKnownTexts] as Array<Map<string, string>>) {
             for (const [k, v] of [...map.entries()]) {
               const next = remapAbs(k)
               if (next !== k) {
@@ -1936,7 +1997,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           }
         } else {
           const delAbs = joinProj(ev.rel)
-          for (const map of [rec.overlays, rec.saved, rec.remoteDiskTexts, rec.remoteStats] as Array<Map<string, unknown>>) {
+          for (const map of [rec.overlays, rec.saved, rec.lastKnownTexts, rec.remoteDiskTexts, rec.remoteStats] as Array<Map<string, unknown>>) {
             for (const k of [...map.keys()]) {
               if (k === delAbs || k.startsWith(`${delAbs}${sep}`)) map.delete(k)
             }
@@ -2029,6 +2090,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     let file: string
     let workspace: WorkspaceEntry | null
     let transport: CompileTransport
+    let build: BuildRecord
+    let warmResume = false
 
     if (chosen) {
       const found = await workspaceFor(String(chosen), workspaceId)
@@ -2036,28 +2099,73 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       transport = transportFor(workspace, found.settings)
       file = transport.kind === 'ssh' ? path.posix.normalize(String(chosen).replace(/\\/g, '/')) : path.resolve(chosen)
       if (!isTexFile(file)) throw coded('invalid_params', 'Pick a .tex file.')
+      const root = await transport.resolveRoot(file, workspace?.path)
+      build = await getBuild(root, workspace, transport)
     } else {
-      const { match, candidates, problems } = await locate(String(text ?? ''))
-      if (!match) return { sessionId: null, candidates, problems }
-      file = match.file
-      workspace = match.workspace
-      transport = match.transport
+      const warm = typeof text === 'string' ? findWarmBuildForText(text) : null
+      if (warm && (warm.build.pdf || warm.build.result || warm.build.compiling)) {
+        build = warm.build
+        file = warm.file
+        workspace = build.workspace
+        transport = build.transport
+        clearTimeout(build.linger)
+        build.linger = undefined
+        build.detachedAt = undefined
+        warmResume = true
+      } else {
+        const { match, candidates, problems } = await locate(String(text ?? ''))
+        if (!match) return { sessionId: null, candidates, problems }
+        file = match.file
+        workspace = match.workspace
+        transport = match.transport
+        const root = await transport.resolveRoot(file, workspace?.path)
+        build = await getBuild(root, workspace, transport)
+      }
     }
 
     const isSsh = transport.kind === 'ssh'
-    const root = await transport.resolveRoot(file, workspace?.path)
-    const build = await getBuild(root, workspace, transport)
-    const session: SessionRecord = { id: randomUUID(), file, build, lastSeen: Date.now() }
+    const root = build.root
+    const session: SessionRecord = {
+      id: randomUUID(),
+      file,
+      build,
+      lastSeen: Date.now(),
+      ...(typeof text === 'string' ? { lastText: text } : {})
+    }
     sessions.set(session.id, session)
     build.sessions.add(session.id)
     if (!ghPollTimer) void refreshGhPollTimer()
-    const edited = typeof text === 'string' ? await setOverlay(build, file, text, { refreshRemote: true }) : false
     const baseName = isSsh ? path.posix.basename(file) : path.basename(file)
-    if ((!build.result && !build.compiling) || edited) {
-      build.trigger = `opened ${baseName}`
-      scheduleBuild(build, 0)
+    if (warmResume) {
+      // Restore overlay cleanly against cached disk text without blocking on SSH statAndReadTex;
+      // kick off an async background remote poll so external disk changes still sync cleanly.
+      if (typeof text === 'string') {
+        rememberBuildText(build, file, text)
+        if (isSsh) {
+          const cachedDisk = build.remoteDiskTexts.get(file)
+          if (cachedDisk !== undefined && cachedDisk !== text) {
+            build.overlays.set(file, text)
+          }
+        } else {
+          const localDisk = await readFile(file, 'utf8').catch(() => null)
+          if (localDisk !== text) build.overlays.set(file, text)
+          else build.overlays.delete(file)
+        }
+      }
+      if (isSsh && build.workspace && !build.compiling) {
+        void pollRemoteInputs(build).catch((error: Error) =>
+          orca.log(`warmResume pollRemoteInputs failed: ${error.message}`)
+        )
+      }
+      orca.log(`warm-attached ${file} (main ${root}, transport ${build.transport.kind})`)
+    } else {
+      const edited = typeof text === 'string' ? await setOverlay(build, file, text, { refreshRemote: true }) : false
+      if ((!build.result && !build.compiling) || edited) {
+        build.trigger = `opened ${baseName}`
+        scheduleBuild(build, 0)
+      }
+      orca.log(`attached ${file} (main ${root}, transport ${build.transport.kind})`)
     }
-    orca.log(`attached ${file} (main ${root}, transport ${build.transport.kind})`)
 
     const jumpKey = `${build.hostKey}\0${isSsh ? path.posix.normalize(file) : path.normalize(file)}`
     const pending = pendingJumps.get(jumpKey)
@@ -2095,6 +2203,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     if (typeof text === 'string') {
       const targetFile = input.file ? resolveProjectSourcePath(build, input.file) : session.file
+      if (targetFile === session.file) session.lastText = text
       if (targetFile && (await setOverlay(build, targetFile, text))) {
         anyChanged = true
       }

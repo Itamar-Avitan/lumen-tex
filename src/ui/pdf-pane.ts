@@ -97,6 +97,7 @@ export interface PdfPaneOptions {
   onEnableRemoteCompile?: () => Promise<void> | void
   initialLayoutMode?: PdfLayoutMode
   initialZoomMode?: PdfZoomMode
+  suppressWelcome?: boolean
   onLayoutModeChange?: (mode: PdfLayoutMode) => void
 }
 
@@ -110,6 +111,7 @@ export interface PdfPaneController {
   setVisible(visible: boolean): void
   isVisible(): boolean
   setEmpty(title: string, subtitle?: string): void
+  setSuppressWelcome?(suppress: boolean): void
   setRemoteCompileDisabled?(disabled: boolean, detail?: string): void
   setDetectedEngineInfo(info: string): void
   setToolsFound?(found: boolean): void
@@ -526,13 +528,14 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
   emptySub.className = 'lt-muted lt-empty-sub'
 
   let welcomeDismissed = readWelcomeDismissed()
+  let welcomeSuppressed = Boolean(options.suppressWelcome)
   let detectedEngineInfo = ''
 
   const welcomeCard = document.createElement('div')
   welcomeCard.className = 'lt-welcome-card'
   welcomeCard.setAttribute('role', 'region')
   welcomeCard.setAttribute('aria-label', uiText('welcomeTitle'))
-  welcomeCard.hidden = welcomeDismissed
+  welcomeCard.hidden = welcomeDismissed || welcomeSuppressed
 
   const welcomeHead = document.createElement('div')
   welcomeHead.className = 'lt-welcome-head'
@@ -2201,9 +2204,19 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
     { passive: false }
   )
   let scrollRaf = 0
+  let placeSaveTimer: number | null = null
+  const schedulePlaceNotify = () => {
+    if (!options.onChange || !view.pages.length) return
+    if (placeSaveTimer !== null) window.clearTimeout(placeSaveTimer)
+    placeSaveTimer = window.setTimeout(() => {
+      placeSaveTimer = null
+      options.onChange?.()
+    }, 250)
+  }
   scroller.addEventListener(
     'scroll',
     () => {
+      schedulePlaceNotify()
       if (scrollRaf) return
       scrollRaf = requestAnimationFrame(() => {
         scrollRaf = 0
@@ -2328,7 +2341,14 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
       emptyTitle.textContent = title
       emptySub.textContent = subtitle
       remoteDisabledCard.hidden = true
-      welcomeCard.hidden = welcomeDismissed && zeroTexCtas.hidden
+      welcomeCard.hidden = (welcomeDismissed || welcomeSuppressed) && zeroTexCtas.hidden
+    },
+
+    setSuppressWelcome(suppress) {
+      welcomeSuppressed = Boolean(suppress)
+      if (!view.pdf && remoteDisabledCard.hidden) {
+        welcomeCard.hidden = (welcomeDismissed || welcomeSuppressed) && zeroTexCtas.hidden
+      }
     },
 
     setRemoteCompileDisabled(disabled, detail = '') {
@@ -2711,6 +2731,10 @@ export function createPdfPane(options: PdfPaneOptions = {}): PdfPaneController {
       unregisterFloatingPopup(overflowPopupToken)
       clearTimeout(findTimer)
       clearTimeout(resizeTimer)
+      if (placeSaveTimer !== null) {
+        window.clearTimeout(placeSaveTimer)
+        placeSaveTimer = null
+      }
       if (scrollRaf) {
         cancelAnimationFrame(scrollRaf)
         scrollRaf = 0

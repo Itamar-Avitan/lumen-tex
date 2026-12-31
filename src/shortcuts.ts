@@ -3,7 +3,7 @@
 
 /** Platform-aware keyboard shortcut registry, formatter, and DOM matcher for Lumen TeX. */
 
-export type ShortcutGroup = 'Write' | 'Review' | 'Build' | 'Collaborate' | 'Agents'
+export type ShortcutGroup = 'Write' | 'Edit' | 'Review' | 'Build' | 'Collaborate' | 'Agents'
 
 export type ShortcutId =
   | 'compile'
@@ -31,6 +31,22 @@ export type ShortcutId =
   | 'emph'
   | 'find'
   | 'jump-to-definition'
+  | 'toggle-comment'
+  | 'indent-more'
+  | 'indent-less'
+  | 'reindent-selection'
+  | 'wrap-environment'
+  | 'align-table'
+  | 'move-line-up'
+  | 'move-line-down'
+  | 'copy-line-up'
+  | 'copy-line-down'
+  | 'delete-line'
+  | 'select-next-occurrence'
+  | 'select-all-matches'
+  | 'goto-line'
+  | 'fold-code'
+  | 'unfold-code'
 
 export interface ShortcutDef {
   id: ShortcutId
@@ -45,9 +61,11 @@ export interface ShortcutDef {
   texOnly?: boolean
   /** Whether the shortcut requires an active editor selection or buffer editability. */
   inEditor?: boolean
+  /** True when owned by CodeMirror's built-in editor keymaps rather than a global Lumen TeX command. */
+  builtin?: boolean
 }
 
-export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = ['Write', 'Review', 'Build', 'Collaborate', 'Agents']
+export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = ['Write', 'Edit', 'Review', 'Build', 'Collaborate', 'Agents']
 
 export const SHORTCUTS: readonly ShortcutDef[] = [
   // Write
@@ -151,6 +169,151 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     group: 'Write',
     title: 'Jump to definition (or Mod+Click)',
     inEditor: true
+  },
+
+  // Edit (CodeMirror built-in + LaTeX editing & indentation)
+  {
+    id: 'toggle-comment',
+    binding: 'Mod-/',
+    cmKey: 'Mod-/',
+    group: 'Edit',
+    title: 'Toggle line comment (%)',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'indent-more',
+    binding: 'Mod-]',
+    cmKey: 'Mod-]',
+    group: 'Edit',
+    title: 'Indent lines (or Tab)',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'indent-less',
+    binding: 'Mod-[',
+    cmKey: 'Mod-[',
+    group: 'Edit',
+    title: 'Outdent lines (or Shift+Tab)',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'reindent-selection',
+    binding: 'Mod-Alt-\\',
+    cmKey: 'Mod-Alt-\\',
+    group: 'Edit',
+    title: 'Re-indent selection / environment',
+    inEditor: true
+  },
+  {
+    id: 'wrap-environment',
+    binding: 'Mod-Alt-E',
+    cmKey: 'Mod-Alt-e',
+    group: 'Edit',
+    title: 'Wrap in \\begin{...}...\\end{...}',
+    texOnly: true,
+    inEditor: true
+  },
+  {
+    id: 'align-table',
+    binding: 'Mod-Alt-T',
+    cmKey: 'Mod-Alt-t',
+    group: 'Edit',
+    title: 'Align table & columns',
+    texOnly: true,
+    inEditor: true
+  },
+  {
+    id: 'move-line-up',
+    binding: 'Alt-ArrowUp',
+    cmKey: 'Alt-ArrowUp',
+    group: 'Edit',
+    title: 'Move line(s) up',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'move-line-down',
+    binding: 'Alt-ArrowDown',
+    cmKey: 'Alt-ArrowDown',
+    group: 'Edit',
+    title: 'Move line(s) down',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'copy-line-up',
+    binding: 'Shift-Alt-ArrowUp',
+    cmKey: 'Shift-Alt-ArrowUp',
+    group: 'Edit',
+    title: 'Duplicate line(s) up',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'copy-line-down',
+    binding: 'Shift-Alt-ArrowDown',
+    cmKey: 'Shift-Alt-ArrowDown',
+    group: 'Edit',
+    title: 'Duplicate line(s) down',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'delete-line',
+    binding: 'Mod-Shift-K',
+    cmKey: 'Mod-Shift-k',
+    group: 'Edit',
+    title: 'Delete line',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'select-next-occurrence',
+    binding: 'Mod-D',
+    cmKey: 'Mod-d',
+    group: 'Edit',
+    title: 'Select next match (multi-cursor)',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'select-all-matches',
+    binding: 'Mod-Shift-L',
+    cmKey: 'Mod-Shift-l',
+    group: 'Edit',
+    title: 'Select all matches',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'goto-line',
+    binding: 'Mod-Alt-G',
+    cmKey: 'Mod-Alt-g',
+    group: 'Edit',
+    title: 'Go to line',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'fold-code',
+    binding: 'Mod-Alt-[',
+    cmKey: 'Mod-Alt-[',
+    group: 'Edit',
+    title: 'Fold block',
+    inEditor: true,
+    builtin: true
+  },
+  {
+    id: 'unfold-code',
+    binding: 'Mod-Alt-]',
+    cmKey: 'Mod-Alt-]',
+    group: 'Edit',
+    title: 'Unfold block',
+    inEditor: true,
+    builtin: true
   },
 
   // Review

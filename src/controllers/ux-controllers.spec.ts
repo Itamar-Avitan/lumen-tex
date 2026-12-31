@@ -8,7 +8,17 @@ import { createEditorState } from '../editor/setup'
 import { createKeyboardController, type CommandsDeps } from './commands'
 import { computeWordStats, fetchPdfFromWorker, uploadLargeText } from './editor-wiring'
 import { createFileSessionController, type FileSessionStorage } from './file-session'
-import { bindHostLifecycleListeners, createSplitLayoutController } from './layout'
+import {
+  applyPersistedUiState,
+  bindHostLifecycleListeners,
+  createSplitLayoutController,
+  hydrateProjectSessionFromStorage,
+  readEditorModePref,
+  readSmartIndentPref,
+  writeEditorModePref,
+  writeProjectSession,
+  writeSmartIndentPref
+} from './layout'
 import { createReviewWiringController } from './review-wiring'
 
 type Listener = (ev: Record<string, unknown>) => void
@@ -769,3 +779,92 @@ test('L2: fileSession.noteLocalEdit skips getText on secondary edits when length
     ctrl.dispose()
   })
 })
+
+test(
+  'layout persistence saves and restores editorMode, smartIndent, pdfVisible, splitRatio, and reviewOpen across tab switches',
+  async () => {
+    const lsStore = new Map<string, string>()
+    const orcaStore = new Map<string, unknown>()
+    const g = globalThis as Record<string, unknown>
+    const prevLs = g.localStorage
+    const prevOrca = g.orca
+    g.localStorage = {
+      getItem: (k: string) => lsStore.get(k) ?? null,
+      setItem: (k: string, v: string) => { lsStore.set(k, v) },
+      removeItem: (k: string) => { lsStore.delete(k) }
+    }
+    g.orca = {
+      storage: {
+        get: async (k: string) => orcaStore.get(k),
+        set: async (k: string, v: unknown) => { orcaStore.set(k, v) }
+      }
+    }
+    try {
+      assert.equal(readEditorModePref(), 'visual')
+      assert.equal(readSmartIndentPref(), true)
+      writeEditorModePref('code')
+      writeSmartIndentPref(false)
+      assert.equal(readEditorModePref(), 'code')
+      assert.equal(readSmartIndentPref(), false)
+
+      const key = 'local:/tmp/paper'
+      writeProjectSession(key, {
+        editorMode: 'code',
+        smartIndent: false,
+        pdfVisible: false,
+        splitRatio: 0.62,
+        reviewOpen: true,
+        sidebarOpen: true,
+        primaryCursor: { anchor: 42, head: 50 },
+        primaryScrollTop: 320,
+        hasBuiltPdf: true,
+        pdfPlace: { index: 3, fraction: 0.45, left: 0, zoom: 1.25 }
+      })
+
+      // Simulate isolated iframe reload with fresh empty localStorage, hydrating from orca.storage
+      lsStore.clear()
+      const hydrated = await hydrateProjectSessionFromStorage(key)
+      assert.equal(hydrated.editorMode, 'code')
+      assert.equal(hydrated.smartIndent, false)
+      assert.equal(hydrated.pdfVisible, false)
+      assert.equal(hydrated.splitRatio, 0.62)
+      assert.equal(hydrated.reviewOpen, true)
+      assert.equal(hydrated.sidebarOpen, true)
+      assert.deepEqual(hydrated.primaryCursor, { anchor: 42, head: 50 })
+      assert.equal(hydrated.primaryScrollTop, 320)
+      assert.equal(hydrated.hasBuiltPdf, true)
+      assert.deepEqual(hydrated.pdfPlace, { index: 3, fraction: 0.45, left: 0, zoom: 1.25 })
+
+      // Verify applyPersistedUiState forwards all layout choices including pdfPlace & welcome suppression
+      const applied: Record<string, unknown> = {}
+      applyPersistedUiState({
+        persisted: hydrated,
+        fileSidebar: { setOpen: (v: boolean) => { applied.sidebarOpen = v } } as never,
+        pane: {
+          setReaderMode: () => {},
+          setLayoutMode: () => {},
+          setZoomMode: () => {},
+          setSuppressWelcome: (v: boolean) => { applied.suppressWelcome = v },
+          setPlace: (p: unknown) => { applied.pdfPlace = p }
+        } as never,
+        setSpellcheck: (v) => { applied.spellcheck = v },
+        setSmartIndent: (v) => { applied.smartIndent = v },
+        setEditorMode: (m) => { applied.editorMode = m },
+        setPdfVisible: (v) => { applied.pdfVisible = v },
+        setSplitRatio: (r) => { applied.splitRatio = r },
+        setReviewOpen: (v) => { applied.reviewOpen = v }
+      })
+      assert.equal(applied.editorMode, 'code')
+      assert.equal(applied.smartIndent, false)
+      assert.equal(applied.pdfVisible, false)
+      assert.equal(applied.splitRatio, 0.62)
+      assert.equal(applied.reviewOpen, true)
+      assert.equal(applied.sidebarOpen, true)
+      assert.equal(applied.suppressWelcome, true)
+      assert.deepEqual(applied.pdfPlace, { index: 3, fraction: 0.45, left: 0, zoom: 1.25 })
+    } finally {
+      g.localStorage = prevLs
+      g.orca = prevOrca
+    }
+  }
+)

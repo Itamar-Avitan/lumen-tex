@@ -798,7 +798,25 @@ export const es: Translation = {
     collabOpenSetupCta: 'Abrir configuración…',
     draftModeToggle: 'Modo borrador rápido (figuras como marcadores)',
     draftModeBadge: 'Borrador',
-    draftModeBadgeTitle: 'Modo borrador rápido activo (figuras como recuadros; subida de PDF en pausa). Haz clic para desactivar.'
+    draftModeBadgeTitle: 'Modo borrador rápido activo (figuras como recuadros; subida de PDF en pausa). Haz clic para desactivar.',
+    shortcutsGroupEdit: 'Edición y sangría',
+    editToolsAriaLabel: 'Herramientas de edición y sangría',
+    editToolsMenuTitle: 'Edición, sangría y herramientas LaTeX',
+    editToggleComment: 'Alternar comentario (%)',
+    editIndentLines: 'Aumentar sangría',
+    editOutdentLines: 'Reducir sangría',
+    editReindent: 'Resangrar selección / entorno',
+    editWrapEnvironment: 'Envolver en \\begin{…}…\\end{…}',
+    editAlignTable: 'Alinear columnas de tabla (&)',
+    alignTableNotInTable: 'Coloca el cursor dentro de un entorno tabular/align o selecciona filas con & para alinear columnas.',
+    insertBulletList: 'Lista con viñetas (itemize)',
+    insertNumberedList: 'Lista numerada (enumerate)',
+    editMoveLineUp: 'Subir línea',
+    editMoveLineDown: 'Bajar línea',
+    editDuplicateLine: 'Duplicar línea',
+    editDeleteLine: 'Eliminar línea',
+    smartIndentToggle: 'Sangría inteligente y \\item',
+    smartIndentStatus: 'Sangría inteligente y \\item: {state}'
   },
 
   doc: {

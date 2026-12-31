@@ -798,7 +798,25 @@ export const fr: Translation = {
     collabOpenSetupCta: 'Ouvrir la configuration…',
     draftModeToggle: 'Mode brouillon rapide (figures en cadres)',
     draftModeBadge: 'Brouillon',
-    draftModeBadgeTitle: 'Mode brouillon rapide actif (figures remplacées par des cadres ; envoi du PDF en pause). Cliquer pour désactiver.'
+    draftModeBadgeTitle: 'Mode brouillon rapide actif (figures remplacées par des cadres ; envoi du PDF en pause). Cliquer pour désactiver.',
+    shortcutsGroupEdit: 'Édition et indentation',
+    editToolsAriaLabel: 'Outils d’édition et d’indentation',
+    editToolsMenuTitle: 'Édition, indentation et outils LaTeX',
+    editToggleComment: 'Commenter / décommenter (%)',
+    editIndentLines: 'Indenter les lignes',
+    editOutdentLines: 'Désindenter les lignes',
+    editReindent: 'Réindenter la sélection / l’environnement',
+    editWrapEnvironment: 'Entourer de \\begin{…}…\\end{…}',
+    editAlignTable: 'Aligner les colonnes du tableau (&)',
+    alignTableNotInTable: 'Placez le curseur dans un environnement tabular/align ou sélectionnez des lignes contenant & pour aligner les colonnes.',
+    insertBulletList: 'Liste à puces (itemize)',
+    insertNumberedList: 'Liste numérotée (enumerate)',
+    editMoveLineUp: 'Déplacer la ligne vers le haut',
+    editMoveLineDown: 'Déplacer la ligne vers le bas',
+    editDuplicateLine: 'Dupliquer la ligne',
+    editDeleteLine: 'Supprimer la ligne',
+    smartIndentToggle: 'Indentation auto & \\item',
+    smartIndentStatus: 'Indentation auto & \\item : {state}'
   },
 
   doc: {

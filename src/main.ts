@@ -17,9 +17,13 @@ import {
   mountManagedToolbar,
   openBeamerPresenterWithPane,
   readBoolPref,
+  readEditorModePref,
+  readSmartIndentPref,
   syncHostTypographyAndSpellcheck,
   updateProjectMetricsAndOutline,
-  writeProjectSession
+  writeEditorModePref,
+  writeProjectSession,
+  writeSmartIndentPref
 } from './controllers/layout'
 import { createReviewCollabController } from './controllers/review-collab'
 import { createReviewWiringController } from './controllers/review-wiring'
@@ -30,12 +34,13 @@ import { setProjectMetadata } from './editor/completions'
 import { setDiagnostics } from './editor/diagnostics'
 import { createFocusController, setFocusMode } from './editor/focus'
 import { reviewExtension } from './editor/review'
-import { createEditor, createEditorState, fromOutside, isTexFile, replaceText, setMode, setReadOnly, setSpellcheck } from './editor/setup'
+import { createEditor, createEditorState, fromOutside, isTexFile, replaceText, setMode, setReadOnly, setSmartIndent, setSpellcheck } from './editor/setup'
 import { clearSyncForwardCache, syncForwardBatch } from './editor/sync-batch'
 import { setSuggesting } from './editor/track-changes'
 import { revealLine } from './editor/visual'
 import { uiText } from './i18n/index'
 import { ImageStore } from './images'
+import { DEFAULT_CITE_FORMAT_SETTINGS, type CiteFormatSettings } from './latex/cite-format'
 import { CONFLICT_OUTSIDE } from './merge'
 import { PictureStore } from './pictures'
 import type { Issue, Loc, ProjectData, TexLocation } from './protocol'
@@ -70,14 +75,17 @@ export async function boot(): Promise<void> {
   let lastToolsInfo: { found: boolean; distribution?: string; engines?: string[]; message?: string | null } = { found: true }
   let lastHostLabel: string | null = null, lastIsRemote = false, lastBuildRev = -1, lastIssueIndex = -1
   let lastBodyEndHit: { page: number; y: number } | null = null
-  let suggestingMode = false, editorMode: EditorMode = 'visual', reviewAuthor = 'Author', agentEditLensOn = true
-  let draftModeOn = false
+  let suggestingMode = false, editorMode: EditorMode = readEditorModePref(), reviewAuthor = 'Author', agentEditLensOn = true
+  let draftModeOn = false, autoOpenErrorsDrawerOn = false
+  let citeFormatSettings: CiteFormatSettings = { ...DEFAULT_CITE_FORMAT_SETTINGS }
+  const initialSmartIndent = readSmartIndentPref()
   const boundariesMode = readBoolPref(BOUNDARIES_PREF_KEY, false)
   let venueOverride: VenueBudgetOverride | null = null
   let overlayTimer: number | null = null, waitStopped = false, waitLoopRunning = false, cleaned = false
   let attachInFlight = false, remoteCompileDisabledShown = false
   let compileInFlight = false, compileQueued = false
   let primaryDocSyncTimer: number | null = null, primaryExternalGen = 0
+  let primaryViewportSaveTimer: number | null = null, primaryViewportRestored = false
   let pushedPrimaryKey = ''
   const pushedSecKeys = new Map<string, string>()
   let liveWordCount = 0, reloadSeq = 0, focusRefreshInFlight = false, lastFocusRefreshAt = 0
@@ -180,7 +188,10 @@ export async function boot(): Promise<void> {
     showVisualDiffPdfBytes: async (bytes, info) => ensurePdfPane().showDiffPdf(bytes, info),
     showToast,
     onReviewCountChanged: (c) => toolbar.setReviewBadge(c),
-    onRailOpenChanged: (open) => toolbar.setReviewOpen(open),
+    onRailOpenChanged: (open) => {
+      toolbar.setReviewOpen(open)
+      if (projectKey) writeProjectSession(projectKey, { reviewOpen: open })
+    },
     onDrawerOpenChanged: (open) => {
       if (open && diagnosticsDrawer.isOpen()) {
         diagnosticsDrawer.setOpen(false)
@@ -224,11 +235,34 @@ export async function boot(): Promise<void> {
     onOpenChanged: (open) => toolbar.setFilesOpen(open)
   })
 
+  function applyEditorMode(mode: EditorMode, opts: { persist?: boolean } = {}): void {
+    editorMode = mode
+    const curRel = activeRel || primaryRel
+    const tex = isTexFile(curRel)
+    toolbar.setMode(mode, { disabled: !tex, reason: tex ? undefined : uiText('codeForcedNonTex', { ext: extOfRel(curRel) || 'non-TeX' }) })
+    setMode(primaryView, mode, primaryRel || curRel)
+    if (secondaryView) setMode(secondaryView, mode, curRel)
+    if (opts.persist !== false) {
+      writeEditorModePref(mode)
+      if (projectKey) writeProjectSession(projectKey, { editorMode: mode })
+    }
+  }
+
   const toolbar = mountManagedToolbar({
-    getEditorMode: () => editorMode, setEditorMode: (m) => { editorMode = m },
-    setModeOnViews: (mode) => { setMode(primaryView, mode, primaryRel); if (secondaryView) setMode(secondaryView, mode, activeRel) },
+    getEditorMode: () => editorMode,
+    setEditorMode: (m) => {
+      editorMode = m
+      writeEditorModePref(m)
+      if (projectKey) writeProjectSession(projectKey, { editorMode: m })
+    },
+    setModeOnViews: (mode) => {
+      setMode(primaryView, mode, primaryRel)
+      if (secondaryView) setMode(secondaryView, mode, activeRel)
+    },
     setSuggestingMode: (on) => setSuggestingMode(on),
     setSpellcheckEnabled: (enabled) => editorWiring.setSpellcheckEnabled(enabled, { persist: true }),
+    setSmartIndentEnabled: (enabled) => editorWiring.setSmartIndentEnabled(enabled, { persist: true }),
+    runEditAction: (action) => editorWiring.runEditAction(action),
     setDraftMode: (enabled) => void setDraftModeEnabled(enabled),
     togglePdf: () => layout.setPdfPaneVisible(!layout.isPdfVisible()),
     toggleFiles: () => {
@@ -239,6 +273,7 @@ export async function boot(): Promise<void> {
     toggleReview: () => {
       const rail = reviewWiring.ensureReviewRail()
       const next = !rail.isOpen(); rail.setOpen(next); toolbar.setReviewOpen(next)
+      if (projectKey) writeProjectSession(projectKey, { reviewOpen: next })
     },
     toggleDiff: () => {
       const dr = reviewWiring.ensureReviewDrawer()
@@ -247,7 +282,11 @@ export async function boot(): Promise<void> {
       dr.setOpen(next)
       toolbar.setDiffOpen(next)
     },
-    toggleDiagnostics: () => setDiagnosticsDrawerOpen(!diagnosticsDrawer.isOpen()),
+    toggleDiagnostics: () => {
+      const next = !diagnosticsDrawer.isOpen()
+      if (next) diagnosticsDrawer.setTab('issues')
+      setDiagnosticsDrawerOpen(next)
+    },
     compileNow: () => void compileNow(), openPalette: () => void openPalette(), openShortcuts: () => openShortcutsModal(),
     runFormat: (a) => editorWiring.runFormatAction(a), insertSymbol: (c) => editorWiring.insertSymbol(c),
     insertTableSize: (r, c) => editorWiring.insertTableSize(r, c), saveActiveFile: () => void saveActiveFile(),
@@ -261,21 +300,29 @@ export async function boot(): Promise<void> {
     setVenueOverride: (ov) => { venueOverride = ov }, showToast, collabElement: reviewWiring.getCollabBadge().element
   })
   editorPaneEl.prepend(toolbar.editorBar)
+  toolbar.setMode(editorMode)
+  toolbar.setSmartIndentEnabled?.(initialSmartIndent)
 
   const layout = createSplitLayoutController({
     appEl: shellEl, workbenchEl: mainSplitEl, editorPaneEl, pdfSlotEl, dividerEl, getPdfPane: () => pdfPane,
     onPdfVisibleChanged: (vis) => {
       toolbar.setPdfOpen(vis)
+      if (projectKey) writeProjectSession(projectKey, { pdfVisible: vis })
       const docVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
       if (sessionId) void orca.plugin.request('latex.visibility', { sessionId, visible: vis && docVisible }).catch(() => undefined)
+    },
+    onSplitRatioChanged: (ratio) => {
+      if (projectKey) writeProjectSession(projectKey, { splitRatio: ratio })
     }
   })
+  toolbar.setPdfOpen(layout.isPdfVisible())
 
   const editorWiring = createEditorWiringController({
     getSessionId: () => sessionId, getLoc, getLocation: () => currentLocation,
     getCitations: () => lastProjectData?.citations ?? [],
     getBibFiles: () => lastProjectData?.files.bib ?? [],
     getPackages: () => lastProjectData?.packages ?? [],
+    getCiteFormatSettings: () => citeFormatSettings,
     pastePillHostEl: editorHostEl,
     getActiveRel: () => activeRel || primaryRel, getActiveView: activeViewNow,
     getPrimaryView: () => primaryView, getSecondaryView: () => secondaryView,
@@ -286,6 +333,11 @@ export async function boot(): Promise<void> {
     onAfterBibChange: () => { void refreshProjectFiles(); void refreshProjectMetadata() },
     showToast,
     onSpellcheckChanged: (enabled) => { if (projectKey) writeProjectSession(projectKey, { spellcheck: enabled }) },
+    initialSmartIndent,
+    onSmartIndentChanged: (enabled) => {
+      writeSmartIndentPref(enabled)
+      if (projectKey) writeProjectSession(projectKey, { smartIndent: enabled })
+    },
     onWordStatsChanged: (stats) => {
       liveWordCount = stats.words
       if (focusController.isActive()) focusController.updateWords(stats.words)
@@ -330,11 +382,8 @@ export async function boot(): Promise<void> {
       onOutlineJump: (e) => void jumpToProjectLocation(e.rel || e.file, e.line, true),
       onPresentBeamer: () => void openBeamerPresenter(), onWelcomeCompile: () => void compileNow(),
       onWelcomeToggleMode: () => {
-        const curRel = activeRel || primaryRel, tex = isTexFile(curRel)
         const next: EditorMode = editorMode === 'visual' ? 'code' : 'visual'
-        editorMode = next
-        toolbar.setMode(next, { disabled: !tex, reason: tex ? undefined : uiText('codeForcedNonTex', { ext: extOfRel(curRel) || 'non-TeX' }) })
-        setMode(primaryView, next, primaryRel || curRel); if (secondaryView) setMode(secondaryView, next, curRel)
+        applyEditorMode(next, { persist: true })
       },
       onWelcomeAskAgent: () => reviewWiring.openAskAgentForSelection(),
       onPauseAutoCompile: () => void templateExport.pauseAutoCompile(),
@@ -384,6 +433,7 @@ export async function boot(): Promise<void> {
       openReviewComposer: (m) => reviewWiring.openReviewComposer(m),
       openCiteModal: (o) => editorWiring.openCiteModal(o),
       onSmartConvertSelection: (v, from, to, t) => { void editorWiring.convertSelectionWithSmartPaste(v, from, to, t) },
+      getCiteFormatSettings: () => citeFormatSettings,
       openAskAgentForSelection: () => reviewWiring.openAskAgentForSelection(),
       syncForward, jumpToTarget: (t) => editorWiring.jumpToTarget(t),
       getMenuContainer: () => shellEl,
@@ -393,17 +443,47 @@ export async function boot(): Promise<void> {
 
   const primaryView = createEditor({
     parent: primaryEditorHostEl, text: '', readOnly: false, mode: editorMode, boundaries: boundariesMode,
-    spellcheck: editorWiring.isSpellcheckEnabled(), trackAuthor: reviewAuthor,
+    spellcheck: editorWiring.isSpellcheckEnabled(), smartIndent: editorWiring.isSmartIndentEnabled(), trackAuthor: reviewAuthor,
     agentLens: agentLensOpts(), editorActions: editorActions(),
     onLocalChange: (view) => {
       fileSession.noteLocalEdit(primaryRel || 'main.tex', () => view.state.doc.toString(), view.state.doc.length)
       editorWiring.scheduleWordStatsUpdate()
       if (suggestingMode) reviewWiring.scheduleTrackedSync()
     },
-    onUpdate: (_view, docChanged) => { if (docChanged) editorWiring.scheduleWordStatsUpdate() },
+    onUpdate: (_view, docChanged) => {
+      if (docChanged) editorWiring.scheduleWordStatsUpdate()
+      schedulePrimaryViewportSave()
+    },
     diagnostics: buildDiagnosticsExt(), review: railExt(), extensions: buildSharedExtensions(true)
   })
   reviewWiring.attachEditorView(primaryView)
+
+  function flushPrimaryViewportSave(): void {
+    if (primaryViewportSaveTimer !== null) {
+      window.clearTimeout(primaryViewportSaveTimer)
+      primaryViewportSaveTimer = null
+    }
+    if (!projectKey) return
+    const sel = primaryView.state.selection.main
+    const place = pdfPane?.getPlace()
+    writeProjectSession(projectKey, {
+      primaryCursor: { anchor: sel.anchor, head: sel.head },
+      primaryScrollTop: Math.max(0, Math.round(primaryView.scrollDOM.scrollTop)),
+      ...(place ? { pdfPage: place.index + 1, pdfPlace: place } : {})
+    })
+  }
+
+  function schedulePrimaryViewportSave(): void {
+    if (!projectKey || !primaryViewportRestored) return
+    if (primaryViewportSaveTimer !== null) window.clearTimeout(primaryViewportSaveTimer)
+    primaryViewportSaveTimer = window.setTimeout(() => {
+      primaryViewportSaveTimer = null
+      flushPrimaryViewportSave()
+    }, 350)
+  }
+
+  const onPrimaryScroll = () => schedulePrimaryViewportSave()
+  primaryView.scrollDOM.addEventListener('scroll', onPrimaryScroll, { passive: true })
 
   const fileSession = createFileSessionController({
     storage: createOrcaFileSessionStorage(),
@@ -418,6 +498,7 @@ export async function boot(): Promise<void> {
       createEditorState({
         text, readOnly: false, mode: editorMode, boundaries: boundariesMode, fileName: rel,
         suggesting: isTexFile(rel) ? suggestingMode : false, spellcheck: editorWiring.isSpellcheckEnabled(),
+        smartIndent: editorWiring.isSmartIndentEnabled(),
         trackAuthor: reviewAuthor, agentLens: agentLensOpts(), editorActions: editorActions(),
         onLocalChange: (view) => {
           fileSession.noteLocalEdit(rel, () => view.state.doc.toString(), view.state.doc.length)
@@ -468,6 +549,7 @@ export async function boot(): Promise<void> {
       if (projectKey) writeProjectSession(projectKey, { activeRel: rel })
       const view = activeViewNow(), tex = isTexFile(rel)
       setMode(view, editorMode, rel); setSpellcheck(view, editorWiring.isSpellcheckEnabled())
+      setSmartIndent(view, editorWiring.isSmartIndentEnabled())
       setSuggesting(view, tex ? suggestingMode : false, reviewAuthor); setAgentLensEnabled(view, agentEditLensOn)
       setFocusMode(view, focusController.isActive())
       imageStore.setLocation(dirOfRel(rel), baseOfRel(rel))
@@ -647,6 +729,7 @@ export async function boot(): Promise<void> {
     if (!bytes) return false
     lastBuildRev = rev
     await ensurePdfPane().showLivePdf(bytes, rev)
+    if (projectKey) writeProjectSession(projectKey, { hasBuiltPdf: true })
     if (lastProjectData) refreshBudgetAndHeatmap(lastProjectData)
     return true
   }
@@ -700,6 +783,7 @@ export async function boot(): Promise<void> {
     setEditorDiagnostics: (issues) => { setDiagnostics(primaryView, issues); if (secondaryView) setDiagnostics(secondaryView, issues) },
     updateDiagnosticsDrawer: (data) => { diagnosticsDrawer.update(data); pdfPane?.setToolsFound?.(lastToolsInfo.found) },
     openDiagnosticsDrawer: () => { diagnosticsDrawer.setTab('issues'); setDiagnosticsDrawerOpen(true) },
+    shouldAutoOpenDiagnostics: () => autoOpenErrorsDrawerOn,
     clearSyncForwardCache: () => clearSyncForwardCache(sessionId),
     loadPdf: (rev, chunks) => loadPdfFromWorker(rev, chunks),
     onRefreshMetadata: () => refreshProjectMetadata(),
@@ -744,7 +828,17 @@ export async function boot(): Promise<void> {
   }
 
   const pickFromZotero = (query?: string, insertCite = true) =>
-    pickFromZoteroAndInsert({ sessionId, projectDir, workspaceId, hostKey, view: activeViewNow(), query, insertCite, showToast })
+    pickFromZoteroAndInsert({
+      sessionId,
+      projectDir,
+      workspaceId,
+      hostKey,
+      view: activeViewNow(),
+      query,
+      insertCite,
+      citeFormatSettings,
+      showToast
+    })
 
   const runPreflightChecks = async (blind: boolean) => {
     if (!sessionId) return
@@ -768,6 +862,10 @@ export async function boot(): Promise<void> {
 
   const cmdDeps = {
     compileNow, syncForward: () => syncForward(), togglePdf: () => layout.setPdfPaneVisible(!layout.isPdfVisible()),
+    toggleMode: () => {
+      if (!isTexFile(activeRel || primaryRel)) return
+      applyEditorMode(editorMode === 'visual' ? 'code' : 'visual', { persist: true })
+    },
     toggleSidebar: () => {
       const next = !fileSidebar.isOpen(); fileSidebar.setOpen(next); toolbar.setFilesOpen(next)
       if (projectKey) writeProjectSession(projectKey, { sidebarOpen: next })
@@ -781,6 +879,8 @@ export async function boot(): Promise<void> {
     exitFocusMode: () => { if (focusController.isActive()) focusController.toggle(false) },
     toggleSuggesting: () => setSuggestingMode(!suggestingMode),
     toggleSpellcheck: () => editorWiring.toggleSpellcheck(),
+    toggleSmartIndent: () => editorWiring.toggleSmartIndent(),
+    runEditAction: (action: Parameters<typeof editorWiring.runEditAction>[0]) => editorWiring.runEditAction(action),
     toggleDraftMode: () => void setDraftModeEnabled(!draftModeOn),
     setPdf2Up: (on: boolean) => ensurePdfPane().setLayoutMode?.(on ? 'two-up' : 'single'),
     isPdf2Up: () => ensurePdfPane().getLayoutMode?.() === 'two-up',
@@ -829,6 +929,8 @@ export async function boot(): Promise<void> {
       (s) => {
         reviewAuthor = s.reviewAuthor; agentEditLensOn = s.agentEditLens
         draftModeOn = s.draftMode
+        autoOpenErrorsDrawerOn = s.autoOpenErrorsDrawer
+        citeFormatSettings = s.citeFormatSettings
         toolbar.setDraftMode?.(draftModeOn)
         setAgentLensEnabled(primaryView, agentEditLensOn)
         if (secondaryView) setAgentLensEnabled(secondaryView, agentEditLensOn)
@@ -907,7 +1009,47 @@ export async function boot(): Promise<void> {
       const persisted = await hydrateProjectSessionFromStorage(projectKey)
       const pane = ensurePdfPane()
       pane.setRemoteCompileDisabled?.(false)
-      applyPersistedUiState({ persisted, fileSidebar, pane, setSpellcheck: (on) => editorWiring.setSpellcheckEnabled(on, { persist: false }) })
+      applyPersistedUiState({
+        persisted,
+        fileSidebar,
+        pane,
+        setSpellcheck: (on) => editorWiring.setSpellcheckEnabled(on, { persist: false }),
+        setSmartIndent: (on) => {
+          writeSmartIndentPref(on)
+          editorWiring.setSmartIndentEnabled(on, { persist: false })
+        },
+        setEditorMode: (mode) => {
+          writeEditorModePref(mode)
+          applyEditorMode(mode, { persist: false })
+        },
+        setPdfVisible: (vis) => {
+          layout.setPdfPaneVisible(vis, { persist: false })
+          toolbar.setPdfOpen(vis)
+        },
+        setSplitRatio: (ratio) => layout.setSplitRatio(ratio, { persist: false }),
+        setReviewOpen: (open) => {
+          if (open) {
+            const rail = reviewWiring.ensureReviewRail()
+            rail.setOpen(true)
+            toolbar.setReviewOpen(true)
+          }
+        }
+      })
+      if (!primaryViewportRestored) {
+        primaryViewportRestored = true
+        const len = primaryView.state.doc.length
+        if (persisted.primaryCursor && typeof persisted.primaryCursor.anchor === 'number') {
+          const anchor = Math.max(0, Math.min(len, persisted.primaryCursor.anchor))
+          const head = Math.max(0, Math.min(len, persisted.primaryCursor.head ?? anchor))
+          primaryView.dispatch({ selection: { anchor, head }, userEvent: 'select.restore' })
+        }
+        if (typeof persisted.primaryScrollTop === 'number' && persisted.primaryScrollTop > 0) {
+          const savedScroll = persisted.primaryScrollTop
+          requestAnimationFrame(() => {
+            if (!cleaned) primaryView.scrollDOM.scrollTop = savedScroll
+          })
+        }
+      }
       toolbar.setFilesOpen(fileSidebar.isOpen())
 
       await Promise.allSettled([
@@ -1040,8 +1182,10 @@ export async function boot(): Promise<void> {
 
   const cleanup = () => {
     if (cleaned) return
+    flushPrimaryViewportSave()
     cleaned = true; waitStopped = true
     if (overlayTimer !== null) window.clearTimeout(overlayTimer)
+    primaryView.scrollDOM.removeEventListener('scroll', onPrimaryScroll)
     flushPendingPrimaryChange()
     disposeKeyboard(); disposeLifecycle?.(); docSession?.dispose()
     for (const d of [fileSession, buildSync, reviewCollab]) d.dispose()

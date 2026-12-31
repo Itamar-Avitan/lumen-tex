@@ -4,12 +4,13 @@ import type { BuildSnapshot, Issue } from '../protocol'
 import { formatShortcut, isEditableEventTarget, matchesShortcut } from '../shortcuts'
 import type { PaletteAction } from '../ui/palette'
 import type { PdfPaneController } from '../ui/pdf-pane'
-import type { FormatAction } from '../ui/toolbar'
+import type { EditAction, FormatAction } from '../ui/toolbar'
 
 export interface CommandsDeps {
   compileNow: () => Promise<void>
   syncForward: () => Promise<void>
   togglePdf: () => void
+  toggleMode?: () => void
   toggleSidebar: () => void
   openOutlineTab: () => void
   toggleFocusMode: () => void
@@ -17,7 +18,9 @@ export interface CommandsDeps {
   exitFocusMode?: () => void
   toggleSuggesting: () => void
   toggleSpellcheck: () => void
+  toggleSmartIndent?: () => void
   toggleDraftMode?: () => void
+  runEditAction?: (action: EditAction) => void
   setPdf2Up: (enabled: boolean) => void
   isPdf2Up: () => boolean
   setPdfFitPage: () => void
@@ -129,6 +132,113 @@ export function buildPaletteActions(deps: CommandsDeps): PaletteAction[] {
       keywords: ['spell', 'grammar', 'check'],
       run: () => deps.toggleSpellcheck()
     },
+    ...(deps.toggleMode
+      ? [
+          {
+            id: 'toggle-mode',
+            title: `${uiText('visual')} / ${uiText('code')}`,
+            shortcut: formatShortcut('toggle-mode'),
+            keywords: ['mode', 'visual', 'code', 'source', 'switch'],
+            run: () => deps.toggleMode?.()
+          }
+        ]
+      : []),
+    ...(deps.toggleSmartIndent
+      ? [
+          {
+            id: 'toggle-smart-indent',
+            title: uiText('smartIndentToggle'),
+            keywords: ['indent', 'auto', 'smart', 'item', 'list', 'enter', 'format'],
+            run: () => deps.toggleSmartIndent?.()
+          }
+        ]
+      : []),
+    ...(deps.runEditAction
+      ? [
+          {
+            id: 'edit-toggle-comment',
+            title: uiText('editToggleComment'),
+            shortcut: formatShortcut('toggle-comment'),
+            keywords: ['comment', 'uncomment', '%', 'percent', 'line'],
+            run: () => deps.runEditAction?.('toggle-comment')
+          },
+          {
+            id: 'edit-indent',
+            title: uiText('editIndentLines'),
+            shortcut: formatShortcut('indent-more'),
+            keywords: ['indent', 'tab', 'shift', 'right'],
+            run: () => deps.runEditAction?.('indent')
+          },
+          {
+            id: 'edit-outdent',
+            title: uiText('editOutdentLines'),
+            shortcut: formatShortcut('indent-less'),
+            keywords: ['outdent', 'dedent', 'unindent', 'shift', 'left'],
+            run: () => deps.runEditAction?.('outdent')
+          },
+          {
+            id: 'edit-reindent',
+            title: uiText('editReindent'),
+            shortcut: formatShortcut('reindent-selection'),
+            keywords: ['reindent', 'format', 'indent', 'environment', 'clean'],
+            run: () => deps.runEditAction?.('reindent')
+          },
+          {
+            id: 'edit-wrap-env',
+            title: uiText('editWrapEnvironment'),
+            shortcut: formatShortcut('wrap-environment'),
+            keywords: ['wrap', 'begin', 'end', 'environment', 'block'],
+            run: () => deps.runEditAction?.('wrap-env')
+          },
+          {
+            id: 'edit-align-table',
+            title: uiText('editAlignTable'),
+            shortcut: formatShortcut('align-table'),
+            keywords: ['align', 'table', 'tabular', 'columns', 'ampersand', '&'],
+            run: () => deps.runEditAction?.('align-table')
+          },
+          {
+            id: 'edit-bullet-list',
+            title: uiText('insertBulletList'),
+            keywords: ['itemize', 'bullet', 'list', 'item'],
+            run: () => deps.runEditAction?.('bullet-list')
+          },
+          {
+            id: 'edit-numbered-list',
+            title: uiText('insertNumberedList'),
+            keywords: ['enumerate', 'numbered', 'ordered', 'list', 'item'],
+            run: () => deps.runEditAction?.('numbered-list')
+          },
+          {
+            id: 'edit-move-up',
+            title: uiText('editMoveLineUp'),
+            shortcut: formatShortcut('move-line-up'),
+            keywords: ['move', 'line', 'up', 'swap'],
+            run: () => deps.runEditAction?.('move-line-up')
+          },
+          {
+            id: 'edit-move-down',
+            title: uiText('editMoveLineDown'),
+            shortcut: formatShortcut('move-line-down'),
+            keywords: ['move', 'line', 'down', 'swap'],
+            run: () => deps.runEditAction?.('move-line-down')
+          },
+          {
+            id: 'edit-duplicate-line',
+            title: uiText('editDuplicateLine'),
+            shortcut: formatShortcut('copy-line-down'),
+            keywords: ['duplicate', 'copy', 'line'],
+            run: () => deps.runEditAction?.('duplicate-line')
+          },
+          {
+            id: 'edit-delete-line',
+            title: uiText('editDeleteLine'),
+            shortcut: formatShortcut('delete-line'),
+            keywords: ['delete', 'remove', 'line'],
+            run: () => deps.runEditAction?.('delete-line')
+          }
+        ]
+      : []),
     ...(deps.toggleDraftMode
       ? [
           {
@@ -389,6 +499,17 @@ export function createKeyboardController(deps: CommandsDeps): () => void {
     }
 
     if (isEditableEventTarget(e.target) && !activeEl?.closest?.('.cm-editor')) {
+      return
+    }
+
+    if (matchesShortcut(e, 'toggle-mode') && deps.toggleMode) {
+      e.preventDefault()
+      deps.toggleMode()
+      return
+    }
+    if (matchesShortcut(e, 'toggle-suggesting')) {
+      e.preventDefault()
+      deps.toggleSuggesting()
       return
     }
 

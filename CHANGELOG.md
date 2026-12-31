@@ -2,6 +2,19 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.3.1] - 2026-12-31
+
+### Added
+- **Clickable Edit, Indent & LaTeX Tools Bar (`src/ui/toolbar.ts`, `src/editor/latex-edit.ts`, `src/ui/icons.ts`, `editor/editor.css`)**: Added a compact Edit Tools cluster right beside the formatting bar (and kept visible in **Code** mode too!) with a 1-click **`%` Toggle Comment** button (`⌘/`), a 1-click **Smart Auto-Indent & `\item`** ON/OFF toggle button, and a **`{ } ▾` Edit & Format menu** showing every editing shortcut inline (`⌘/`, `⌘]`, `⌘[`, `⌥⌘\`, `⌥⌘E`, `⌥⌘T`, Bullet/Numbered lists, Move/Duplicate/Delete line).
+- **Smart LaTeX Auto-Indentation & Auto-`\item` (`src/editor/latex-edit.ts`, `src/editor/setup.ts`)**: Toggleable LaTeX `indentService` that indents inside `\begin{...}` environments (keeping `\begin{document}` flat and verbatim blocks untouched), auto-dedents `\end{...}` while typing, automatically inserts `\item ` (or `\item[] ` in `description`) on `Enter` inside lists with double-`Enter` empty-`\item` exit and `⇧Enter` plain-line escape, plus **Re-indent Selection / Environment (`⌥⌘\`)**, **Wrap in `\begin{…}…\end{…}` (`⌥⌘E`)** with mirrored multi-cursor editing, **Align Table `&` Columns (`⌥⌘T`)**, and a non-Latin/Hebrew physical-key fallback for `⌘/`.
+- **Complete Shortcut Discoverability (`src/shortcuts.ts`, `src/ui/shortcuts-modal.ts`, `src/controllers/commands.ts`, `src/editor/selection-actions.ts`, `src/i18n/*.ts`)**: Added an **Edit & Indent** group to the Shortcuts Sheet (`⇧⌘/`), all edit/indent/LaTeX commands to the Command Palette (`⇧⌘P`), editing actions to the right-click context menu, wired `⌥⇧V` / `⌥⇧S` mode toggles, removed the stale `Mod-Shift-L` collision so `⇧⌘L` selects all matches, and translated all new UI labels across all 11 locales.
+- **Customizable Citation & DOI Paste Settings (`src/latex/cite-format.ts`, `src/controllers/editor-wiring.ts`, `orca-plugin.json`)**: Added Orca Settings for `Citations · Pasted DOI / arXiv / OpenReview action` (`wrap` / `key-only` / `bib-only`), `Citations · Default citation command` (`\cite`, `\citep`, `\citet`, `\citealp`, `\parencite`, `\textcite`, `\autocite`, bare key, or custom wrapper), and `Citations · Custom citation wrapper`.
+- **Instant Resume Across Tab Switches (`worker/main.ts`, `src/controllers/layout.ts`, `src/ui/pdf-pane.ts`, `src/main.ts`)**: Extended warm worker build linger (`60s -> 15 min`, capped at 6 idle builds LRU), added zero-SSH warm-build matching in `latex.attach` to skip workspace scans and immediately stream cached PDFs on tab return, persisted and restored `Visual`/`Code` mode, `Smart Auto-Indent`, PDF visibility, split ratio, Review Notes state, primary `main.tex` cursor + scroll position, and exact PDF page/scroll/zoom place without flashing the Welcome card.
+
+### Fixed
+- **Prevented double-wrapped `\citep{\cite{key}}` (`src/latex/cite-format.ts`, `src/controllers/editor-wiring.ts`)**: Pasting a DOI/arXiv/OpenReview link or inserting from Cite Modal/Zotero inside any existing `\cite…{…}` command now detects the enclosing braces automatically and inserts only the bare BibTeX key (adding `, ` when appending after an existing key).
+- **Stopped Errors & Warnings drawer from persistently popping open while typing (`src/controllers/build-sync.ts`, `src/main.ts`, `orca-plugin.json`)**: Added `Build · Auto-open Errors drawer on failed compile` defaulting to `false` so unfinished placeholders never steal editor space; clicking **Issues** now always switches directly to the Issues tab.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added

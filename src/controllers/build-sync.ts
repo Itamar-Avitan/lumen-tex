@@ -30,6 +30,8 @@ export interface BuildSyncDeps {
     durationMs: number
   }) => void
   openDiagnosticsDrawer: () => void
+  /** When true, failed builds auto-open the Diagnostics drawer (default false so typing never blocks the user). */
+  shouldAutoOpenDiagnostics?: () => boolean
   clearSyncForwardCache: () => void
   loadPdf: (rev: number, chunks: number) => Promise<boolean>
   onRefreshMetadata: () => Promise<void> | void
@@ -110,7 +112,7 @@ export function createBuildSyncController(deps: BuildSyncDeps): BuildSyncControl
         if (!deps.hasPdfDocument()) {
           deps.setPdfEmpty(deps.messages.buildFailed, '')
         }
-        if (dismissedErrorSig !== '') {
+        if (deps.shouldAutoOpenDiagnostics?.() && dismissedErrorSig !== '') {
           deps.openDiagnosticsDrawer()
         }
       }
@@ -155,7 +157,7 @@ export function createBuildSyncController(deps: BuildSyncDeps): BuildSyncControl
 
     if (failed || errorCount > 0) {
       const sig = issueSignature(lastIssues)
-      if (sig !== dismissedErrorSig) {
+      if (deps.shouldAutoOpenDiagnostics?.() && sig !== dismissedErrorSig) {
         deps.openDiagnosticsDrawer()
       }
     } else {

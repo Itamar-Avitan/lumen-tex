@@ -798,7 +798,25 @@ export const ja: Translation = {
     collabOpenSetupCta: '設定を開く…',
     draftModeToggle: '高速ドラフトモード（図を枠表示）',
     draftModeBadge: 'ドラフト',
-    draftModeBadgeTitle: '高速ドラフトモード有効（図は枠のみで描画・PDFアップロード一時停止）。クリックで解除。'
+    draftModeBadgeTitle: '高速ドラフトモード有効（図は枠のみで描画・PDFアップロード一時停止）。クリックで解除。',
+    shortcutsGroupEdit: '編集とインデント',
+    editToolsAriaLabel: '編集・インデントツール',
+    editToolsMenuTitle: '編集・インデント・LaTeX ツール',
+    editToggleComment: 'コメント切替 (%)',
+    editIndentLines: '行をインデント',
+    editOutdentLines: '行のインデント解除',
+    editReindent: '選択範囲・環境を再インデント',
+    editWrapEnvironment: '\\begin{…}…\\end{…} で囲む',
+    editAlignTable: '表の列 (&) を整列',
+    alignTableNotInTable: 'tabular/align 環境内にカーソルを置くか、& を含む行を選択して列を整列してください。',
+    insertBulletList: '箇条書きリスト (itemize)',
+    insertNumberedList: '番号付きリスト (enumerate)',
+    editMoveLineUp: '行を上へ移動',
+    editMoveLineDown: '行を下へ移動',
+    editDuplicateLine: '行を複製',
+    editDeleteLine: '行を削除',
+    smartIndentToggle: 'スマート自動インデント & \\item',
+    smartIndentStatus: 'スマート自動インデント & \\item: {state}'
   },
 
   doc: {

@@ -30,6 +30,7 @@ import { latexCompletionSources, projectMetadataField, renderCiteSubline } from 
 import { diagnosticsExtension } from './diagnostics'
 import { focusModeExtension } from './focus'
 import { latexFoldService } from './folding'
+import { latexEditKeyBindings, latexSmartEditBaseExtensions, setSmartIndent } from './latex-edit'
 import { crlfOf, outsideChanges } from './outside'
 import { railGeometryExtension, type RailSink, railSinkFacet } from './rail-layout'
 import { type EditorActionsHost, selectionActionsExtension } from './selection-actions'
@@ -444,6 +445,8 @@ export interface EditorOptions {
   suggesting?: boolean
   /** Initial prose spellcheck state (default true). */
   spellcheck?: boolean
+  /** Initial Smart LaTeX Auto-Indent + Auto-\item state (default true). */
+  smartIndent?: boolean
   /** Author name for tracked changes (default 'Author'). */
   trackAuthor?: string
   /** Optional Agent Edit Lens callbacks. */
@@ -541,12 +544,14 @@ export function createEditorState(options: Omit<EditorOptions, 'parent'>): Edito
       spellcheckCompartment.of(spellcheckExtension(options.spellcheck ?? true)),
       placeholder(uiText('placeholder')),
       formattingKeymap,
+      ...latexSmartEditBaseExtensions(options.smartIndent ?? true),
       keymap.of([
         ...foldKeymap,
         ...closeBracketsKeymap,
         ...completionKeymap,
         ...searchKeymap,
         ...historyKeymap,
+        ...latexEditKeyBindings,
         ...defaultKeymap,
         indentWithTab
       ]),
@@ -628,4 +633,4 @@ export function replaceText(view: EditorView, text: string, opts?: { skipLens?: 
   })
 }
 
-export { redo, setSuggesting, suggestingCompartment, undo }
+export { redo, setSmartIndent, setSuggesting, suggestingCompartment, undo }

@@ -818,7 +818,25 @@ export const ru: Translation = {
     collabOpenSetupCta: 'Открыть настройку…',
     draftModeToggle: 'Быстрый черновой режим (рамки вместо рисунков)',
     draftModeBadge: 'Черновик',
-    draftModeBadgeTitle: 'Быстрый черновой режим активен (рисунки заменены рамками; выгрузка PDF приостановлена). Нажмите, чтобы отключить.'
+    draftModeBadgeTitle: 'Быстрый черновой режим активен (рисунки заменены рамками; выгрузка PDF приостановлена). Нажмите, чтобы отключить.',
+    shortcutsGroupEdit: 'Правка и отступы',
+    editToolsAriaLabel: 'Инструменты правки и отступов',
+    editToolsMenuTitle: 'Правка, отступы и инструменты LaTeX',
+    editToggleComment: 'Переключить комментарий (%)',
+    editIndentLines: 'Увеличить отступ',
+    editOutdentLines: 'Уменьшить отступ',
+    editReindent: 'Выровнять отступы выделения / окружения',
+    editWrapEnvironment: 'Обернуть в \\begin{…}…\\end{…}',
+    editAlignTable: 'Выровнять столбцы таблицы (&)',
+    alignTableNotInTable: 'Поместите курсор внутри окружения tabular/align или выделите строки с & для выравнивания столбцов.',
+    insertBulletList: 'Маркированный список (itemize)',
+    insertNumberedList: 'Нумерованный список (enumerate)',
+    editMoveLineUp: 'Переместить строку вверх',
+    editMoveLineDown: 'Переместить строку вниз',
+    editDuplicateLine: 'Дублировать строку',
+    editDeleteLine: 'Удалить строку',
+    smartIndentToggle: 'Умный автоотступ и \\item',
+    smartIndentStatus: 'Умный автоотступ и \\item: {state}'
   },
 
   doc: {

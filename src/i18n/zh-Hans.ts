@@ -798,7 +798,25 @@ export const zhHans: Translation = {
     collabOpenSetupCta: '打开设置…',
     draftModeToggle: '快速草稿模式（图片占位框）',
     draftModeBadge: '草稿',
-    draftModeBadgeTitle: '快速草稿模式已启用（图片仅渲染为占位框，暂停上传 PDF）。点击关闭。'
+    draftModeBadgeTitle: '快速草稿模式已启用（图片仅渲染为占位框，暂停上传 PDF）。点击关闭。',
+    shortcutsGroupEdit: '编辑与缩进',
+    editToolsAriaLabel: '编辑与缩进工具',
+    editToolsMenuTitle: '编辑、缩进与 LaTeX 工具',
+    editToggleComment: '切换注释 (%)',
+    editIndentLines: '增加缩进',
+    editOutdentLines: '减少缩进',
+    editReindent: '重新缩进选区 / 环境',
+    editWrapEnvironment: '包裹为 \\begin{…}…\\end{…}',
+    editAlignTable: '对齐表格列 (&)',
+    alignTableNotInTable: '请将光标放在 tabular/align 环境内，或选中包含 & 的行以对齐列。',
+    insertBulletList: '无序列表 (itemize)',
+    insertNumberedList: '有序列表 (enumerate)',
+    editMoveLineUp: '上移行',
+    editMoveLineDown: '下移行',
+    editDuplicateLine: '复制当前行',
+    editDeleteLine: '删除当前行',
+    smartIndentToggle: '智能自动缩进与 \\item',
+    smartIndentStatus: '智能自动缩进与 \\item：{state}'
   },
 
   doc: {

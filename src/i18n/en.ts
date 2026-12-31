@@ -813,7 +813,25 @@ export const en = {
     collabOpenSetupCta: 'Open Setup…',
     draftModeToggle: 'Fast Draft Mode (placeholder figures)',
     draftModeBadge: 'Draft',
-    draftModeBadgeTitle: 'Fast Draft Mode active (figures rendered as bounding boxes; PDF upload paused). Click to disable.'
+    draftModeBadgeTitle: 'Fast Draft Mode active (figures rendered as bounding boxes; PDF upload paused). Click to disable.',
+    shortcutsGroupEdit: 'Edit & Indent',
+    editToolsAriaLabel: 'Editing and indentation tools',
+    editToolsMenuTitle: 'Edit, Indent & LaTeX Tools',
+    editToggleComment: 'Toggle comment (%)',
+    editIndentLines: 'Indent lines',
+    editOutdentLines: 'Outdent lines',
+    editReindent: 'Re-indent selection / environment',
+    editWrapEnvironment: 'Wrap in \\begin{…}…\\end{…}',
+    editAlignTable: 'Align table & columns',
+    alignTableNotInTable: 'Place the cursor inside a tabular/align environment or select rows with & to align columns.',
+    insertBulletList: 'Bullet list (itemize)',
+    insertNumberedList: 'Numbered list (enumerate)',
+    editMoveLineUp: 'Move line up',
+    editMoveLineDown: 'Move line down',
+    editDuplicateLine: 'Duplicate line',
+    editDeleteLine: 'Delete line',
+    smartIndentToggle: 'Smart Auto-Indent & \\item',
+    smartIndentStatus: 'Smart Auto-Indent & \\item: {state}'
   },
 
   /** What LaTeX prints for its constructs, in the document's language (babel's `\figurename`…). */

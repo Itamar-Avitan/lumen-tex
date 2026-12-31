@@ -798,7 +798,25 @@ export const de: Translation = {
     collabOpenSetupCta: 'Einrichtung öffnen…',
     draftModeToggle: 'Schneller Entwurfsmodus (Platzhalter-Abbildungen)',
     draftModeBadge: 'Entwurf',
-    draftModeBadgeTitle: 'Schneller Entwurfsmodus aktiv (Abbildungen als Rahmen; PDF-Upload pausiert). Zum Deaktivieren klicken.'
+    draftModeBadgeTitle: 'Schneller Entwurfsmodus aktiv (Abbildungen als Rahmen; PDF-Upload pausiert). Zum Deaktivieren klicken.',
+    shortcutsGroupEdit: 'Bearbeiten & Einzug',
+    editToolsAriaLabel: 'Bearbeitungs- und Einzugswerkzeuge',
+    editToolsMenuTitle: 'Bearbeiten, Einzug & LaTeX-Werkzeuge',
+    editToggleComment: 'Kommentar umschalten (%)',
+    editIndentLines: 'Zeilen einrücken',
+    editOutdentLines: 'Zeilen ausrücken',
+    editReindent: 'Auswahl / Umgebung neu einrücken',
+    editWrapEnvironment: 'In \\begin{…}…\\end{…} einschließen',
+    editAlignTable: 'Tabellenspalten (&) ausrichten',
+    alignTableNotInTable: 'Setze den Cursor in eine tabular/align-Umgebung oder markiere Zeilen mit &, um Spalten auszurichten.',
+    insertBulletList: 'Aufzählungsliste (itemize)',
+    insertNumberedList: 'Nummerierte Liste (enumerate)',
+    editMoveLineUp: 'Zeile nach oben verschieben',
+    editMoveLineDown: 'Zeile nach unten verschieben',
+    editDuplicateLine: 'Zeile duplizieren',
+    editDeleteLine: 'Zeile löschen',
+    smartIndentToggle: 'Intelligenter Einzug & \\item',
+    smartIndentStatus: 'Intelligenter Einzug & \\item: {state}'
   },
 
   doc: {

@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "lumen-tex",
   "name": "Lumen TeX",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Local-first, zero-telemetry LaTeX editor with Visual/Code modes, live PDF, SyncTeX, review comments, and SSH compile.",
   "author": {
     "name": "Itamar Avitan",
@@ -210,6 +210,68 @@
         "description": "Replaces included figures with exact-size placeholder boxes during preview compiles for 2x–5x faster builds on figure-heavy papers. Never overwrites your remote PDF on upload.",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "autoOpenErrorsDrawer",
+        "title": "Build · Auto-open Errors drawer on failed compile",
+        "description": "Automatically open the Errors & Warnings side drawer when a build fails. Off by default so typing unfinished placeholders never blocks your editor; errors still show on the Issues badge and inline highlights.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "doiPasteBehavior",
+        "title": "Citations · Pasted DOI / arXiv / OpenReview action",
+        "description": "What happens when you convert a pasted DOI, arXiv, or OpenReview link. Inside an existing \\cite…{…} command, Lumen TeX always inserts only the BibTeX key so it never double-wraps.",
+        "type": "string",
+        "enum": [
+          "wrap",
+          "key-only",
+          "bib-only"
+        ],
+        "enumLabels": [
+          "Add to .bib and insert citation (uses Citation command)",
+          "Add to .bib and replace with BibTeX key only",
+          "Add to .bib only (do not replace pasted text)"
+        ],
+        "default": "wrap"
+      },
+      {
+        "key": "citeFormat",
+        "title": "Citations · Default citation command",
+        "description": "Citation wrapper used by Cite modal, Zotero picker, and DOI/arXiv paste conversion when outside an existing \\cite…{…} command.",
+        "type": "string",
+        "enum": [
+          "cite",
+          "citep",
+          "citet",
+          "citealp",
+          "parencite",
+          "textcite",
+          "autocite",
+          "key",
+          "custom"
+        ],
+        "enumLabels": [
+          "\\cite{key}",
+          "\\citep{key} (natbib parenthetical)",
+          "\\citet{key} (natbib textual)",
+          "\\citealp{key} (natbib no parens)",
+          "\\parencite{key} (biblatex)",
+          "\\textcite{key} (biblatex)",
+          "\\autocite{key} (biblatex)",
+          "BibTeX key only (key)",
+          "Custom wrapper (configured below)"
+        ],
+        "default": "cite"
+      },
+      {
+        "key": "citeCustomWrapper",
+        "title": "Citations · Custom citation wrapper",
+        "description": "Used when Default citation command is set to Custom wrapper. Use {key} (or {{key}} inside braces) as placeholder — e.g. \\citep{{key}}, \\parencite[see][]{key}, or a bare command name like \\mycite.",
+        "type": "string",
+        "default": "\\citep{{key}}",
+        "placeholder": "\\citep{{key}}",
+        "maxLength": 120
       },
       {
         "key": "outDir",

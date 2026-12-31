@@ -67,12 +67,24 @@ test('matchesShortcut matches via e.code for macOS Option+Shift dead/special cha
   )
 })
 
-test('no key conflict on Mod-Shift-K (CM6 deleteLine) or Mod-Alt-Up/Down (CM6 multi-cursor)', () => {
-  const bindings = new Set(SHORTCUTS.map((s) => s.cmKey.toLowerCase()))
-  assert.equal(bindings.has('mod-shift-k'), false)
-  assert.equal(bindings.has('mod-alt-arrowup'), false)
-  assert.equal(bindings.has('mod-alt-arrowdown'), false)
-  assert.equal(bindings.has('mod-m'), false)
+test('custom shortcuts do not hijack CM6 built-in keys and built-in edit shortcuts are registered', () => {
+  const customBindings = new Set(SHORTCUTS.filter((s) => !s.builtin).map((s) => s.cmKey.toLowerCase()))
+  assert.equal(customBindings.has('mod-shift-k'), false)
+  assert.equal(customBindings.has('mod-/'), false)
+  assert.equal(customBindings.has('mod-alt-arrowup'), false)
+  assert.equal(customBindings.has('mod-alt-arrowdown'), false)
+  assert.equal(customBindings.has('mod-m'), false)
+  assert.equal(customBindings.has('mod-shift-4'), false)
+
+  assert.equal(getShortcut('toggle-comment').binding, 'Mod-/')
+  assert.equal(getShortcut('toggle-comment').builtin, true)
+  assert.equal(getShortcut('delete-line').binding, 'Mod-Shift-K')
+  assert.equal(getShortcut('delete-line').builtin, true)
+  assert.equal(getShortcut('indent-more').binding, 'Mod-]')
+  assert.equal(getShortcut('indent-less').binding, 'Mod-[')
+  assert.equal(getShortcut('reindent-selection').binding, 'Mod-Alt-\\')
+  assert.equal(getShortcut('wrap-environment').binding, 'Mod-Alt-E')
+  assert.equal(getShortcut('align-table').binding, 'Mod-Alt-T')
 })
 
 test('isEditableEventTarget distinguishes external form inputs from CodeMirror editor content', () => {
@@ -99,7 +111,7 @@ test('F8 / Shift-F8 are bound to diagnostics (next-issue / prev-issue) and Alt-F
     bindings.add(bk)
   }
 
-  for (const forbidden of ['mod-/', 'mod-shift-4']) {
+  for (const forbidden of ['mod-shift-4']) {
     assert.equal(cmKeys.has(forbidden), false, `cmKey ${forbidden} must not exist`)
     assert.equal(bindings.has(forbidden), false, `binding ${forbidden} must not exist`)
   }

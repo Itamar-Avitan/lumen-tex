@@ -13,6 +13,19 @@ import { getPortalRoot, notifyFloatingPopupOpened, positionAnchoredPopup, unregi
 
 export type EditorMode = 'visual' | 'code'
 export type FormatAction = 'bold' | 'italic' | 'math' | 'section' | 'link' | 'figure' | 'table'
+export type EditAction =
+  | 'toggle-comment'
+  | 'indent'
+  | 'outdent'
+  | 'reindent'
+  | 'wrap-env'
+  | 'align-table'
+  | 'bullet-list'
+  | 'numbered-list'
+  | 'move-line-up'
+  | 'move-line-down'
+  | 'duplicate-line'
+  | 'delete-line'
 
 export interface VenueBudgetOverride {
   limit: number
@@ -53,6 +66,8 @@ export interface ToolbarOptions {
   onCite?: () => void
   onAskAgent?: () => void
   onToggleSpellcheck?: (enabled: boolean) => void
+  onToggleSmartIndent?: (enabled: boolean) => void
+  onEditAction?: (action: EditAction) => void
   onToggleDraftMode?: (enabled: boolean) => void
   onExportBundle?: () => void
   onNewFromTemplate?: () => void
@@ -74,6 +89,7 @@ export interface ToolbarController {
   setDiffOpen(open: boolean): void
   setFocusOpen(open: boolean): void
   setSpellcheckEnabled?(enabled: boolean): void
+  setSmartIndentEnabled?(enabled: boolean): void
   setDraftMode?(enabled: boolean): void
   setReviewBadge(count: number): void
   /** @deprecated Alias for `setReviewBadge`. */
@@ -274,6 +290,44 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
 
   formatGroup.append(symbolBtn, insertWrap, fmtOverflowBtn)
 
+  // ---- Universal Edit Tools cluster (visible in BOTH Visual and Code modes):
+  //      % Toggle Comment, Smart Auto-Indent ON/OFF toggle, and Edit & Format ▾ menu
+  const edbarEditSep = document.createElement('span')
+  edbarEditSep.className = 'lt-bar-sep lt-edbar-edit-sep'
+  edbarEditSep.setAttribute('aria-hidden', 'true')
+
+  const editToolsGroup = document.createElement('div')
+  editToolsGroup.className = 'lt-toolbar-group lt-edit-tools-group'
+  editToolsGroup.setAttribute('role', 'group')
+  editToolsGroup.setAttribute('aria-label', uiText('editToolsAriaLabel'))
+
+  const commentBtn = document.createElement('button')
+  commentBtn.type = 'button'
+  commentBtn.className = 'lt-icon-btn lt-edit-primary-btn lt-comment-toggle-btn'
+  commentBtn.append(createIcon('percent'))
+  commentBtn.addEventListener('mousedown', (e) => e.preventDefault())
+  commentBtn.addEventListener('click', () => options.onEditAction?.('toggle-comment'))
+
+  const smartIndentBtn = document.createElement('button')
+  smartIndentBtn.type = 'button'
+  smartIndentBtn.className = 'lt-icon-btn lt-toggle-btn lt-edit-primary-btn lt-smart-indent-btn is-pressed'
+  smartIndentBtn.setAttribute('aria-pressed', 'true')
+  smartIndentBtn.append(createIcon('autoIndent'))
+  smartIndentBtn.addEventListener('mousedown', (e) => e.preventDefault())
+
+  const editMenuWrap = document.createElement('div')
+  editMenuWrap.className = 'lt-insert-wrap lt-edit-menu-wrap'
+  const editMenuBtn = document.createElement('button')
+  editMenuBtn.type = 'button'
+  editMenuBtn.className = 'lt-icon-btn lt-edit-menu-btn'
+  editMenuBtn.setAttribute('aria-haspopup', 'menu')
+  editMenuBtn.setAttribute('aria-expanded', 'false')
+  editMenuBtn.append(createIcon('braces'), createIcon('chevronDown', 'lt-icon lt-edit-caret'))
+  editMenuBtn.addEventListener('mousedown', (e) => e.preventDefault())
+  editMenuWrap.append(editMenuBtn)
+
+  editToolsGroup.append(commentBtn, smartIndentBtn, editMenuWrap)
+
   const edbarPanels = document.createElement('div')
   edbarPanels.className = 'lt-toolbar-group lt-edbar-panels'
 
@@ -298,6 +352,11 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   fmtOverflowMenu.className = 'lt-fmt-overflow-menu lt-insert-menu lt-portal-popup'
   fmtOverflowMenu.setAttribute('role', 'menu')
   fmtOverflowMenu.hidden = true
+
+  const editToolsMenu = document.createElement('div')
+  editToolsMenu.className = 'lt-edit-tools-menu lt-insert-menu lt-portal-popup'
+  editToolsMenu.setAttribute('role', 'menu')
+  editToolsMenu.hidden = true
 
   const symbolPopover = document.createElement('div')
   symbolPopover.className = 'lt-symbol-popover lt-portal-popup'
@@ -327,6 +386,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     const anyOpen =
       !insertMenu.hidden ||
       !fmtOverflowMenu.hidden ||
+      !editToolsMenu.hidden ||
       !symbolPopover.hidden ||
       !tablePopover.hidden ||
       !overflowMenu.hidden ||
@@ -343,6 +403,10 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     if (fmtOverflowMenu !== except && !fmtOverflowMenu.hidden) {
       fmtOverflowMenu.hidden = true
       fmtOverflowBtn.setAttribute('aria-expanded', 'false')
+    }
+    if (editToolsMenu !== except && !editToolsMenu.hidden) {
+      editToolsMenu.hidden = true
+      editMenuBtn.setAttribute('aria-expanded', 'false')
     }
     if (symbolPopover !== except && !symbolPopover.hidden) {
       symbolPopover.hidden = true
@@ -430,6 +494,50 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     openSymbolPopover(anchor)
   })
   insertMenu.append(insertSymbolItem)
+
+  const insertBulletListItem = document.createElement('button')
+  insertBulletListItem.type = 'button'
+  insertBulletListItem.className = 'lt-insert-item'
+  insertBulletListItem.setAttribute('role', 'menuitem')
+  const insertBulletListLbl = document.createTextNode(uiText('insertBulletList'))
+  insertBulletListItem.append(createIcon('listBullet'), insertBulletListLbl)
+  insertBulletListItem.addEventListener('click', () => {
+    closeInsertMenu()
+    options.onEditAction?.('bullet-list')
+  })
+  insertMenu.append(insertBulletListItem)
+
+  const insertNumberedListItem = document.createElement('button')
+  insertNumberedListItem.type = 'button'
+  insertNumberedListItem.className = 'lt-insert-item'
+  insertNumberedListItem.setAttribute('role', 'menuitem')
+  const insertNumberedListLbl = document.createTextNode(uiText('insertNumberedList'))
+  insertNumberedListItem.append(createIcon('listOrdered'), insertNumberedListLbl)
+  insertNumberedListItem.addEventListener('click', () => {
+    closeInsertMenu()
+    options.onEditAction?.('numbered-list')
+  })
+  insertMenu.append(insertNumberedListItem)
+
+  const insertWrapEnvItem = document.createElement('button')
+  insertWrapEnvItem.type = 'button'
+  insertWrapEnvItem.className = 'lt-insert-item lt-overflow-item'
+  insertWrapEnvItem.setAttribute('role', 'menuitem')
+  const insertWrapEnvMain = document.createElement('span')
+  insertWrapEnvMain.className = 'lt-overflow-item-main'
+  const insertWrapEnvLbl = document.createElement('span')
+  insertWrapEnvLbl.className = 'lt-overflow-item-label'
+  insertWrapEnvLbl.textContent = uiText('editWrapEnvironment')
+  insertWrapEnvMain.append(createIcon('braces'), insertWrapEnvLbl)
+  const insertWrapEnvSc = document.createElement('span')
+  insertWrapEnvSc.className = 'lt-overflow-item-shortcut lt-muted'
+  insertWrapEnvSc.textContent = formatShortcut('wrap-environment')
+  insertWrapEnvItem.append(insertWrapEnvMain, insertWrapEnvSc)
+  insertWrapEnvItem.addEventListener('click', () => {
+    closeInsertMenu()
+    options.onEditAction?.('wrap-env')
+  })
+  insertMenu.append(insertWrapEnvItem)
 
   insertBtn.addEventListener('click', (e) => {
     e.stopPropagation()
@@ -997,8 +1105,186 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   }
 
   let spellcheckEnabled = true
+  let smartIndentEnabled = true
   let draftModeEnabled = false
   let lastErrorCount = 0
+
+  // ---- Build Edit & Format dropdown menu (all clickable with visible shortcuts)
+  const closeEditToolsMenu = () => {
+    if (editToolsMenu.hidden) return
+    editToolsMenu.hidden = true
+    editMenuBtn.setAttribute('aria-expanded', 'false')
+    if (activePopup?.el === editToolsMenu) activePopup = null
+    syncToolbarMenuElevation()
+  }
+
+  function rebuildEditToolsMenu(): void {
+    editToolsMenu.replaceChildren()
+    type EditMenuEntry =
+      | { sep: true }
+      | {
+          id: string
+          icon: UiIconName
+          label: string
+          shortcut?: string
+          checked?: boolean
+          onClick: () => void
+        }
+    const entries: EditMenuEntry[] = [
+      {
+        id: 'toggle-comment',
+        icon: 'percent',
+        label: uiText('editToggleComment'),
+        shortcut: formatShortcut('toggle-comment'),
+        onClick: () => options.onEditAction?.('toggle-comment')
+      },
+      {
+        id: 'indent',
+        icon: 'indentIncrease',
+        label: uiText('editIndentLines'),
+        shortcut: formatShortcut('indent-more'),
+        onClick: () => options.onEditAction?.('indent')
+      },
+      {
+        id: 'outdent',
+        icon: 'indentDecrease',
+        label: uiText('editOutdentLines'),
+        shortcut: formatShortcut('indent-less'),
+        onClick: () => options.onEditAction?.('outdent')
+      },
+      {
+        id: 'reindent',
+        icon: 'autoIndent',
+        label: uiText('editReindent'),
+        shortcut: formatShortcut('reindent-selection'),
+        onClick: () => options.onEditAction?.('reindent')
+      },
+      { sep: true },
+      {
+        id: 'wrap-env',
+        icon: 'braces',
+        label: uiText('editWrapEnvironment'),
+        shortcut: formatShortcut('wrap-environment'),
+        onClick: () => options.onEditAction?.('wrap-env')
+      },
+      {
+        id: 'align-table',
+        icon: 'alignColumns',
+        label: uiText('editAlignTable'),
+        shortcut: formatShortcut('align-table'),
+        onClick: () => options.onEditAction?.('align-table')
+      },
+      {
+        id: 'bullet-list',
+        icon: 'listBullet',
+        label: uiText('insertBulletList'),
+        onClick: () => options.onEditAction?.('bullet-list')
+      },
+      {
+        id: 'numbered-list',
+        icon: 'listOrdered',
+        label: uiText('insertNumberedList'),
+        onClick: () => options.onEditAction?.('numbered-list')
+      },
+      { sep: true },
+      {
+        id: 'move-line-up',
+        icon: 'arrowUp',
+        label: uiText('editMoveLineUp'),
+        shortcut: formatShortcut('move-line-up'),
+        onClick: () => options.onEditAction?.('move-line-up')
+      },
+      {
+        id: 'move-line-down',
+        icon: 'arrowDown',
+        label: uiText('editMoveLineDown'),
+        shortcut: formatShortcut('move-line-down'),
+        onClick: () => options.onEditAction?.('move-line-down')
+      },
+      {
+        id: 'duplicate-line',
+        icon: 'copy',
+        label: uiText('editDuplicateLine'),
+        shortcut: formatShortcut('copy-line-down'),
+        onClick: () => options.onEditAction?.('duplicate-line')
+      },
+      {
+        id: 'delete-line',
+        icon: 'trash',
+        label: uiText('editDeleteLine'),
+        shortcut: formatShortcut('delete-line'),
+        onClick: () => options.onEditAction?.('delete-line')
+      },
+      { sep: true },
+      {
+        id: 'smart-indent',
+        icon: 'autoIndent',
+        label: uiText('smartIndentToggle'),
+        checked: smartIndentEnabled,
+        onClick: () => {
+          smartIndentEnabled = !smartIndentEnabled
+          syncSmartIndentUi()
+          options.onToggleSmartIndent?.(smartIndentEnabled)
+        }
+      }
+    ]
+
+    for (const entry of entries) {
+      if ('sep' in entry) {
+        const sep = document.createElement('div')
+        sep.className = 'lt-menu-sep'
+        sep.setAttribute('role', 'separator')
+        editToolsMenu.append(sep)
+        continue
+      }
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = `lt-insert-item lt-overflow-item${entry.checked ? ' is-pressed' : ''}`
+      btn.dataset.editAction = entry.id
+      btn.setAttribute('role', entry.checked !== undefined ? 'menuitemcheckbox' : 'menuitem')
+      if (entry.checked !== undefined) btn.setAttribute('aria-checked', String(entry.checked))
+      const main = document.createElement('span')
+      main.className = 'lt-overflow-item-main'
+      const lbl = document.createElement('span')
+      lbl.className = 'lt-overflow-item-label'
+      lbl.textContent = entry.label
+      main.append(createIcon(entry.icon), lbl)
+      btn.append(main)
+      if (entry.shortcut) {
+        const sc = document.createElement('span')
+        sc.className = 'lt-overflow-item-shortcut lt-muted'
+        sc.textContent = entry.shortcut
+        btn.append(sc)
+      } else if (entry.checked !== undefined) {
+        const st = document.createElement('span')
+        st.className = 'lt-overflow-item-shortcut lt-muted'
+        st.textContent = entry.checked ? uiText('toggleOn') : uiText('toggleOff')
+        btn.append(st)
+      }
+      btn.addEventListener('click', () => {
+        closeEditToolsMenu()
+        entry.onClick()
+      })
+      editToolsMenu.append(btn)
+    }
+  }
+
+  smartIndentBtn.addEventListener('click', () => {
+    smartIndentEnabled = !smartIndentEnabled
+    syncSmartIndentUi()
+    options.onToggleSmartIndent?.(smartIndentEnabled)
+  })
+
+  editMenuBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    if (editToolsMenu.hidden) {
+      rebuildEditToolsMenu()
+      editMenuBtn.setAttribute('aria-expanded', 'true')
+      openAnchoredPopup(editToolsMenu, editMenuBtn, closeEditToolsMenu, 'left')
+    } else {
+      closeEditToolsMenu()
+    }
+  })
 
   // Contextual clickable Draft Mode badge (visible only while Draft mode is active)
   const draftModeChip = document.createElement('button')
@@ -1064,6 +1350,15 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   ovSpellcheck.setAttribute('aria-checked', 'true')
   ovSpellcheck.classList.add('is-pressed')
 
+  const ovSmartIndent = mkOverflowItem('smart-indent', 'autoIndent', uiText('smartIndentToggle'), undefined, () => {
+    smartIndentEnabled = !smartIndentEnabled
+    syncSmartIndentUi()
+    options.onToggleSmartIndent?.(smartIndentEnabled)
+  })
+  ovSmartIndent.setAttribute('role', 'menuitemcheckbox')
+  ovSmartIndent.setAttribute('aria-checked', 'true')
+  ovSmartIndent.classList.add('is-pressed')
+
   const ovDraftMode = mkOverflowItem('draft-mode', 'play', uiText('draftModeToggle'), undefined, () => {
     draftModeEnabled = !draftModeEnabled
     syncDraftModeUi()
@@ -1113,6 +1408,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     if (!t) return
     if (insertMenu.contains(t) || insertBtn.contains(t)) return
     if (fmtOverflowMenu.contains(t) || fmtOverflowBtn.contains(t)) return
+    if (editToolsMenu.contains(t) || editMenuBtn.contains(t)) return
     if (symbolPopover.contains(t) || symbolBtn.contains(t)) return
     if (tablePopover.contains(t)) return
     if (budgetPopover.contains(t) || venueGaugeBtn.contains(t)) return
@@ -1129,6 +1425,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     if (!activePopup) return
     if (activePopup.el === insertMenu) positionAnchoredPopup(insertMenu, insertBtn, { align: 'right', gap: 4 })
     else if (activePopup.el === fmtOverflowMenu) positionAnchoredPopup(fmtOverflowMenu, fmtOverflowBtn, { align: 'left', gap: 4 })
+    else if (activePopup.el === editToolsMenu) positionAnchoredPopup(editToolsMenu, editMenuBtn, { align: 'left', gap: 4 })
     else if (activePopup.el === symbolPopover) positionAnchoredPopup(symbolPopover, symbolBtn.offsetParent ? symbolBtn : fmtOverflowBtn, { align: 'left', gap: 4 })
     else if (activePopup.el === tablePopover) positionAnchoredPopup(tablePopover, insertBtn.offsetParent ? insertBtn : fmtOverflowBtn, { align: 'right', gap: 4 })
     else if (activePopup.el === budgetPopover) positionAnchoredPopup(budgetPopover, venueGaugeBtn, { align: 'right', gap: 6 })
@@ -1141,7 +1438,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
 
   edbarPanels.append(filesBtn, errorsBtn, reviewBtn)
   edbarActions.append(wordStatsPill, citeBtn, askAgentBtn)
-  editorBar.append(edbarPanels, edbarFmtSep, formatGroup, edbarSpacer, edbarActions)
+  editorBar.append(edbarPanels, edbarFmtSep, formatGroup, edbarEditSep, editToolsGroup, edbarSpacer, edbarActions)
 
   rightZone.append(
     agentEditsBtn,
@@ -1169,6 +1466,18 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     ovSpellcheck.setAttribute('aria-checked', String(spellcheckEnabled))
     const stateStr = spellcheckEnabled ? uiText('toggleOn') : uiText('toggleOff')
     ovSpellcheck.title = uiText('spellcheckStatus', { state: stateStr })
+  }
+
+  function syncSmartIndentUi(): void {
+    smartIndentBtn.classList.toggle('is-pressed', smartIndentEnabled)
+    smartIndentBtn.setAttribute('aria-pressed', String(smartIndentEnabled))
+    ovSmartIndent.classList.toggle('is-pressed', smartIndentEnabled)
+    ovSmartIndent.setAttribute('aria-checked', String(smartIndentEnabled))
+    const stateStr = smartIndentEnabled ? uiText('toggleOn') : uiText('toggleOff')
+    const tip = uiText('smartIndentStatus', { state: stateStr })
+    smartIndentBtn.title = tip
+    smartIndentBtn.setAttribute('aria-label', tip)
+    ovSmartIndent.title = tip
   }
 
   function syncDraftModeUi(): void {
@@ -1215,6 +1524,17 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     }
     insertTableGridLbl.textContent = uiText('tableWizardLabel')
     insertSymbolLbl.textContent = uiText('insertSymbol')
+    insertBulletListLbl.textContent = uiText('insertBulletList')
+    insertNumberedListLbl.textContent = uiText('insertNumberedList')
+    insertWrapEnvLbl.textContent = uiText('editWrapEnvironment')
+    insertWrapEnvSc.textContent = formatShortcut('wrap-environment')
+
+    editToolsGroup.setAttribute('aria-label', uiText('editToolsAriaLabel'))
+    const commentTip = `${uiText('editToggleComment')} (${formatShortcut('toggle-comment')})`
+    commentBtn.title = commentTip
+    commentBtn.setAttribute('aria-label', commentTip)
+    editMenuBtn.title = uiText('editToolsMenuTitle')
+    editMenuBtn.setAttribute('aria-label', uiText('editToolsMenuTitle'))
 
     fmtOverflowLabel.textContent = uiText('moreFormat')
     fmtOverflowBtn.title = uiText('moreFormat')
@@ -1270,6 +1590,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     setOvLabel(ovDiff, uiText('diffAndSync'))
     setOvLabel(ovPreflight, uiText('preflightRun'))
     setOvLabel(ovSpellcheck, uiText('spellcheckToggle'))
+    setOvLabel(ovSmartIndent, uiText('smartIndentToggle'))
     setOvLabel(ovDraftMode, uiText('draftModeToggle'))
     setOvLabel(ovTemplate, uiText('newFromTemplate'))
     setOvLabel(ovExportBundle, uiText('exportBundle'))
@@ -1278,6 +1599,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     setOvLabel(ovShortcuts, uiText('shortcutsSheetTitle'))
 
     syncSpellcheckUi()
+    syncSmartIndentUi()
     syncDraftModeUi()
     renderWordStats(lastWordStats)
     renderBuildStatus(lastSnapshot)
@@ -1482,6 +1804,11 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
       syncSpellcheckUi()
     },
 
+    setSmartIndentEnabled(enabled) {
+      smartIndentEnabled = Boolean(enabled)
+      syncSmartIndentUi()
+    },
+
     setDraftMode(enabled) {
       draftModeEnabled = Boolean(enabled)
       syncDraftModeUi()
@@ -1551,6 +1878,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
       window.removeEventListener('scroll', onWindowScrollOrResize, true)
       insertMenu.remove()
       fmtOverflowMenu.remove()
+      editToolsMenu.remove()
       symbolPopover.remove()
       tablePopover.remove()
       budgetPopover.remove()

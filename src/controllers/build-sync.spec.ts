@@ -124,3 +124,52 @@ test('monotonic version filter drops older snapshot on same identity, accepts lo
   assert.deepEqual(seenVersions, [5, 1])
   ctrl.dispose()
 })
+
+test('failed builds do not auto-open Diagnostics drawer by default and respect shouldAutoOpenDiagnostics', async () => {
+  let autoOpen = false
+  let openCalls = 0
+  let staleCalls = 0
+  const ctrl = createBuildSyncController({
+    hasPdfDocument: () => true,
+    setPdfEmpty: () => {},
+    setPdfStale: (stale) => {
+      if (stale) staleCalls += 1
+    },
+    setToolbarBuildState: () => {},
+    setFocusBuildStatus: () => {},
+    setEditorDiagnostics: () => {},
+    updateDiagnosticsDrawer: () => {},
+    openDiagnosticsDrawer: () => {
+      openCalls += 1
+    },
+    shouldAutoOpenDiagnostics: () => autoOpen,
+    clearSyncForwardCache: () => {},
+    loadPdf: async () => false,
+    onRefreshMetadata: () => {},
+    messages: { compiling: 'c', buildFailed: 'f', remoteHost: (h) => h }
+  })
+
+  const failedSnap = makeSnap({
+    version: 1,
+    status: 'failed',
+    result: {
+      ok: false,
+      produced: false,
+      usedLatexmk: false,
+      usedPreamble: false,
+      issues: [{ severity: 'error', file: 'main.tex', line: 10, message: 'Undefined control sequence' }],
+      requirements: [],
+      logTail: '! Undefined control sequence',
+      durationMs: 40
+    }
+  })
+
+  await ctrl.handleSnapshot(failedSnap)
+  assert.equal(staleCalls, 1)
+  assert.equal(openCalls, 0, 'Diagnostics drawer must NOT pop open while typing when autoOpenErrorsDrawer is off')
+
+  autoOpen = true
+  await ctrl.handleSnapshot({ ...failedSnap, version: 2 })
+  assert.equal(openCalls, 1, 'Diagnostics drawer opens when user opts in via autoOpenErrorsDrawer')
+  ctrl.dispose()
+})

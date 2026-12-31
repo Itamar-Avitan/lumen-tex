@@ -2143,3 +2143,69 @@ test(
     badge.destroy()
   })
 )
+
+test(
+  'toolbar exposes clickable comment, smart auto-indent toggle, and edit tools menu in both Visual and Code modes',
+  withMockDom(({ doc }) => {
+    setUiLocale('en')
+    const editActions: string[] = []
+    const smartIndentStates: boolean[] = []
+    const app = doc.createElement('div')
+    app.className = 'lt-app'
+    doc.body.append(app)
+
+    const toolbar = createToolbar({
+      onModeChange: () => {},
+      onFormat: () => {},
+      onToggleFiles: () => {},
+      onTogglePdf: () => {},
+      onToggleDiagnostics: () => {},
+      onToggleReview: () => {},
+      onCompile: () => {},
+      onEditAction: (a) => editActions.push(a),
+      onToggleSmartIndent: (on) => smartIndentStates.push(on)
+    })
+    app.append(toolbar.element as unknown as MockElement)
+    app.append(toolbar.editorBar as unknown as MockElement)
+
+    const commentBtn = toolbar.editorBar.querySelector('.lt-comment-toggle-btn') as unknown as MockElement
+    const smartIndentBtn = toolbar.editorBar.querySelector('.lt-smart-indent-btn') as unknown as MockElement
+    const editMenuBtn = toolbar.editorBar.querySelector('.lt-edit-menu-btn') as unknown as MockElement
+    const editGroup = toolbar.editorBar.querySelector('.lt-edit-tools-group') as unknown as MockElement
+    assert.ok(commentBtn && smartIndentBtn && editMenuBtn && editGroup)
+
+    // Clicking % fires toggle-comment
+    commentBtn.click()
+    assert.deepEqual(editActions, ['toggle-comment'])
+
+    // Clicking Smart Auto-Indent toggles ON -> OFF -> ON and updates aria-pressed & .is-pressed
+    assert.equal(smartIndentBtn.getAttribute('aria-pressed'), 'true')
+    smartIndentBtn.click()
+    assert.equal(smartIndentBtn.getAttribute('aria-pressed'), 'false')
+    assert.equal(smartIndentBtn.classList.contains('is-pressed'), false)
+    assert.deepEqual(smartIndentStates, [false])
+
+    // Opening Edit & Format menu exposes clickable items with shortcuts
+    editMenuBtn.click()
+    const menu = app.querySelector('.lt-edit-tools-menu') as unknown as MockElement
+    assert.ok(menu && menu.hidden === false)
+    const menuBtns = Array.from(menu.querySelectorAll('button'))
+    const wrapBtn = menuBtns.find((b) => b.dataset.editAction === 'wrap-env')
+    const alignBtn = menuBtns.find((b) => b.dataset.editAction === 'align-table')
+    const reindentBtn = menuBtns.find((b) => b.dataset.editAction === 'reindent')
+    assert.ok(wrapBtn && alignBtn && reindentBtn)
+    wrapBtn.click()
+    assert.deepEqual(editActions, ['toggle-comment', 'wrap-env'])
+    assert.equal(menu.hidden, true)
+
+    // Switching to Code mode hides visual formatting (B/I/Σ/Ω/+) but keeps Edit Tools visible
+    toolbar.setMode('code')
+    const fmtGroup = toolbar.editorBar.querySelector('.lt-format-group') as unknown as MockElement
+    assert.equal(fmtGroup.hidden, true)
+    assert.equal(editGroup.hidden, false)
+    commentBtn.click()
+    assert.deepEqual(editActions, ['toggle-comment', 'wrap-env', 'toggle-comment'])
+
+    toolbar.destroy()
+  })
+)

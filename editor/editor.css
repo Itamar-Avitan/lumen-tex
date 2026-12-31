@@ -560,13 +560,48 @@ body {
   display: none;
 }
 
-@container lt-editor-bar (max-width: 680px) {
+.lt-edit-tools-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.lt-edit-menu-btn {
+  width: auto !important;
+  min-width: 30px;
+  padding: 0 5px !important;
+  gap: 2px;
+}
+
+.lt-edit-caret {
+  width: 10px !important;
+  height: 10px !important;
+  opacity: 0.72;
+}
+
+.lt-edit-tools-menu {
+  min-width: 272px;
+}
+
+.lt-edit-tools-menu .lt-overflow-item {
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.lt-menu-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--lt-border);
+}
+
+@container lt-editor-bar (max-width: 780px) {
   .lt-editor-bar .lt-word-stats-pill {
     display: none;
   }
 }
 
-@container lt-editor-bar (max-width: 540px) {
+@container lt-editor-bar (max-width: 640px) {
   .lt-editor-bar .lt-edbar-panels .lt-btn-label {
     display: none;
   }
@@ -575,7 +610,7 @@ body {
   }
 }
 
-@container lt-editor-bar (max-width: 420px) {
+@container lt-editor-bar (max-width: 520px) {
   .lt-editor-bar .lt-edbar-actions .lt-btn-label {
     display: none;
   }
@@ -584,7 +619,13 @@ body {
   }
 }
 
-@container lt-editor-bar (max-width: 340px) {
+@container lt-editor-bar (max-width: 425px) {
+  .lt-editor-bar .lt-edit-primary-btn {
+    display: none;
+  }
+}
+
+@container lt-editor-bar (max-width: 350px) {
   .lt-editor-bar .lt-fmt-primary-btn {
     display: none;
   }

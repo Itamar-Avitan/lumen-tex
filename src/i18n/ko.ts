@@ -798,7 +798,25 @@ export const ko: Translation = {
     collabOpenSetupCta: '설정 열기…',
     draftModeToggle: '빠른 초안 모드 (그림 자리표시자)',
     draftModeBadge: '초안',
-    draftModeBadgeTitle: '빠른 초안 모드 활성(그림을 외곽선 상자로 렌더링, PDF 업로드 일시 중지). 클릭하여 끄기.'
+    draftModeBadgeTitle: '빠른 초안 모드 활성(그림을 외곽선 상자로 렌더링, PDF 업로드 일시 중지). 클릭하여 끄기.',
+    shortcutsGroupEdit: '편집 및 들여쓰기',
+    editToolsAriaLabel: '편집 및 들여쓰기 도구',
+    editToolsMenuTitle: '편집, 들여쓰기 및 LaTeX 도구',
+    editToggleComment: '주석 전환 (%)',
+    editIndentLines: '줄 들여쓰기',
+    editOutdentLines: '줄 내어쓰기',
+    editReindent: '선택 영역 / 환경 다시 들여쓰기',
+    editWrapEnvironment: '\\begin{…}…\\end{…}로 감싸기',
+    editAlignTable: '표 열(&) 정렬',
+    alignTableNotInTable: 'tabular/align 환경 안에 커서를 두거나 &가 포함된 줄을 선택해 열을 정렬하세요.',
+    insertBulletList: '글머리 기호 목록 (itemize)',
+    insertNumberedList: '번호 매기기 목록 (enumerate)',
+    editMoveLineUp: '줄 위로 이동',
+    editMoveLineDown: '줄 아래로 이동',
+    editDuplicateLine: '줄 복제',
+    editDeleteLine: '줄 삭제',
+    smartIndentToggle: '스마트 자동 들여쓰기 & \\item',
+    smartIndentStatus: '스마트 자동 들여쓰기 & \\item: {state}'
   },
 
   doc: {

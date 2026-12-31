@@ -5,21 +5,36 @@ import { EditorView, type Tooltip, ViewPlugin, keymap, showTooltip } from '@code
 import { canReadClipboardText, copyTextToClipboard } from '../clipboard'
 import { uiText } from '../i18n/index'
 import { detectSmartPaste, type SmartPasteMatch } from '../latex/paste-transforms'
+import {
+  DEFAULT_CITE_FORMAT_SETTINGS,
+  describeCiteFormatPreview,
+  detectCiteBraceContext,
+  type CiteFormatSettings
+} from '../latex/cite-format'
 import { formatKeys, formatShortcut } from '../shortcuts'
 import { type ContextMenuHandle, type ContextMenuItem, openContextMenu } from '../ui/context-menu'
 import { createIcon } from '../ui/icons'
 import { type JumpTarget, describeJumpTarget, jumpTargetAt } from './jump-target'
+import {
+  alignTableColumns,
+  findEnclosingAlignableRange,
+  indentLess,
+  indentMore,
+  reindentLatexSelection,
+  toggleComment,
+  wrapInEnvironment
+} from './latex-edit'
 import { openComposer } from './review'
 import { resolveTracked, suggesting, trackedField } from './track-changes'
 
-export function smartPasteActionLabel(kind: SmartPasteMatch['kind']): string {
+export function smartPasteActionLabel(kind: SmartPasteMatch['kind'], citationPreview?: string): string {
   switch (kind) {
     case 'table':
       return uiText('pasteBooktabsTable')
     case 'markdown':
       return uiText('pasteMarkdownToLatex')
     case 'citation':
-      return `${uiText('citeLookupBtn')} (\\cite{…})`
+      return `${uiText('citeLookupBtn')} (${citationPreview || '\\cite{…}'})`
     case 'url':
       return uiText('pasteWrapUrl')
   }
@@ -29,6 +44,7 @@ export interface EditorActionsHost {
   openComposer?: (mode: 'comment' | 'suggestion') => void
   onCite?: () => void
   onSmartConvertSelection?: (view: EditorView, from: number, to: number, text: string) => void | Promise<void>
+  getCiteFormatSettings?: () => CiteFormatSettings
   onAskAgent?: () => void
   canJumpToPdf?: () => { ok: boolean; reason?: string }
   syncForward?: (line: number) => void | Promise<void>
@@ -332,10 +348,17 @@ export function buildEditorContextMenuItems(
       const selectedText = view.state.sliceDoc(sel.from, sel.to)
       const smart = detectSmartPaste(selectedText)
       if (!smart) return []
+      const citePreview =
+        smart.kind === 'citation'
+          ? describeCiteFormatPreview(host.getCiteFormatSettings?.() ?? DEFAULT_CITE_FORMAT_SETTINGS, {
+              forDoiPaste: true,
+              insideCiteBraces: detectCiteBraceContext(view.state.doc.toString(), sel.from, sel.to).inside
+            })
+          : undefined
       return [
         {
           id: 'smart-convert',
-          label: smartPasteActionLabel(smart.kind),
+          label: smartPasteActionLabel(smart.kind, citePreview),
           onSelect: () => {
             markExternalAction()
             void host.onSmartConvertSelection?.(view, sel.from, sel.to, selectedText)
@@ -393,8 +416,81 @@ export function buildEditorContextMenuItems(
   }
 
   const canReadClipboard = canReadClipboardText()
+  const inAlignable =
+    isTex &&
+    (Boolean(findEnclosingAlignableRange(state.doc, pos, state.tabSize)) ||
+      (!sel.empty && state.sliceDoc(sel.from, sel.to).includes('&')))
 
   items.push(
+    { kind: 'separator' },
+    {
+      id: 'toggle-comment',
+      label: uiText('editToggleComment'),
+      shortcut: formatShortcut('toggle-comment'),
+      disabled: readOnly,
+      reason: readOnly ? uiText('readOnly') : undefined,
+      onSelect: () => {
+        toggleComment(view)
+      }
+    },
+    {
+      id: 'indent-more',
+      label: uiText('editIndentLines'),
+      shortcut: formatShortcut('indent-more'),
+      disabled: readOnly,
+      reason: readOnly ? uiText('readOnly') : undefined,
+      onSelect: () => {
+        indentMore(view)
+      }
+    },
+    {
+      id: 'indent-less',
+      label: uiText('editOutdentLines'),
+      shortcut: formatShortcut('indent-less'),
+      disabled: readOnly,
+      reason: readOnly ? uiText('readOnly') : undefined,
+      onSelect: () => {
+        indentLess(view)
+      }
+    },
+    {
+      id: 'reindent-selection',
+      label: uiText('editReindent'),
+      shortcut: formatShortcut('reindent-selection'),
+      disabled: readOnly,
+      reason: readOnly ? uiText('readOnly') : undefined,
+      onSelect: () => {
+        reindentLatexSelection(view)
+      }
+    },
+    ...(isTex
+      ? [
+          {
+            id: 'wrap-environment',
+            label: uiText('editWrapEnvironment'),
+            shortcut: formatShortcut('wrap-environment'),
+            disabled: readOnly,
+            reason: readOnly ? uiText('readOnly') : undefined,
+            onSelect: () => {
+              wrapInEnvironment(view)
+            }
+          } as ContextMenuItem
+        ]
+      : []),
+    ...(inAlignable
+      ? [
+          {
+            id: 'align-table',
+            label: uiText('editAlignTable'),
+            shortcut: formatShortcut('align-table'),
+            disabled: readOnly,
+            reason: readOnly ? uiText('readOnly') : undefined,
+            onSelect: () => {
+              alignTableColumns(view)
+            }
+          } as ContextMenuItem
+        ]
+      : []),
     { kind: 'separator' },
     {
       id: 'cut',

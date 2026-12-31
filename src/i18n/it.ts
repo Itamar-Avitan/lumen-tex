@@ -798,7 +798,25 @@ export const it: Translation = {
     collabOpenSetupCta: 'Apri configurazione…',
     draftModeToggle: 'Modalità bozza veloce (figure segnaposto)',
     draftModeBadge: 'Bozza',
-    draftModeBadgeTitle: 'Modalità bozza veloce attiva (figure come riquadri; caricamento PDF in pausa). Fai clic per disattivare.'
+    draftModeBadgeTitle: 'Modalità bozza veloce attiva (figure come riquadri; caricamento PDF in pausa). Fai clic per disattivare.',
+    shortcutsGroupEdit: 'Modifica e rientro',
+    editToolsAriaLabel: 'Strumenti di modifica e rientro',
+    editToolsMenuTitle: 'Modifica, rientro e strumenti LaTeX',
+    editToggleComment: 'Attiva/disattiva commento (%)',
+    editIndentLines: 'Aumenta rientro',
+    editOutdentLines: 'Riduci rientro',
+    editReindent: 'Reimposta rientro selezione / ambiente',
+    editWrapEnvironment: 'Racchiudi in \\begin{…}…\\end{…}',
+    editAlignTable: 'Allinea colonne tabella (&)',
+    alignTableNotInTable: 'Posiziona il cursore in un ambiente tabular/align o seleziona righe con & per allineare le colonne.',
+    insertBulletList: 'Elenco puntato (itemize)',
+    insertNumberedList: 'Elenco numerato (enumerate)',
+    editMoveLineUp: 'Sposta riga in alto',
+    editMoveLineDown: 'Sposta riga in basso',
+    editDuplicateLine: 'Duplica riga',
+    editDeleteLine: 'Elimina riga',
+    smartIndentToggle: 'Rientro automatico e \\item',
+    smartIndentStatus: 'Rientro automatico e \\item: {state}'
   },
 
   doc: {

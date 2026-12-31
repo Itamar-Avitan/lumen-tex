@@ -1781,6 +1781,11 @@ with sync_playwright() as p:
       });
     }""")
     page.wait_for_timeout(200)
+    # Failed build must NOT forcibly pop open the Diagnostics drawer by default; open via Issues button
+    diag_stayed_closed_on_fail = page.evaluate("() => { const d = document.querySelector('.lt-diagnostics-drawer'); return !d || d.hidden; }")
+    if diag_stayed_closed_on_fail:
+        page.locator(".lt-errors-btn").click()
+        page.wait_for_timeout(160)
     ssh_btn = page.locator(".lt-diagnostics-drawer button", has_text="Configure SSH compile")
     ssh_modal_ok = False
     ssh_modal_detail = {}
@@ -2904,6 +2909,188 @@ with sync_playwright() as p:
         add5_empty and add5_ws and add5_filled,
         json.dumps({"emptyDisabled": add5_empty, "wsDisabled": add5_ws, "filledEnabled": add5_filled})
     )
+
+    # UX-12: Clickable Edit Tools bar (%, Smart Auto-Indent ON/OFF, Edit menu), auto-\item, Shortcuts Sheet Edit group, and Code mode persistence across reload
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.wait_for_timeout(120)
+    # 1. Open Edit & Format menu and capture screenshot for visual inspection
+    page.locator(".lt-edit-menu-btn").click()
+    page.wait_for_timeout(150)
+    edit_menu_state = page.evaluate("""() => {
+      const m = document.querySelector('.lt-edit-tools-menu');
+      const items = m ? Array.from(m.querySelectorAll('[data-edit-action]')).map(el => el.getAttribute('data-edit-action')) : [];
+      return { open: Boolean(m && !m.hidden), items };
+    }""")
+    shot_edit_menu = os.path.join(out_dir, "ux12-edit-tools-menu.png")
+    page.screenshot(path=shot_edit_menu)
+    results["screenshots"].append(shot_edit_menu)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(100)
+
+    # 2. Switch to Code mode, verify Edit Tools remain visible, toggle Smart Auto-Indent OFF/ON, and verify persistence across full page reload
+    page.locator(".lt-seg-btn[data-mode='code']").click()
+    page.wait_for_timeout(150)
+    code_mode_before_reload = page.evaluate("""() => ({
+      codeActive: document.querySelector('.lt-seg-btn[data-mode="code"]')?.classList.contains('is-active') || false,
+      editGroupVisible: !(document.querySelector('.lt-edit-tools-group')?.hidden ?? true),
+      smartIndentPressed: document.querySelector('.lt-smart-indent-btn')?.getAttribute('aria-pressed')
+    })""")
+    page.locator(".lt-smart-indent-btn").click()
+    page.wait_for_timeout(100)
+    smart_off_pressed = page.locator(".lt-smart-indent-btn").get_attribute("aria-pressed")
+    page.locator(".lt-smart-indent-btn").click()
+    page.wait_for_timeout(100)
+    smart_on_pressed = page.locator(".lt-smart-indent-btn").get_attribute("aria-pressed")
+
+    # Scroll editor down so we verify primary scroll & welcome-card suppression persist across full reload
+    page.evaluate("""() => {
+      const sc = document.querySelector('.cm-editor:not([hidden]) .cm-scroller');
+      if (sc) sc.scrollTop = 420;
+    }""")
+    page.wait_for_timeout(450)
+
+    # Reload page (simulates switching Orca tabs & returning with remounted isolated frame) -> must STAY in Code mode & restore scroll!
+    page.reload(wait_until="networkidle")
+    page.wait_for_selector(".cm-editor", timeout=10000)
+    page.wait_for_timeout(320)
+    code_mode_after_reload = page.evaluate("""() => {
+      const sc = document.querySelector('.cm-editor:not([hidden]) .cm-scroller');
+      const welcome = document.querySelector('.lt-welcome-card');
+      return {
+        codeActive: document.querySelector('.lt-seg-btn[data-mode="code"]')?.classList.contains('is-active') || false,
+        visualActive: document.querySelector('.lt-seg-btn[data-mode="visual"]')?.classList.contains('is-active') || false,
+        hasCodeClass: Boolean(document.querySelector('.cm-editor.cm-rt-source')),
+        scrollTop: sc ? Math.round(sc.scrollTop) : 0,
+        welcomeHidden: Boolean(!welcome || welcome.hidden)
+      };
+    }""")
+    shot_code_bar = os.path.join(out_dir, "ux12-code-mode-persisted.png")
+    page.screenshot(path=shot_code_bar)
+    results["screenshots"].append(shot_code_bar)
+
+    # Restore Visual mode for any subsequent checks
+    page.locator(".lt-seg-btn[data-mode='visual']").click()
+    page.wait_for_timeout(150)
+
+    # 3. Verify Shortcuts Sheet includes the new "Edit & Indent" group with Toggle comment
+    page.locator(".lt-more-btn").click()
+    page.wait_for_timeout(100)
+    page.locator(".lt-overflow-menu [data-overflow-id='shortcuts']").click()
+    page.wait_for_timeout(150)
+    shortcuts_edit_ok = page.evaluate("""() => {
+      const text = document.querySelector('.lt-shortcuts-dialog')?.textContent || '';
+      return text.includes('Edit & Indent') && text.includes('Toggle line comment (%)') && text.includes('Align table');
+    }""")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(100)
+
+    ux12_ok = (
+        edit_menu_state["open"]
+        and "toggle-comment" in edit_menu_state["items"]
+        and "reindent" in edit_menu_state["items"]
+        and "wrap-env" in edit_menu_state["items"]
+        and "align-table" in edit_menu_state["items"]
+        and "smart-indent" in edit_menu_state["items"]
+        and code_mode_before_reload["codeActive"]
+        and code_mode_before_reload["editGroupVisible"]
+        and smart_off_pressed == "false"
+        and smart_on_pressed == "true"
+        and code_mode_after_reload["codeActive"]
+        and (not code_mode_after_reload["visualActive"])
+        and code_mode_after_reload["hasCodeClass"]
+        and code_mode_after_reload["scrollTop"] >= 200
+        and code_mode_after_reload["welcomeHidden"]
+        and shortcuts_edit_ok
+    )
+    record("ux12_edit_tools_smart_indent_and_mode_persistence", ux12_ok, json.dumps({
+        "editMenu": edit_menu_state,
+        "codeBeforeReload": code_mode_before_reload,
+        "smartOff": smart_off_pressed,
+        "smartOn": smart_on_pressed,
+        "codeAfterReload": code_mode_after_reload,
+        "shortcutsEditOk": shortcuts_edit_ok
+    }))
+
+    # UX-13: Failed build never auto-opens Errors drawer by default; pasting DOI inside \citep{...} inserts bare key without double \cite{}
+    page.evaluate("""() => {
+      const closeDiag = document.querySelector('.lt-diagnostics-drawer:not([hidden]) .lt-icon-btn');
+      if (closeDiag) closeDiag.click();
+    }""")
+    page.wait_for_timeout(100)
+    page.evaluate("""() => {
+      window.__lumenHarness.emitPlugin('build.changed', {
+        version: 901,
+        root: '/tmp/lumen-harness/main.tex',
+        rootDir: '/tmp/lumen-harness',
+        projectDir: '/tmp/lumen-harness',
+        name: 'main.tex',
+        hostKey: 'local',
+        workspaceId: 'ws-harness',
+        engine: 'pdflatex',
+        status: 'failed',
+        rev: 1,
+        pdfSize: 0,
+        chunks: 0,
+        outDir: '/tmp/lumen-harness/build',
+        isRemote: false,
+        upload: null,
+        result: {
+          ok: false,
+          produced: false,
+          durationMs: 30,
+          usedLatexmk: false,
+          issues: [{ severity: 'error', file: 'main.tex', line: 8, message: 'Placeholder unfinished error' }],
+          requirements: [],
+          logTail: '! Placeholder unfinished error'
+        }
+      });
+    }""")
+    page.wait_for_timeout(180)
+    ux13_diag_closed = page.evaluate("""() => {
+      const d = document.querySelector('.lt-diagnostics-drawer');
+      const badge = document.querySelector('.lt-errors-btn .lt-pill-count')?.textContent || '';
+      return { drawerHidden: !d || d.hidden, badge };
+    }""")
+
+    # Type \citep{} in Code mode and paste a DOI inside it -> Smart Paste pill shows (key) and replaces with bare key (no \cite{} inside \citep{})
+    page.locator(".lt-seg-btn[data-mode='code']").click()
+    page.wait_for_timeout(120)
+    page.locator(".cm-editor:visible .cm-content").first.click()
+    page.keyboard.press("Meta+a" if sys.platform == "darwin" else "Control+a")
+    page.keyboard.press("ArrowRight")
+    page.keyboard.type("\nTest \\citep{}")
+    page.keyboard.press("ArrowLeft")
+    page.evaluate("""() => {
+      const cm = document.querySelector('.cm-editor:not([hidden]) .cm-content');
+      const dt = new DataTransfer();
+      dt.setData('text/plain', '10.1038/s41593-018-0210-5');
+      cm.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }""")
+    page.wait_for_timeout(200)
+    pill_info = page.evaluate("""() => {
+      const btn = document.querySelector('.lt-paste-convert-btn');
+      return { visible: Boolean(btn), label: btn?.textContent || '' };
+    }""")
+    if pill_info["visible"]:
+        page.locator(".lt-paste-convert-btn").click()
+        page.wait_for_timeout(250)
+    tail_text = page.evaluate("() => (document.querySelector('.cm-editor:not([hidden]) .cm-content')?.textContent || '').slice(-160)")
+    page.locator(".lt-seg-btn[data-mode='visual']").click()
+    page.wait_for_timeout(120)
+    ux13_no_double_cite = ("\\citep{\\cite{" not in tail_text) and ("\\citep{dosovitskiy2021vit}" in tail_text)
+    ux13_ok = (
+        ux13_diag_closed["drawerHidden"]
+        and ux13_diag_closed["badge"] == "1"
+        and pill_info["visible"]
+        and "(key)" in pill_info["label"]
+        and ux13_no_double_cite
+    )
+    record("ux13_no_auto_open_errors_and_smart_citep_doi", ux13_ok, json.dumps({
+        "diagOnFail": ux13_diag_closed,
+        "pill": pill_info,
+        "noDoubleCite": ux13_no_double_cite,
+        "tail": tail_text[-90:]
+    }))
 
     # 7) Zero raw {placeholder} leaks in rendered UI chrome
     placeholder_leaks = page.evaluate("""() => {
