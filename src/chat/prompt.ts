@@ -11,7 +11,7 @@ export interface ReplaceTarget {
 }
 
 export interface ContextBlock {
-  kind: ReplaceKind | 'errors' | 'bib' | 'file' | 'outline'
+  kind: ReplaceKind | 'errors' | 'bib' | 'file' | 'outline' | 'log' | 'build'
   file?: string
   lines?: string
   text: string

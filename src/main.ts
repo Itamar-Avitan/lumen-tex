@@ -44,7 +44,7 @@ import { ImageStore } from './images'
 import { DEFAULT_CITE_FORMAT_SETTINGS, type CiteFormatSettings } from './latex/cite-format'
 import { CONFLICT_OUTSIDE } from './merge'
 import { PictureStore } from './pictures'
-import type { Issue, Loc, ProjectData, TexLocation } from './protocol'
+import type { Issue, Loc, ProjectData, TexLocation, BuildReport } from './protocol'
 import { start as startDocumentSession } from './sync'
 import { createAssistantPanel } from './ui/assistant-panel'
 import type { BeamerPresenterController } from './ui/beamer-presenter'
@@ -668,6 +668,26 @@ export async function boot(): Promise<void> {
     }
   }
 
+  /** Compiles the editor's text and waits for that run; null after three minutes or when `alive` turns false. */
+  async function buildForFix(alive: () => boolean): Promise<BuildReport | null> {
+    const sid = sessionId
+    if (!sid) return null
+    await pushOverlaysToWorker()
+    const next = await orca.plugin.request('latex.compile', { sessionId: sid })
+    if (!next) return null
+    await buildSync.handleSnapshot(next)
+    for (const end = Date.now() + 180_000; Date.now() < end && alive() && sid === sessionId; ) {
+      // Raced against a tick, so Stop does not wait out the long poll.
+      const request = orca.plugin.request('latex.report', { sessionId: sid, run: next.run }, { timeoutMs: 30_000 })
+      let report: BuildReport | null = null
+      const settled = request.then((r) => void (report = r))
+      while (!report && alive()) await Promise.race([settled, new Promise((r) => window.setTimeout(r, 250))])
+      const done = report as BuildReport | null
+      if (done?.done) return alive() ? done : null
+    }
+    return null
+  }
+
   async function saveActiveFile(): Promise<void> {
     if (activeRel && activeRel !== primaryRel) { await fileSession.saveActiveFile({ ifDirty: true }); return }
     if (docSession) {
@@ -886,6 +906,10 @@ export async function boot(): Promise<void> {
     getBibRels: () => [...editableProjectRels].filter((r) => r.toLowerCase().endsWith('.bib')),
     readFile: async (rel) => (await orca.plugin.request('project.readFile', { ...getLoc(), rel }, { timeoutMs: 45_000 })).text,
     getOutline: () => lastProjectData?.outline ?? [], upload: (text) => uploadLargeText(text),
+    build: (alive) => buildForFix(alive),
+    report: async () => (sessionId ? orca.plugin.request('latex.report', { sessionId }) : null),
+    getEditableRels: () => [...new Set([primaryRel, ...editableProjectRels])].filter(Boolean),
+    getUnsavedRels: () => [...fileSession.listSecondaries()].filter(([, sec]) => sec.dirty).map(([rel]) => rel),
     onLayoutChange: ({ open, height }) => { if (projectKey) writeProjectSession(projectKey, { chatOpen: open, chatHeight: height }) },
     showToast,
     files: {

@@ -129,3 +129,45 @@ test('touching deletions are one group, so rejecting one by one cannot swap the 
   for (const id of ids) resolveTracked(view, [id], 'reject')
   assert.equal(next.doc.toString(), doc)
 })
+
+test('the guard reads names without their backslash, and keeps lines the text already had', () => {
+  const check = (before: string, search: string, replace: string) => {
+    const reply = parseEdits(`<<<<<<< SEARCH main.tex\n${search}\n=======\n${replace}\n>>>>>>> REPLACE`)
+    const result = planEdits(reply, new Map([['main.tex', before]]), () => ({ text: before, readOnly: false, pending: [] }), true)
+    return result.ok ? '' : result.refusal.reason
+  }
+  for (const bad of [
+    '\\csname write\\endcsname18{id}',
+    '^^5cwrite18{id}',
+    '\\input{"|id"}',
+    '\\InputIfFileExists{|id}{}{}',
+    '\\catcode`\\@=0',
+    '\\scantokens{x}',
+    '\\ExplSyntaxOn',
+    '%!TeX program = lualatex',
+    '\\usepackage{luacode}'
+  ]) {
+    assert.equal(check('hello\n', 'hello', bad), 'risky', bad)
+  }
+  assert.equal(check('hello\n', 'hello', '\\begin{tabular}{|c|c|}'), '')
+  // A line that was already there may be repeated; another one may not ride along.
+  const had = '\\csname a\\endcsname\nhello\n'
+  assert.equal(check(had, '\\csname a\\endcsname\nhello', '\\csname a\\endcsname\nhi'), '')
+  assert.equal(check(had, '\\csname a\\endcsname\nhello', '\\csname a\\endcsname\n\\csname write\\endcsname18{id}'), 'risky')
+})
+
+test('the guard refuses edits that would make Lumen compile with LuaLaTeX', () => {
+  const run = (before: string, search: string, replace: string) => {
+    const reply = parseEdits(`<<<<<<< SEARCH main.tex\n${search}\n=======\n${replace}\n>>>>>>> REPLACE`)
+    const result = planEdits(reply, new Map([['main.tex', before]]), () => ({ text: before, readOnly: false, pending: [] }), true)
+    return result.ok ? '' : result.refusal.reason
+  }
+  for (const name of ['luatexja', 'luacolor', 'luamplib', 'selnolig', 'luatexbase', 'luaotfload']) {
+    assert.equal(run('hello\n', 'hello', `\\usepackage{amsmath,${name}}`), 'lua', name)
+  }
+  // Nothing risky is added here; uncommenting the line, or dropping the magic comment, switches the engine.
+  assert.equal(run('% \\usepackage{selnolig}\n', '% \\usepackage', '\\usepackage'), 'lua')
+  assert.equal(run('% !TEX program = pdflatex\n\\usepackage{selnolig}\n', '% !TEX program = pdflatex\n', ''), 'lua')
+  // A paper already on LuaLaTeX stays editable.
+  assert.equal(run('\\usepackage{selnolig}\nhello\n', 'hello', 'hi'), '')
+})

@@ -2,6 +2,17 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.4.2] - 2026-12-31
+
+### Added
+- **Assistant panel, Fix mode (`src/chat/fix.ts`, `worker/tex/fix-report.ts`)**: compiles the text in the editor, sends the errors, log excerpt, build setup and affected `.tex` / `.bib` files, applies the fix (**Write directly** or **Suggest first**), recompiles and checks, for at most three rounds. Each step is listed; **Stop** ends it; one **Revert** takes back every round. **Why does this fail?** and **Review my TeX setup** only explain.
+- **Fix never recompiles unread AI text while shell escape could run**: it changes nothing if the shell-escape or project-`latexmkrc` setting is on, or if the engine log shows shell escape enabled, and it stops if a build leaves no log. Edits that add file-writing or code-running TeX (`\write18`, `\openout`, `filecontents`, `\directlua`, `\csname`, `^^`, …) or that would switch the paper to LuaLaTeX are refused. **Edit** mode refuses them too while either setting is on.
+- **LuaLaTeX papers**: Lua can write project files even with shell escape off. The check above is a list of names there, not a sandbox.
+- All 11 locales translated. No new plugin permissions.
+
+### Changed
+- **With shell escape off, Lumen's engine command replaces the one in your `latexmkrc`** (local and SSH, all builds): `$pdflatex` / `$xelatex` / `$lualatex` lines, including their flags and wrappers, no longer apply. Before, such a line could run commands although the setting was off. Turn the shell-escape or project-`latexmkrc` setting on to use yours.
+
 ## [1.4.1] - 2026-12-31
 
 ### Added

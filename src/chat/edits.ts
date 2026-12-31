@@ -35,6 +35,8 @@ export type EditReason =
   | 'changed'
   | 'overlap'
   | 'pending'
+  | 'risky'
+  | 'lua'
 
 export interface EditRefusal {
   reason: EditReason
@@ -48,6 +50,35 @@ export interface FileNow {
   readOnly: boolean
   /** Ranges holding suggestions that are still pending. */
   pending: ReadonlyArray<{ from: number; to: number }>
+}
+
+/**
+ * TeX that writes files or runs code, or hides that it does, which Fix must not compile unread. Names
+ * are matched bare, as \csname can build them.
+ * shortcut: a name list, not a sandbox. The compile runs with shell escape off, but a paper already on
+ * LuaLaTeX can write project files through Lua in ways no list catches.
+ */
+const RISKY =
+  /write18|openout|directlua|latelua|luaexec|luacode|ShellEscape|csname|\^\^|catcode|scantokens|ExplSyntaxOn|filecontents|\\write\b|%\s*!\s*TeX|\|\s*"|"\s*\||(?:input|openin|FileExists)\s*\{?\s*"?\s*\|/i
+
+/** A line with such TeX that the replaced text did not already have. */
+function addsRisk(search: string, replace: string): boolean {
+  const had = new Set(search.split('\n'))
+  return replace.split('\n').some((line) => RISKY.test(line) && !had.has(line))
+}
+
+/** What makes Lumen pick LuaLaTeX: the rules of worker/tex/discover.ts and remote-helper.py together. */
+const LUA_LOADS =
+  /\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\]\s*)?\{[^}]*\b(?:luaotfload|luacode|luatexbase|luacolor|luatexja|luamplib|selnolig)\b|\\directlua\b|\\luaexec\b|\\begin\s*\{luacode/
+function usesLuaLatex(tex: string): boolean {
+  const program = /^\s*%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*([\w.-]+)\s*$/im.exec(tex)?.[1]
+  if (program && /^(?:xe|lua|pdf|latex)/i.test(program)) return /^lua/i.test(program)
+  return LUA_LOADS.test(tex.replace(/(^|[^\\])%.*$/gm, '$1'))
+}
+
+/** `changes` are sorted and do not overlap. */
+function applied(text: string, changes: readonly Change[]): string {
+  return changes.reduceRight((out, c) => out.slice(0, c.from) + c.insert + out.slice(c.to), text)
 }
 
 const OPEN = /^<{7} SEARCH(?: +(.*?))? *$/
@@ -116,7 +147,7 @@ function only(text: string, needle: string): number {
 }
 
 /** Narrows a change to the words that differ, so suggestions and highlights stay small. */
-function narrow(from: number, before: string, after: string): Change {
+export function narrow(from: number, before: string, after: string): Change {
   const max = Math.min(before.length, after.length)
   let head = 0
   while (head < max && before[head] === after[head]) head += 1
@@ -134,9 +165,12 @@ function narrow(from: number, before: string, after: string): Change {
 export function planEdits(
   segments: readonly EditSegment[],
   sent: ReadonlyMap<string, string>,
-  now: (file: string) => FileNow | null
+  now: (file: string) => FileNow | null,
+  /** Refuse changes that add file-writing or command-running TeX, or switch to LuaLaTeX. */
+  guard = false
 ): { ok: true; files: Map<string, Change[]> } | { ok: false; refusal: EditRefusal } {
   const files = new Map<string, Change[]>()
+  const seen = new Map<string, { text: string; block: number }>()
   let block = 0
   for (const segment of segments) {
     if (segment.type !== 'edit') continue
@@ -157,14 +191,23 @@ export function planEdits(
     const wholeLines = (from === 0 || current.text[from - 1] === '\n') && current.text[from + search.length] === '\n'
     if (!replace && wholeLines) before += '\n'
     if (before === replace) continue
+    if (guard && addsRisk(search, replace)) return no('risky')
     const change = narrow(from, before, replace)
     const changes = files.get(file) ?? []
     if (changes.some((c) => change.from === c.from || (change.from < c.to && c.from < change.to))) return no('overlap')
     if (current.pending.some((p) => p.from <= change.to && p.to >= change.from)) return no('pending')
     changes.push(change)
     files.set(file, changes)
+    seen.set(file, { text: current.text, block })
   }
-  for (const changes of files.values()) changes.sort((a, b) => a.from - b.from)
+  for (const [file, changes] of files) {
+    changes.sort((a, b) => a.from - b.from)
+    // Judged on the whole result, as uncommenting a line or two blocks together can switch the engine.
+    const was = seen.get(file)!
+    if (guard && !usesLuaLatex(was.text) && usesLuaLatex(applied(was.text, changes))) {
+      return { ok: false, refusal: { reason: 'lua', block: was.block, file } }
+    }
+  }
   return { ok: true, files }
 }
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
@@ -2290,5 +2291,40 @@ test('R2 L3: unsaved -> content-identical save skips latexmk -g, while reverting
     })
     assert.equal(rr3.ok, true)
     assert.equal(rr3.pdfUnchanged, false)
+  }
+})
+
+const OFF_ARG = /^-(pdflatex|xelatex|lualatex)=.* -no-shell-escape %O %S$/
+
+test('with shell escape off the engine command is always passed, so a latexmkrc cannot turn it back on', () => {
+  const args = (engine: 'pdflatex' | 'xelatex' | 'lualatex', shellEscape: boolean, trustProjectLatexmkrc = false) =>
+    buildLatexmkArgs({ engine, engineCommand: `/tex/${engine}`, dir: '/p', outDir: '/o', file: 'main.tex', shellEscape, trustProjectLatexmkrc })
+  for (const engine of ['pdflatex', 'xelatex', 'lualatex'] as const) {
+    assert.equal(args(engine, false).filter((a) => OFF_ARG.test(a)).length, 1, engine)
+    assert.equal(args(engine, true).some((a) => a.startsWith(`-${engine}=`)), false)
+    assert.equal(args(engine, false, true).some((a) => a.startsWith(`-${engine}=`)), false)
+  }
+})
+
+test('the SSH helper passes the engine command too', { skip: process.platform === 'win32' }, async () => {
+  const bin = path.join(tmp, 'fake-bin')
+  const ws = path.join(tmp, 'fake-ws')
+  const argv = path.join(tmp, 'argv.txt')
+  await fs.mkdir(bin, { recursive: true })
+  await fs.mkdir(ws, { recursive: true })
+  await fs.writeFile(path.join(ws, 'main.tex'), '\\documentclass{article}\n\\begin{document}x\\end{document}\n')
+  for (const name of ['latexmk', 'pdflatex', 'xelatex', 'lualatex']) {
+    const script = name === 'latexmk' ? `#!/bin/sh\nprintf '%s\\n' "$@" > '${argv}'\n` : '#!/bin/sh\nexit 1\n'
+    await fs.writeFile(path.join(bin, name), script, { mode: 0o755 })
+  }
+  const helper = path.join(process.cwd(), 'worker', 'transport', 'remote-helper.py')
+  for (const engine of ['pdflatex', 'xelatex', 'lualatex']) {
+    for (const shellEscape of [false, true]) {
+      const request = { op: 'compile', workspaceRoot: ws, mainTexRel: 'main.tex', engine, shellEscape, extraTexBinDir: bin, precompilePreamble: false, forceRebuild: true }
+      const run = spawnSync('python3', ['-B', helper], { input: JSON.stringify(request), env: { ...process.env, HOME: path.join(tmp, 'fake-home') }, encoding: 'utf8' })
+      assert.equal(JSON.parse(run.stdout).ok, true, run.stderr)
+      const passed = (await fs.readFile(argv, 'utf8')).split('\n').filter((a) => OFF_ARG.test(a))
+      assert.equal(passed.length, shellEscape ? 0 : 1, `${engine} ${shellEscape}`)
+    }
   }
 })

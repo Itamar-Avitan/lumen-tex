@@ -402,8 +402,30 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
                 isRemote: false
               }
             };
-          case 'latex.compile':
+          case 'latex.report': {
+            // Fix checks: each compile takes the next build from window.__fixBuilds ([errors, ...]).
+            if (window.__fixHang || (window.__fixHangFrom && window.__fixRun >= window.__fixHangFrom)) { await new Promise((r) => setTimeout(r, 300)); return { done: false, issues: [], requirements: [] }; }
+            const errors = (window.__fixBuilds || [0])[Math.max(0, (window.__fixRun || 1) - 1)] ?? 0;
             return {
+              done: true,
+              root: '/tmp/lumen-harness/main.tex',
+              produced: errors === 0,
+              issues: Array.from({ length: errors }, (_, i) => ({ severity: 'error', file: './main.tex', line: 3 + i, message: 'Undefined control sequence.' })),
+              requirements: [],
+              engine: 'xelatex',
+              engineSetting: 'auto',
+              latexmk: true,
+              logExcerpt: '! Undefined control sequence.\\nl.3 \\\\foo',
+              shellEscape: Boolean(window.__fixShell),
+              commandsAllowed: Boolean(window.__commandsAllowed),
+              noLog: Boolean(window.__fixNoLog)
+            };
+          }
+          case 'latex.compile':
+            window.__fixRun = (window.__fixRun || 0) + 1;
+            if (window.__fixFailFrom && window.__fixRun >= window.__fixFailFrom) throw new Error('connection lost');
+            return {
+              run: window.__fixRun,
               status: 'ready',
               version: 2,
               rev: 1,
@@ -627,6 +649,7 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
           }
           case 'chat.start':
             window.__lastChatStart = data;
+            if (window.__editReplies?.length) window.__editReply = window.__editReplies.shift();
             return { runId: 'run-demo' };
           case 'chat.poll': {
             if (window.__editReply) return { text: window.__editReply.slice(data.from), next: window.__editReply.length, done: true };
@@ -3634,6 +3657,159 @@ with sync_playwright() as p:
     p.wait_for_timeout(300)
     kept = p.locator(".lt-assistant-editor textarea").input_value()
     record("instructions_failed_read_cannot_overwrite", locked and unsent and "Could not read the instructions" in shown and kept == "Keep me.", json.dumps({"locked": locked, "unsent": unsent, "kept": kept}))
+    ctx.close()
+
+    # ---- Fix mode
+    def fix_page(style, builds, **flags):
+        ctx, p = fresh("Suggest first")
+        p.get_by_role("button", name="Fix", exact=True).click()
+        p.get_by_role("button", name=style).click()
+        p.evaluate("o => { window.__fixBuilds = o.builds; window.__fixRun = 0; window.__lastChatStart = null; Object.assign(window, o.flags) }", {"builds": builds, "flags": flags})
+        return ctx, p
+
+    def fix(p, reply):
+        p.evaluate("r => { window.__editReply = r }", reply)
+        p.locator(".lt-assistant-input textarea").press("Enter")
+
+    def done(p, has):
+        p.wait_for_selector(f".lt-assistant-steps li:has-text('{has}')", timeout=10000)
+        p.wait_for_timeout(400)
+        return p.locator(".lt-assistant-log").inner_text()
+
+    def pshot(p, name):
+        path = os.path.join(out_dir, name)
+        p.screenshot(path=path)
+        results["screenshots"].append(path)
+
+    ctx, p = fix_page("Write directly", [1, 0])
+    heading = line_of(p, "However, standard linear")
+    fix(p, "The macro is undefined.\n" + block("main.tex", heading, "FIXED SENTENCE."))
+    log_text = done(p, "nothing left to fix")
+    sent = p.evaluate("() => window.__lastChatStart.text")
+    record("fix_sends_report_and_files", all(t in sent for t in ("<fix-mode>", 'kind="log"', 'kind="build"', 'kind="errors"', 'kind="file" file="main.tex"', "Fix the build errors.")), sent[:300])
+    record("fix_failing_then_passing_build_shows_each_step", all(t in log_text for t in ("Errors: 1, warnings: 0", "Round 1", "The macro is undefined.", "Errors left: 0", "Fix saved no files")) and log_text.index("The macro is undefined.") < log_text.index("Errors left: 0") and "FIXED SENTENCE." in text_of(p), log_text[-600:])
+    pshot(p, "harness-fix-fixed-light.png")
+    p.evaluate("() => window.__lumenHarness.setTheme('dark')")
+    p.wait_for_timeout(300)
+    pshot(p, "harness-fix-fixed-dark.png")
+    p.evaluate("() => window.__lumenHarness.setTheme('light')")
+    p.locator(".lt-assistant-revert").click()
+    p.wait_for_timeout(400)
+    record("fix_revert_takes_the_fix_back", "However, standard linear" in text_of(p) and "FIXED SENTENCE." not in text_of(p), "reverted")
+    ctx.close()
+
+    # Two rounds on the same words, then no progress: one Revert takes back both.
+    ctx, p = fix_page("Write directly", [2, 1, 1])
+    heading = line_of(p, "However, standard linear")
+    second = "Two.\n" + block("main.tex", "ROUND ONE TEXT.", "ROUND TWO TEXT.")
+    p.evaluate("r => { window.__editReplies = r }", ["One.\n" + block("main.tex", heading, "ROUND ONE TEXT."), second])
+    p.locator(".lt-assistant-input textarea").press("Enter")
+    log_text = done(p, "did not reduce")
+    two = text_of(p)
+    p.locator(".lt-assistant-revert").click()
+    p.wait_for_timeout(500)
+    record("fix_stops_without_progress_and_reverts_all_rounds", "Round 2" in log_text and "ROUND TWO TEXT." in two and "However, standard linear" in text_of(p) and "ROUND" not in text_of(p), log_text[-300:])
+    ctx.close()
+
+    ctx, p = fix_page("Write directly", [1, 0], __fixShell=True)
+    before = text_of(p)
+    fix(p, "No.\n" + block("main.tex", line_of(p, "However, standard linear"), "UNSAFE."))
+    log_text = done(p, "Shell escape is possible")
+    record("fix_shell_escape_changes_and_recompiles_nothing", p.evaluate("() => window.__lastChatStart === null && window.__fixRun === 1") and text_of(p) == before, log_text[-300:])
+    pshot(p, "harness-fix-shell-light.png")
+    ctx.close()
+
+    ctx, p = fix_page("Write directly", [1, 0])
+    before = text_of(p)
+    fix(p, "No.\n" + block("main.tex", "text that is not there", "x"))
+    log_text = done(p, "no edit was applied")
+    record("fix_refused_edit_stops_without_recompiling", p.evaluate("() => window.__fixRun === 1") and text_of(p) == before and "not in the file" in log_text, log_text[-300:])
+    ctx.close()
+
+    ctx, p = fix_page("Write directly", [1, 0], __fixHang=True)
+    before = text_of(p)
+    fix(p, "No.\n" + block("main.tex", line_of(p, "However, standard linear"), "TOO LATE."))
+    p.wait_for_selector(".lt-assistant-steps li:has-text('Compiling')", timeout=8000)
+    p.locator(".lt-assistant-send").click()
+    log_text = done(p, "Stopped.")
+    record("fix_stop_ends_the_compile_wait", p.evaluate("() => window.__lastChatStart === null") and text_of(p) == before and p.locator(".lt-assistant-send").inner_text() == "Send", log_text[-200:])
+    ctx.close()
+
+    # Revert must survive a run that does not reach its end.
+    ctx, p = fix_page("Write directly", [1, 0], __fixFailFrom=2)
+    fix(p, "Fix.\n" + block("main.tex", line_of(p, "However, standard linear"), "HALF DONE."))
+    p.wait_for_selector(".lt-assistant-error", timeout=8000)
+    p.wait_for_timeout(400)
+    offered = p.locator(".lt-assistant-revert").count()
+    if offered:
+        p.locator(".lt-assistant-revert").click()
+        p.wait_for_timeout(500)
+    record("fix_revert_survives_a_failed_recompile", offered == 1 and "HALF DONE." not in text_of(p) and "However, standard linear" in text_of(p), json.dumps({"offered": offered}))
+    ctx.close()
+
+    # What a tab switch during the recompile would come back to.
+    ctx, p = fix_page("Write directly", [1, 0], __fixHangFrom=2)
+    fix(p, "Fix.\n" + block("main.tex", line_of(p, "However, standard linear"), "STORED."))
+    p.wait_for_function("() => window.__fixRun === 2", timeout=8000)
+    p.wait_for_timeout(500)
+    stored = p.evaluate("() => Object.keys(localStorage).filter(k => k.startsWith('lumen-tex:chat:')).map(k => localStorage.getItem(k)).join('')")
+    record("fix_revert_is_stored_before_the_recompile", '"undo"' in stored and "STORED." in stored, stored[-300:])
+    p.locator(".lt-assistant-send").click()
+    ctx.close()
+
+    ctx, p = fix_page("Write directly", [1, 0], __fixNoLog=True)
+    fix(p, "No.\n" + block("main.tex", line_of(p, "However, standard linear"), "BLIND."))
+    log_text = done(p, "left no TeX log")
+    record("fix_missing_log_is_reported_with_the_first_problem", "Undefined control sequence." in log_text and "Shell escape" not in log_text and p.evaluate("() => window.__lastChatStart === null"), log_text[-300:])
+    ctx.close()
+
+    for allowed, name in ((True, "edit_is_guarded_while_commands_may_run"), (False, "edit_is_not_guarded_otherwise")):
+        ctx, p = fresh("Write directly")
+        p.evaluate("v => { window.__commandsAllowed = v }", allowed)
+        submit(p, "Edit.\n" + block("main.tex", line_of(p, "However, standard linear"), "\\immediate\\write18{id}"))
+        p.wait_for_timeout(2500)
+        shown = p.locator(".lt-assistant-msg").last.inner_text()
+        refused = "writes files or runs code" in shown and "write18{id}" not in text_of(p)
+        record(name, refused if allowed else "write18{id}" in text_of(p), shown[-300:])
+        ctx.close()
+
+    ctx, p = fix_page("Suggest first", [1, 0])
+    heading = line_of(p, "However, standard linear")
+    fix(p, "Suggest.\n" + block("main.tex", heading, "SUGGESTED FIX."))
+    log_text = done(p, "nothing left to fix")
+    p.wait_for_timeout(500)
+    mine = ".lt-rail-accept-btn[aria-label*='Claude']"
+    if not p.locator(mine).count():
+        p.locator("button[aria-label*='Review']:visible, button[title*='Review']:visible").first.click()
+        p.wait_for_timeout(600)
+    if not p.locator(mine).count():
+        p.get_by_text("Review", exact=True).last.click()
+        p.wait_for_timeout(600)
+    accept = p.locator(mine).count()
+    pshot(p, "harness-fix-suggest-light.png")
+    record("fix_suggest_first_leaves_every_change_to_review", accept >= 1 and "Accept or reject every change" in log_text and p.locator(".lt-assistant-revert").count() == 0, json.dumps({"accept": accept}))
+    if accept:
+        p.locator(".lt-rail-reject-btn[aria-label*='Claude']").first.click()
+        p.wait_for_timeout(500)
+    record("fix_suggestion_can_be_rejected", "However, standard linear" in text_of(p) and "SUGGESTED FIX." not in text_of(p), "rejected")
+    ctx.close()
+
+    ctx, p = fix_page("Write directly", [1])
+    before = text_of(p)
+    p.evaluate("() => { window.__editReply = 'It fails because of an undefined macro.' }")
+    p.locator(".lt-assistant-why").click()
+    p.wait_for_selector(".lt-assistant-msg:last-child .lt-assistant-text:has-text('undefined macro')", timeout=8000)
+    why = p.evaluate("() => window.__lastChatStart.text")
+    p.locator(".lt-assistant-setup").click()
+    p.wait_for_timeout(1500)
+    setup = p.evaluate("() => window.__lastChatStart.text")
+    record("fix_quick_actions_only_explain", "Why does this fail?" in why and "Nothing will be applied" in why and "Review my TeX setup" in setup and "\\documentclass" in setup and text_of(p) == before, why[-200:])
+    pshot(p, "harness-fix-why-light.png")
+    p.set_viewport_size({"width": 760, "height": 800})
+    p.wait_for_timeout(300)
+    header = p.evaluate("() => { const h = document.querySelector('.lt-assistant-header'); return { over: h.scrollWidth - h.clientWidth, outside: [...h.children].filter(c => c.getBoundingClientRect().right > 760).length } }")
+    record("fix_header_fits_760", header["over"] <= 0 and header["outside"] == 0, json.dumps(header))
+    pshot(p, "harness-fix-760-light.png")
     ctx.close()
 
     # ---- 4. prefers-reduced-motion honored

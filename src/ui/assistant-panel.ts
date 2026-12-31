@@ -8,6 +8,7 @@ import { editSpec, fileNow, highlight } from '../chat/apply-edits'
 import { resolveTracked } from '../editor/track-changes'
 import {
   EDIT_INSTRUCTIONS,
+  narrow,
   parseEdits,
   planEdits,
   planRevert,
@@ -17,6 +18,7 @@ import {
   type EditRefusal,
   type Undo
 } from '../chat/edits'
+import { ASK_INSTRUCTIONS, errorCount, FIX_INSTRUCTIONS, runFixLoop, setupLines, warningCount, type StopReason } from '../chat/fix'
 import {
   buildPrompt,
   locateTarget,
@@ -33,7 +35,7 @@ import {
 } from '../chat/prompt'
 import { copyTextToClipboard } from '../clipboard'
 import { uiText, type UiKey } from '../i18n/index'
-import type { ChatAgentChoice, Issue, OutlineEntry } from '../protocol'
+import type { BuildReport, ChatAgentChoice, Issue, OutlineEntry } from '../protocol'
 import { formatShortcut, isMacPlatform } from '../shortcuts'
 
 const MIN_HEIGHT = 140
@@ -56,6 +58,13 @@ export interface AssistantDeps {
   getBibRels(): readonly string[]
   readFile(rel: string): Promise<string>
   getOutline(): readonly OutlineEntry[]
+  /** Compiles what is in the editor and waits for it; null when there is no result or `alive` turns false. */
+  build(alive: () => boolean): Promise<BuildReport | null>
+  /** The last build, without compiling. */
+  report(): Promise<BuildReport | null>
+  /** The .tex and .bib files that may be edited. */
+  getEditableRels(): readonly string[]
+  getUnsavedRels(): readonly string[]
   upload(text: string): Promise<{ text?: string; textId?: string }>
   onLayoutChange(state: { open: boolean; height: number }): void
   showToast(message: string, variant?: 'info' | 'success' | 'error'): void
@@ -98,6 +107,9 @@ interface Message {
   tokens?: { input: number; output: number }
   /** Set on replies to Edit mode. */
   edit?: EditOutcome
+  /** What Fix did, one line each: before the reply, and after it. */
+  steps?: string[]
+  after?: string[]
   undo?: Array<{ file: string; records: Undo[] }>
 }
 
@@ -135,8 +147,25 @@ const REASON_KEYS: Record<EditReason, UiKey> = {
   ambiguous: 'chatWhyAmbiguous',
   changed: 'chatWhyChanged',
   overlap: 'chatWhyOverlap',
-  pending: 'chatWhyPending'
+  pending: 'chatWhyPending',
+  risky: 'chatWhyRisky',
+  lua: 'chatWhyLua'
 }
+const STOP_KEYS: Record<StopReason, UiKey> = {
+  clean: 'chatFixClean',
+  fixed: 'chatFixFixed',
+  noProgress: 'chatFixNoProgress',
+  rounds: 'chatFixRounds',
+  refused: 'chatFixRefused',
+  noEdits: 'chatFixNoEdits',
+  shellEscape: 'chatFixShell',
+  noLog: 'chatFixNoLog',
+  stopped: 'chatFixStopped',
+  noBuild: 'chatFixNoBuild',
+  failed: 'chatFixFailed'
+}
+/** Room left for history and instructions under the worker's prompt cap. */
+const MAX_FIX_FILE_CHARS = 400_000
 
 const clip = (text: string) => (text.length > 600 ? `${text.slice(0, 600)}…` : text)
 const undoKeys = () => (isMacPlatform() ? '⌘Z' : 'Ctrl+Z')
@@ -185,7 +214,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   const dismissed = new Set<ChipKind>()
   let refreshTimer: number | null = null
   let chipsAt = ''
-  let editing = false
+  let mode: 'chat' | 'edit' | 'fix' = 'chat'
   let editStyle: EditStyle = 'suggest'
   let reverting = false
 
@@ -223,8 +252,8 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       }
     }
   }
-  const modeToggle = toggle([['chat', 'chatModeChat'], ['edit', 'chatModeEdit']], (v) => {
-    editing = v === 'edit'
+  const modeToggle = toggle([['chat', 'chatModeChat'], ['edit', 'chatModeEdit'], ['fix', 'chatModeFix']], (v) => {
+    mode = v as typeof mode
     renderModes()
     renderChips()
     input.focus()
@@ -277,10 +306,10 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   sendBtn.disabled = true
 
   function renderModes(): void {
-    modeToggle.render(editing ? 'edit' : 'chat', 'chatMode')
+    modeToggle.render(mode, 'chatMode')
     styleToggle.render(editStyle, 'chatWriteStyle')
-    styleToggle.group.hidden = !editing
-    input.placeholder = uiText(editing ? 'chatEditPlaceholder' : 'chatPlaceholder')
+    styleToggle.group.hidden = mode === 'chat'
+    input.placeholder = uiText(mode === 'edit' ? 'chatEditPlaceholder' : mode === 'fix' ? 'chatFixPlaceholder' : 'chatPlaceholder')
     input.setAttribute('aria-label', input.placeholder)
   }
 
@@ -556,7 +585,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
         kind: 'bib',
         label: bibs.map((b) => b.slice(b.lastIndexOf('/') + 1)).join(', '),
         // Edit mode sends each file under its own name, from the open buffer, so it can be edited.
-        build: editing
+        build: mode === 'edit'
           ? () =>
               Promise.all(
                 bibs.map(async (b) => ({
@@ -572,7 +601,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
             })
       })
     }
-    if (added.has('file') || (editing && rel)) {
+    if (added.has('file') || (mode === 'edit' && rel)) {
       out.push({
         kind: 'file',
         label: uiText('chatFile', { file: rel }),
@@ -591,6 +620,16 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   function renderChips(): void {
     if (!open) return
     chipsRow.replaceChildren()
+    // Fix picks its own context after compiling, so there are two ready questions instead of chips.
+    if (mode === 'fix') {
+      chipsRow.append(
+        el('span', 'lt-assistant-note', uiText('chatFixChip')),
+        button('lt-btn lt-btn-sm lt-assistant-why', uiText('chatFixWhy'), () => void send('chatFixWhy')),
+        button('lt-btn lt-btn-sm lt-assistant-setup', uiText('chatFixSetup'), () => void send('chatFixSetup'))
+      )
+      chipsRow.hidden = false
+      return
+    }
     for (const chip of chips()) {
       const node = el('span', 'lt-assistant-chip')
       node.dataset.kind = chip.kind
@@ -763,7 +802,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   }
 
   /** All of a reply's blocks or none. Called once, from send(), for a reply that finished. */
-  async function applyEdits(reply: Message, sent: ReadonlyMap<string, string>, author: string, alive: () => boolean): Promise<void> {
+  async function applyEdits(reply: Message, sent: ReadonlyMap<string, string>, author: string, alive: () => boolean, guard = false): Promise<void> {
     const outcome = reply.edit!
     const segments = parseEdits(reply.text)
     const named = segments.flatMap((s) => (s.type === 'edit' && sent.has(s.file) ? [s.file] : []))
@@ -773,7 +812,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     const plan = planEdits(segments, sent, (file) => {
       const state = deps.files.getState(file)
       return state ? fileNow(state, deps.files.isEditable(file)) : null
-    })
+    }, guard)
     if (!plan.ok) {
       outcome.status = 'refused'
       outcome.refusal = plan.refusal
@@ -810,9 +849,11 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     try {
       await load(message.undo.map((u) => u.file))
       if (mine !== generation || destroyed || !message.undo) return
+      // Newest first (Fix may have edited a file in several rounds), all checked on copies before any write.
+      const copies = new Map<string, EditorState>()
       const planned: Array<{ file: string; changes: Change[] }> = []
-      for (const { file, records } of message.undo) {
-        const state = deps.files.getState(file)
+      for (const { file, records } of [...message.undo].reverse()) {
+        const state = copies.get(file) ?? deps.files.getState(file)
         const now = state && fileNow(state, deps.files.isEditable(file))
         const changes = now && !now.readOnly ? planRevert(now.text, records) : null
         // A suggestion made on the same text since then counts as a change.
@@ -821,6 +862,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
           return
         }
         planned.push({ file, changes })
+        copies.set(file, state!.update(editSpec(state!, changes)).state)
       }
       for (const { file, changes } of planned) write(file, changes)
       message.undo = undefined
@@ -854,7 +896,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       node.append(card)
     }
     // A reply that failed before writing any block only needs its error.
-    if (streaming || (!edits && message.error)) return
+    if (streaming || (!edits && (message.error || (message.steps && message.edit!.status !== 'reverted')))) return
     const { status, refusal, files = [] } = message.edit!
     const list = files.join(', ')
     let line = ''
@@ -867,9 +909,6 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     else line = uiText('chatEditsNotApplied')
     const note = el('div', status === 'refused' ? 'lt-assistant-error lt-assistant-outcome' : 'lt-assistant-note lt-assistant-outcome', line)
     node.append(note)
-    if (status === 'applied' && message.undo) {
-      node.append(button('lt-btn lt-btn-sm lt-assistant-revert', uiText('chatRevert'), () => void revert(message)))
-    }
   }
 
   function renderMessage(message: Message, streaming: boolean): HTMLElement {
@@ -880,6 +919,13 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       node.append(el('div', 'lt-assistant-text', message.text))
       return node
     }
+    const steps = (lines?: string[]) => {
+      if (!lines?.length) return
+      const list = el('ul', 'lt-assistant-steps')
+      list.append(...lines.map((line) => el('li', '', line)))
+      node.append(list)
+    }
+    steps(message.steps)
     if (message.edit) renderEdits(node, message, streaming)
     for (const segment of message.edit ? [] : parseReply(message.text)) {
       if (segment.type === 'text') {
@@ -907,7 +953,10 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       }
       node.append(card)
     }
-    if (streaming && !message.text) node.append(el('div', 'lt-assistant-note', uiText('chatThinking')))
+    if (streaming && !message.text && !message.steps) node.append(el('div', 'lt-assistant-note', uiText('chatThinking')))
+    if (message.undo && !streaming) {
+      node.append(button('lt-btn lt-btn-sm lt-assistant-revert', uiText('chatRevert'), () => void revert(message)))
+    }
     if (message.error) {
       const { code, name, agent } = message.error
       const command = agent === 'codex' ? 'codex login' : agent === 'antigravity' ? 'agy login' : 'claude auth login'
@@ -915,6 +964,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       if (code === 'failed' && message.error.message) note.append(el('div', 'lt-assistant-detail', message.error.message))
       node.append(note)
     }
+    steps(message.after)
     if (message.tokens) node.append(el('div', 'lt-assistant-note', uiText('chatTokens', { ...message.tokens })))
     return node
   }
@@ -956,12 +1006,196 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     if (runId) void orca.plugin.request('chat.stop', { runId }).catch(() => undefined)
   }
 
-  async function send(): Promise<void> {
+  /** One model call, streamed into `reply`. False when it failed or the panel moved on. */
+  async function stream(full: string, reply: Message, mine: number): Promise<boolean> {
+    const payload = await deps.upload(full)
+    const box = await readBox()
+    const instructions = box.trim() ? await deps.upload(box) : undefined
+    const started = await orca.plugin.request(
+      'chat.start',
+      { sessionId: deps.getSessionId(), ...choice, ...payload, instructions },
+      { timeoutMs: 45_000 }
+    )
+    runId = started.runId
+    if (cancelled || mine !== generation || destroyed) stop()
+    let from = 0
+    for (;;) {
+      const res = await orca.plugin.request('chat.poll', { runId, from }, { timeoutMs: 30_000 })
+      if (mine !== generation || destroyed) break
+      reply.text += res.text
+      from = res.next
+      if (res.tokens) reply.tokens = res.tokens
+      if (res.error) {
+        const name = agentOf(choice.agent)?.name ?? choice.agent
+        reply.error = { code: res.error.code, message: res.error.message, name, agent: choice.agent }
+      }
+      renderLast()
+      if (res.done) break
+    }
+    runId = ''
+    return !reply.error && mine === generation && !destroyed && !cancelled
+  }
+
+  const newReply = (edit?: EditOutcome): Message => ({
+    role: 'assistant',
+    text: '',
+    label: modelOf()?.label ?? agentOf(choice.agent)?.name ?? choice.agent,
+    edit,
+    steps: [],
+    after: []
+  })
+
+  /** What a Fix request carries: the report, how the document is built, and the files it may edit. */
+  async function fixContext(report: BuildReport): Promise<{ blocks: ContextBlock[]; sent: Map<string, string> }> {
+    const known = deps.getEditableRels().filter((r) => /\.(tex|bib)$/i.test(r))
+    const match = (file: string) => {
+      const f = file.replace(/\\/g, '/').replace(/^\.\//, '')
+      if (known.includes(f)) return f
+      const near = known.filter((r) => f.endsWith(`/${r}`) || r.endsWith(`/${f}`))
+      return near.length === 1 ? near[0] : undefined
+    }
+    const rank = { error: 0, warning: 1, badbox: 2 }
+    const issues = report.issues.filter((i) => i.severity !== 'badbox').sort((a, b) => rank[a.severity] - rank[b.severity])
+    const root = match(report.root)
+    const wanted = [root, match(deps.getActiveRel()), ...issues.map((i) => (i.file ? match(i.file) : undefined))]
+    const sent = new Map<string, string>()
+    let size = 0
+    const add = async (rel: string | undefined) => {
+      if (!rel || sent.has(rel)) return
+      await load([rel])
+      const text = deps.files.getState(rel)?.doc.toString()
+      // Only a file sent whole may be edited.
+      if (text === undefined || text.length > MAX_BLOCK_CHARS || size + text.length > MAX_FIX_FILE_CHARS) return
+      size += text.length
+      sent.set(rel, text)
+    }
+    for (const rel of wanted) await add(rel)
+    const bib = () =>
+      [...sent.values()].some((t) => /\\(?:bibliography\{|addbibresource)/.test(t)) || issues.some((i) => /citation|bib/i.test(i.message))
+    if (bib()) for (const rel of known.filter((r) => /\.bib$/i.test(r)).slice(0, 4)) await add(rel)
+    const setup = [
+      `engine: ${report.engine} (setting: ${report.engineSetting}); latexmk: ${report.latexmk ? 'yes' : 'no'}; shell escape: ${report.shellEscape ? 'possible' : 'off'}`,
+      `main file: ${root ?? report.root}`,
+      `editable .bib files: ${known.filter((r) => /\.bib$/i.test(r)).join(', ') || 'none'}`,
+      ...report.requirements.map((r) => `missing: ${r.title}. ${r.detail}`),
+      setupLines(root ? (sent.get(root) ?? '') : '')
+    ].join('\n')
+    return {
+      sent,
+      blocks: [
+        { kind: 'errors', text: issues.slice(0, 40).map((i) => `${i.severity}: ${i.file ?? '?'}:${i.line ?? '?'} ${i.message}`).join('\n') || 'none' },
+        { kind: 'log', text: report.logExcerpt },
+        { kind: 'build', text: setup },
+        ...[...sent].map(([file, text]) => ({ kind: 'file' as const, file, text }))
+      ]
+    }
+  }
+
+  const readLog = (key: 'chatFixReadLog' | 'chatFixRecompiled', report: BuildReport) =>
+    uiText(key, { errors: errorCount(report), warnings: warningCount(report) })
+
+  /**
+   * Fix mode: compile, ask, apply, recompile, at most three times. With a ready question it only
+   * explains. `track` hands each new reply to the caller, so a failure lands on the right one.
+   */
+  async function runFix(text: string, explainOnly: boolean, mine: number, track: (reply: Message) => void): Promise<void> {
+    const alive = () => mine === generation && !destroyed && !cancelled
+    const style = editStyle
+    const author = agentOf(choice.agent)?.name ?? choice.agent
+    let reply = newReply(explainOnly ? undefined : { style })
+    track(reply)
+    const history = [...messages]
+    messages.push({ role: 'user', text, chips: [uiText('chatFixChip')] }, reply)
+    renderLog()
+    persist()
+    const step = (line: string) => {
+      if (mine !== generation || destroyed) return
+      ;(reply.text ? reply.after! : reply.steps!).push(line)
+      renderLast()
+    }
+    let builds = 0
+    let latest: BuildReport | null = null
+    const build = async () => {
+      step(uiText('chatFixCompiling'))
+      const report = await deps.build(alive)
+      latest = report
+      if (mine !== generation || destroyed) return null
+      ;(reply.text ? reply.after! : reply.steps!).pop()
+      if (report) step(readLog(builds++ ? 'chatFixRecompiled' : 'chatFixReadLog', report))
+      return report
+    }
+
+    if (explainOnly) {
+      const report = await build()
+      if (!report) return step(uiText(cancelled ? 'chatFixStopped' : 'chatFixNoBuild'))
+      const context = await fixContext(report)
+      if (!alive()) return step(uiText('chatFixStopped'))
+      await stream(buildPrompt(`${ASK_INSTRUCTIONS}\n\n${text}`, context.blocks, history), reply, mine)
+      return
+    }
+
+    const undo: NonNullable<Message['undo']> = []
+    const changed = new Set<string>()
+    let sent = new Map<string, string>()
+    let holder: Message | undefined
+    const reason = await runFixLoop({
+      alive,
+      build,
+      ask: async (report, round) => {
+        if (round > 1) {
+          reply = newReply({ style })
+          track(reply)
+          messages.push(reply)
+          renderLog()
+        }
+        const context = await fixContext(report)
+        if (!alive()) return 'failed'
+        sent = context.sent
+        step(uiText('chatFixAsking', { round, name: author, files: [...sent.keys()].join(', ') || '—' }))
+        const full = buildPrompt(`${FIX_INSTRUCTIONS}\n\n${text}`, context.blocks, [...history, ...messages.slice(history.length, -1)])
+        if (!(await stream(full, reply, mine))) return 'failed'
+        return parseEdits(reply.text).some((e) => e.type === 'edit') ? 'edits' : 'none'
+      },
+      shellEscape: async () => (await deps.report())?.shellEscape ?? true,
+      apply: async () => {
+        await applyEdits(reply, sent, author, alive, true)
+        const status = reply.edit!.status
+        if (status !== 'applied' && status !== 'suggested') return false
+        for (const file of reply.edit!.files ?? []) changed.add(file)
+        // One Revert takes back every round. It is stored now, as the run may not reach its end.
+        undo.push(...(reply.undo ?? []))
+        if (undo.length) {
+          if (holder) holder.undo = undefined
+          holder = reply
+          reply.undo = [...undo]
+          persist()
+          if (mine === generation && !destroyed) renderLog()
+        }
+        return true
+      }
+    })
+    if (mine !== generation || destroyed) return
+    step(uiText(STOP_KEYS[cancelled ? 'stopped' : reason]))
+    if (reason === 'noLog' && !cancelled) {
+      const built = latest as BuildReport | null
+      const problem = built?.issues[0]?.message ?? built?.requirements[0]?.title
+      if (problem) step(problem)
+    }
+    if (changed.size) {
+      const unsaved = deps.getUnsavedRels().filter((r) => changed.has(r))
+      step(uiText('chatFixNotSaved'))
+      if (unsaved.length) step(uiText('chatFixUnsaved', { files: unsaved.join(', ') }))
+      if (style === 'suggest') step(uiText('chatFixReview'))
+    }
+  }
+
+  async function send(question?: 'chatFixWhy' | 'chatFixSetup'): Promise<void> {
     if (busy || !ready) return
     const taken = takeMentions(input.value, true)
     for (const m of taken.mentions) addMention(m)
-    const text = taken.value.trim()
-    input.value = text
+    const typed = taken.value.trim()
+    const text = question ? uiText(question) : typed || (mode === 'fix' ? uiText('chatFixDefault') : '')
+    input.value = typed
     if (!text) return
     setOpen(true)
     const mine = generation
@@ -971,12 +1205,18 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     let reply: Message | null = null
     try {
       // Taken before any await, so the chips and the Apply targets are what was on screen.
-      const picked = chips()
-      // Cleared now, so what is typed while the context loads is not wiped.
-      input.value = ''
-      input.rows = 1
-      const edit: EditOutcome | undefined = editing ? { style: editStyle } : undefined
+      const picked = mode === 'fix' ? [] : chips()
+      // Cleared now, so what is typed while the context loads is not wiped. A ready question keeps the draft.
+      if (!question) {
+        input.value = ''
+        input.rows = 1
+      }
+      const edit: EditOutcome | undefined = mode === 'edit' ? { style: editStyle } : undefined
       await loadAgents()
+      if (mode === 'fix') {
+        await runFix(text, Boolean(question), mine, (r) => (reply = r))
+        return
+      }
       const blocks = (await Promise.all(picked.map((c) => c.build().catch(() => null)))).flatMap((b) => b ?? [])
       if (mine !== generation || destroyed) return
       const targets: Targets = {}
@@ -990,8 +1230,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
         blocks.flatMap((b) => (b.kind === 'file' && b.file && b.text.length <= MAX_BLOCK_CHARS ? [[b.file, b.text] as const] : []))
       )
       const full = buildPrompt(edit ? `${EDIT_INSTRUCTIONS}\n\n${text}` : text, blocks, messages)
-      const agent = agentOf(choice.agent)
-      const name = agent?.name ?? choice.agent
+      const name = agentOf(choice.agent)?.name ?? choice.agent
       reply = { role: 'assistant', text: '', label: modelOf()?.label ?? name, targets, edit }
       messages.push({ role: 'user', text, chips: picked.map((c) => c.label) }, reply)
       added.clear()
@@ -999,36 +1238,17 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       renderChips()
       renderLog()
       persist()
-      const fail = (code: string, message: string) => {
-        reply!.error = { code, message, name, agent: choice.agent }
-      }
-      const payload = await deps.upload(full)
-      const box = await readBox()
-      const instructions = box.trim() ? await deps.upload(box) : undefined
-      const started = await orca.plugin.request(
-        'chat.start',
-        { sessionId: deps.getSessionId(), ...choice, ...payload, instructions },
-        { timeoutMs: 45_000 }
-      )
-      runId = started.runId
-      if (cancelled || mine !== generation || destroyed) stop()
-      let from = 0
-      for (;;) {
-        const res = await orca.plugin.request('chat.poll', { runId, from }, { timeoutMs: 30_000 })
-        if (mine !== generation || destroyed) break
-        reply.text += res.text
-        from = res.next
-        if (res.tokens) reply.tokens = res.tokens
-        if (res.error) fail(res.error.code, res.error.message)
-        renderLast()
-        if (res.done) break
-      }
       const alive = () => mine === generation && !destroyed && !cancelled
-      if (edit && !reply.error && alive()) await applyEdits(reply, sent, name, alive)
+      if ((await stream(full, reply, mine)) && edit) {
+        // Edits are compiled as soon as they land, so guard them when that compile may run commands.
+        const guard = (await deps.report())?.commandsAllowed ?? true
+        await applyEdits(reply, sent, name, alive, guard)
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       if (runId) void orca.plugin.request('chat.stop', { runId }).catch(() => undefined)
-      if (reply) reply.error = { code: 'failed', message, name: agentOf(choice.agent)?.name ?? choice.agent, agent: choice.agent }
+      const failed = reply as Message | null
+      if (failed) failed.error = { code: 'failed', message, name: agentOf(choice.agent)?.name ?? choice.agent, agent: choice.agent }
       else {
         input.value = input.value ? `${text}\n${input.value}` : text
         deps.showToast(message, 'error')

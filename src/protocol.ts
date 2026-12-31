@@ -115,6 +115,26 @@ export interface Issue {
   fix?: IssueQuickFix
 }
 
+/** The last finished build, as Fix mode reads it. */
+export interface BuildReport {
+  /** False while the requested run has not finished. */
+  done: boolean
+  root: string
+  produced: boolean
+  issues: Issue[]
+  requirements: Requirement[]
+  engine: string
+  engineSetting: string
+  latexmk: boolean
+  logExcerpt: string
+  /** True when the settings or the engine log allow it. */
+  shellEscape: boolean
+  /** Shell escape or a trusted project latexmkrc is switched on. */
+  commandsAllowed: boolean
+  /** The build left no engine log, so how it ran is not known. */
+  noLog: boolean
+}
+
 export interface Requirement {
   key: string
   title: string
@@ -740,7 +760,11 @@ declare module 'orca' {
     }
     'latex.compile': {
       input: { sessionId: string; overlays?: Array<{ file: string; text?: string; textId?: string }> }
-      output: BuildSnapshot | null
+      output: (BuildSnapshot & { run: number }) | null
+    }
+    'latex.report': {
+      input: { sessionId: string; run?: number }
+      output: BuildReport
     }
     'latex.chunk': {
       input: { sessionId: string; rev: number; index: number }

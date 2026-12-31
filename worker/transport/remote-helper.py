@@ -2445,11 +2445,15 @@ def _op_compile_locked(
                 "-recorder",
                 f"-latexoption={shell_opt}",
             ]
+            fmt_opt = ""
             if active_fmt:
                 fmt_name = active_fmt["name"]
                 if not re.fullmatch(r"ltxfmt-[0-9a-f]{16}", fmt_name):
                     raise ValueError(f"Unsafe format name: {fmt_name}")
-                latexmk_args.append(f"-{engine}={shlex.quote(engine_cmd)} -fmt={fmt_name} {shell_opt} %O %S")
+                fmt_opt = f" -fmt={fmt_name}"
+            # With shell escape off, our engine command must replace a latexmkrc's, which could turn it back on.
+            if active_fmt or (not shell_escape and not trust_rc):
+                latexmk_args.append(f"-{engine}={shlex.quote(engine_cmd)}{fmt_opt} {shell_opt} %O %S")
             if out_dir != cwd_dir:
                 latexmk_args.append(f"-outdir={out_dir}")
             latexmk_args.append(safe_main_file)

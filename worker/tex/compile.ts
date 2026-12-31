@@ -126,8 +126,9 @@ export function buildLatexmkArgs({
     ...(forceRebuild ? ['-g'] : []),
     ...commonArgs.filter((arg) => !arg.startsWith('-output-directory'))
   ]
-  if (format) {
-    args.push(buildLatexmkEngineArg(engine, engineCommand, format.name, shellEscape, platform))
+  // With shell escape off, our engine command must replace a latexmkrc's, which could turn it back on.
+  if (format || (!shellEscape && !trustProjectLatexmkrc)) {
+    args.push(buildLatexmkEngineArg(engine, engineCommand, format?.name ?? null, shellEscape, platform))
   }
   if (outDir !== dir) args.push(`-outdir=${outDir}`)
   args.push(safeTexInputArg(file))

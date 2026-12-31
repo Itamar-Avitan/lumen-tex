@@ -37,6 +37,7 @@ import { overleafStatus } from './review/overleaf'
 import { registerReviewHandlers } from './review/register'
 import { isReviewSidecarName, isReviewSidecarPath } from './review/store'
 import { applyReviewOps } from './review/store-v2'
+import { logExcerpt, shellEscapePossible } from './tex/fix-report'
 import { GENERATED } from './tex/compile'
 import { isInside, isInsidePosix, isSensitiveRelPath, normalizeHostKey, projectIdentityKey, relativeSegments, samePath } from './tex/paths'
 import { RootFinder } from './tex/picture/root'
@@ -177,6 +178,8 @@ interface BuildRecord {
   remoteDiskTexts: Map<string, string | null>
   remoteStats: Map<string, { size: number; mtimeMs: number } | null>
   compiling: boolean
+  startedRuns?: number
+  doneRun?: number
   queued: boolean
   chain: number
   trigger: string | null
@@ -1297,6 +1300,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     build.compiling = true
     build.queued = false
+    const run = (build.startedRuns = (build.startedRuns ?? 0) + 1)
     build.status = 'compiling'
     build.chain = chained ? build.chain + 1 : 0
     build.pollGen = (build.pollGen ?? 0) + 1
@@ -1484,6 +1488,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } finally {
       build.compiling = false
       build.trigger = null
+      build.doneRun = run
     }
     if (!isBuildAlive(build)) return
     changed(build)
@@ -2349,8 +2354,52 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     build.trigger = 'recompile'
+    // The first run to start from here reads these overlays.
+    const run = (build.startedRuns ?? 0) + 1
     scheduleBuild(build, 0)
-    return snapshot(build)
+    const state = snapshot(build)
+    return state && { ...state, run }
+  })
+
+  orca.panels.handle('latex.report', async ({ sessionId, run }, context) => {
+    const session = sessionOf(sessionId)
+    const build = session.build
+    const wanted = Number.isInteger(run) ? Number(run) : 0
+    if ((build.doneRun ?? 0) < wanted) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(done, WAIT_MS)
+        function done() {
+          clearTimeout(timer)
+          context?.signal?.removeEventListener('abort', done)
+          resolve()
+        }
+        build.waiters.push(done)
+        context?.signal?.addEventListener('abort', done, { once: true })
+      })
+    }
+    session.lastSeen = Date.now()
+    const result = build.result
+    const log = result?.logText ?? ''
+    const [shellEscape, trustRc, useLatexmk, engineSetting] = await Promise.all([
+      setting('shellEscape', false),
+      setting('trustProjectLatexmkrc', false),
+      setting('useLatexmk', true),
+      setting('engine', 'auto')
+    ])
+    return {
+      done: (build.doneRun ?? 0) >= wanted,
+      root: build.root,
+      produced: Boolean(result?.produced),
+      issues: (result?.issues ?? []).slice(0, 100).map((i) => ({ ...i, message: i.message.slice(0, 400) })),
+      requirements: (result?.requirements ?? []).slice(0, 10),
+      engine: build.engine,
+      engineSetting: String(engineSetting),
+      latexmk: Boolean(useLatexmk && result?.usedLatexmk),
+      logExcerpt: redact(logExcerpt(log)),
+      shellEscape: shellEscapePossible({ shellEscape, trustRc }, log),
+      commandsAllowed: Boolean(shellEscape || trustRc),
+      noLog: !log
+    }
   })
 
   orca.panels.handle('latex.visibility', async ({ sessionId, visible }) => {

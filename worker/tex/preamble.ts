@@ -36,16 +36,17 @@ export function quoteCmdArg(cmd: string, platform: NodeJS.Platform = process.pla
 export function buildLatexmkEngineArg(
   engine: 'pdflatex' | 'xelatex' | 'lualatex',
   engineCommand: string,
-  fmtName: string,
+  fmtName: string | null,
   shellEscape: boolean,
   platform: NodeJS.Platform = process.platform
 ): string {
-  if (!/^ltxfmt-[0-9a-f]{16}$/.test(fmtName)) {
+  if (fmtName !== null && !/^ltxfmt-[0-9a-f]{16}$/.test(fmtName)) {
     throw new Error(`Unsafe format name: ${fmtName}`)
   }
   const flag = `-${engine}`
   const shellOpt = shellEscape ? '-shell-escape' : '-no-shell-escape'
-  return `${flag}=${quoteCmdArg(engineCommand, platform)} -fmt=${fmtName} ${shellOpt} %O %S`
+  const fmt = fmtName ? ` -fmt=${fmtName}` : ''
+  return `${flag}=${quoteCmdArg(engineCommand, platform)}${fmt} ${shellOpt} %O %S`
 }
 
 export function runProcessWithGroupKill(
