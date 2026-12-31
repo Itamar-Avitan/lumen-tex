@@ -1,3 +1,4 @@
+import type { EditorState } from '@codemirror/state'
 import type { EditorView } from '@codemirror/view'
 import { uiText } from '../i18n/index'
 import { type IgnoreScope } from '../ignore-rules'
@@ -123,6 +124,9 @@ export interface ReviewWiringController {
   syncReviewToEditor(): void
   syncTrackedInActiveView(): void
   scheduleTrackedSync(): void
+  /** Saves the pending suggestions held in any file's buffer to Review. */
+  persistTracked(files: ReadonlyArray<{ rel: string; state: EditorState }>): Promise<void>
+  hydrateBuffer(rel: string, view: Pick<EditorView, 'state' | 'dispatch'>): void
   loadReviewState(opts?: { reconcile?: boolean }): Promise<void>
   applyReviewOps(ops: ReviewOp[]): Promise<void>
   resolveTrackIds(ids: readonly string[], action: 'accept' | 'reject'): Promise<void>
@@ -149,6 +153,8 @@ export interface ReviewWiringController {
 
 export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiringController {
   let reviewState: ReviewState = emptyReviewState()
+  /** Ids that have been in the saved review state; only their marks may be reconciled away. */
+  const savedIds = new Set<string>()
   let driftedIds = new Set<string>()
   let collabStatus: CollabStatus | null = null
   let reviewRail: ReviewRailController | null = null
@@ -205,9 +211,10 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
 
   function syncTrackedInActiveView(): void {
     const activeRel = normRel(deps.getActiveRel())
-    if (!deps.isTexFile(activeRel)) return
+    // .bib files hold suggestions too, when the Assistant proposes them.
+    if (!deps.isTexFile(activeRel) && !/\.bib$/i.test(activeRel)) return
     const view = deps.getActiveView()
-    reconcileTrackedInView(view, activeRel, reviewState.suggestions)
+    reconcileTrackedInView(view, activeRel, reviewState.suggestions, savedIds)
   }
 
   async function applyReviewOps(ops: ReviewOp[]): Promise<void> {
@@ -221,6 +228,7 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
     )
     if (res?.state) {
       reviewState = res.state
+      for (const s of reviewState.suggestions) savedIds.add(s.id)
       syncReviewToEditor()
     }
   }
@@ -239,6 +247,7 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
       )
       if (state) {
         reviewState = state
+        for (const s of reviewState.suggestions) savedIds.add(s.id)
         syncReviewToEditor()
         if (opts.reconcile) syncTrackedInActiveView()
       }
@@ -264,6 +273,26 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
       } finally {
         applyingTracked = false
       }
+    }
+  }
+
+  /** A buffer loaded off screen gets the saved marks too, so an edit cannot run over a pending one. */
+  function hydrateBuffer(rel: string, view: Pick<EditorView, 'state' | 'dispatch'>): void {
+    reconcileTrackedInView(view as EditorView, normRel(rel), reviewState.suggestions, savedIds)
+  }
+
+  /** Saves the new marks of several files in one write; throws when nothing was saved. */
+  async function persistTracked(files: ReadonlyArray<{ rel: string; state: EditorState }>): Promise<void> {
+    const known = new Set(reviewState.suggestions.map((s) => s.id))
+    const ops: ReviewOp[] = files
+      .flatMap(({ rel, state }) => serializeTracked(state, normRel(rel)))
+      .filter((s) => !known.has(s.id))
+      .map((suggestion) => ({ op: 'suggestion.create' as const, suggestion }))
+    applyingTracked = true
+    try {
+      await applyReviewOps(ops)
+    } finally {
+      applyingTracked = false
     }
   }
 
@@ -1108,6 +1137,8 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
     syncReviewToEditor,
     syncTrackedInActiveView,
     scheduleTrackedSync,
+    persistTracked,
+    hydrateBuffer,
     loadReviewState,
     applyReviewOps,
     resolveTrackIds,

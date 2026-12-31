@@ -19,6 +19,7 @@ export interface CommandsDeps {
   toggleSuggesting: () => void
   toggleSpellcheck: () => void
   toggleAssistant?: () => void
+  editInstructions?: () => void
   toggleSmartIndent?: () => void
   toggleQuietDiagnostics?: () => void
   toggleDraftMode?: () => void
@@ -357,6 +358,12 @@ export function buildPaletteActions(deps: CommandsDeps): PaletteAction[] {
       shortcut: formatShortcut('toggle-assistant'),
       keywords: ['chat', 'assistant', 'ai', 'claude', 'codex'],
       run: () => deps.toggleAssistant?.()
+    },
+    {
+      id: 'assistant-instructions',
+      title: uiText('chatInstructionsLabel'),
+      keywords: ['instructions', 'writing', 'style', 'assistant', 'claude', 'codex'],
+      run: () => deps.editInstructions?.()
     },
     {
       id: 'collab-wizard',

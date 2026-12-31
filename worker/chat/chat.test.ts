@@ -11,14 +11,20 @@ import {
   claudeArgs,
   codexArgs,
   codexConfig,
+  combineInstructions,
   createStreamParser,
   findCli,
+  MAX_INSTRUCTIONS_CHARS,
+  readInstructions,
   startChatRun,
   stripCodexCatalog,
+  systemPrompt,
+  SYSTEM_PROMPT,
   type ChatAgentId,
   type ChatEvent,
   type ChatRun
 } from './cli'
+import { agyArgs, agyEnv, agyModelId, agyStdin, parseAgyModels, prepareAgyHome } from './agy'
 import { registerChatHandlers } from './register'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -61,14 +67,15 @@ test('parsers report errors, sign-out and any use of a tool', async () => {
 })
 
 test('argument builders turn tools and user configuration off', () => {
-  const claude = claudeArgs('claude-sonnet-5-6', 'low')
+  const claude = claudeArgs('claude-sonnet-5-6', 'low', '/tmp/system.txt')
   const after_ = (flag: string) => claude[claude.indexOf(flag) + 1]
   assert.equal(after_('--tools'), '')
   assert.equal(after_('--setting-sources'), '')
   for (const flag of ['--safe-mode', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence']) assert.ok(claude.includes(flag), flag)
   assert.ok(!claude.includes('--bare'), '--bare would disable subscription login')
   assert.equal(after_('--model'), 'claude-sonnet-5-6')
-  assert.ok(!claudeArgs('', '').includes('--model'))
+  assert.equal(after_('--system-prompt-file'), '/tmp/system.txt')
+  assert.ok(!claudeArgs('', '', 'f').includes('--model'))
 
   const codex = codexArgs('m', 'low')
   assert.equal(codex.at(-1), '-', 'prompt comes from stdin')
@@ -120,6 +127,113 @@ test('stop, timeout, output cap and a failed exit end a run', { skip: process.pl
   assert.equal((await finished(startChatRun({ ...input, prompt: 'x', env: broken }))).error?.code, 'signed_out')
 })
 
+test('the writing instructions file is followed through a link, capped and appended', { skip: process.platform === 'win32' }, async () => {
+  const home = await fs.mkdtemp(path.join(tmp, 'home-'))
+  assert.equal(await readInstructions({ HOME: home }), '')
+  assert.equal(combineInstructions('from file', ' from box '), 'from file\n\nfrom box')
+  assert.equal(combineInstructions('', ''), '')
+  assert.equal(combineInstructions('f'.repeat(MAX_INSTRUCTIONS_CHARS), 'box').length, MAX_INSTRUCTIONS_CHARS)
+  assert.equal(systemPrompt(''), SYSTEM_PROMPT)
+  await fs.mkdir(path.join(home, '.config', 'lumen-tex'), { recursive: true })
+  const target = path.join(home, 'notes.md')
+  await fs.writeFile(target, `Use British spelling.${'x'.repeat(MAX_INSTRUCTIONS_CHARS)}`)
+  await fs.symlink(target, path.join(home, '.config', 'lumen-tex', 'assistant-instructions.md'))
+  const text = await readInstructions({ HOME: home })
+  assert.equal(text.length, MAX_INSTRUCTIONS_CHARS)
+  const system = systemPrompt(text)
+  assert.ok(system.startsWith(SYSTEM_PROMPT) && system.includes('Use British spelling.') && system.includes('take priority'))
+  const [model] = stripCodexCatalog({ models: [{}] }, system).models as Array<Record<string, unknown>>
+  assert.equal(model.base_instructions, system)
+
+  // The run hands claude the same text in a file.
+  const env = await fakeCli('system', `const a=process.argv;process.stdin.resume().on('end',()=>{
+    console.log(JSON.stringify({type:'result',is_error:false,usage:{},result:require('fs').readFileSync(a[a.indexOf('--system-prompt-file')+1],'utf8')}))})`)
+  const run = await finished(startChatRun({ ...input, prompt: 'x', env: { ...env, HOME: home }, instructions: 'Typed in the panel.' }))
+  assert.equal(run.text, systemPrompt(combineInstructions(text, 'Typed in the panel.')))
+})
+
+const agy = (event: string, body: object) => `${JSON.stringify({ event, [event]: body })}\n`
+const agyInit = agy('init', { agent: 'lumen', tools: ['run_command'] })
+
+test('antigravity: text only, and anything else ends the run', () => {
+  const parse = createStreamParser('antigravity')
+  assert.deepEqual(
+    parse(
+      agyInit +
+        agy('step_update', { step_type: 'user_input', step_index: 0 }) +
+        agy('step_update', { step_type: 'agent_response', step_index: 1, text_delta: 'O' }) +
+        agy('step_update', { step_type: 'agent_response', step_index: 1, text_delta: 'K' }) +
+        agy('result', { status: 'SUCCESS', usage: { input_tokens: 5, output_tokens: 2 } })
+    ),
+    [{ type: 'text', text: 'O' }, { type: 'text', text: 'K' }, { type: 'tokens', input: 5, output: 2 }, { type: 'done' }]
+  )
+  const first = (raw: string) => createStreamParser('antigravity')(raw)[0]
+  const unsafe = (raw: string) => assert.equal((first(raw) as { code?: string })?.code, 'unsafe', raw)
+  unsafe(agy('init', { tools: [] }))
+  unsafe(agy('init', { agent: 'other' }))
+  unsafe(agy('step_update', { step_type: 'agent_response', text_delta: 'no init' }))
+  for (const step of [{ step_type: 'tool', tool_name: 'manage_task' }, { step_type: 'subagent' }]) {
+    assert.equal((createStreamParser('antigravity')(agyInit + agy('step_update', step))[0] as { code?: string }).code, 'unsafe')
+  }
+  assert.deepEqual(createStreamParser('antigravity')(agy('result', { status: 'ERROR' })), [])
+})
+
+test('antigravity: the throwaway home has no tools, a deny hook and only the login', { skip: process.platform === 'win32' }, async () => {
+  const user = await fs.mkdtemp(path.join(tmp, 'agy-user-'))
+  const run = await fs.mkdtemp(path.join(tmp, 'agy-run-'))
+  const home = await prepareAgyHome(run, 'SYSTEM', { HOME: user })
+  const read = (file: string) => fs.readFile(path.join(home, '.gemini', file), 'utf8')
+  assert.match(await read('config/agents/lumen.md'), /^---\nname: lumen\n[\s\S]*\ntools: \[\]\n---\nSYSTEM\n$/)
+  const [rule] = JSON.parse(await read('config/hooks.json'))['lumen-deny'].PreToolUse
+  assert.equal(rule.matcher, '*')
+  assert.match(rule.hooks[0].command, /"decision":"deny"/)
+  assert.equal(await fs.readlink(path.join(home, '.gemini/antigravity-cli/antigravity-oauth-token')), path.join(user, '.gemini/antigravity-cli/antigravity-oauth-token'))
+  assert.deepEqual((await fs.readdir(path.join(home, '.gemini'), { recursive: true })).sort(), [
+    'antigravity-cli', 'antigravity-cli/antigravity-oauth-token', 'antigravity-cli/settings.json', 'config', 'config/agents', 'config/agents/lumen.md', 'config/hooks.json'
+  ])
+  const env = agyEnv({ PATH: 'p', HOME: user, GEMINI_DIR: 'x', XDG_CONFIG_HOME: 'y', ANTIGRAVITY_X: 'z' }, home)
+  assert.deepEqual(env, { PATH: 'p', HOME: home, USERPROFILE: home, AGY_CLI_DISABLE_AUTO_UPDATE: '1' })
+  const args = agyArgs('gemini-x-low')
+  for (const flag of ['--no-server', '--sandbox', '--disable-slash-commands']) assert.ok(args.includes(flag), flag)
+  assert.equal(args[args.indexOf('--agent') + 1], 'lumen')
+  assert.ok(!args.includes('--dangerously-skip-permissions'))
+  assert.deepEqual(JSON.parse(agyStdin('a\n"b"')), { event: 'user', message: { content: 'a\n"b"' } })
+})
+
+test('antigravity: model ids carry the effort', () => {
+  const models = parseAgyModels('Fetching available models...\ng-high\tG (High)\ng-low\tG (Low)\norch\tOrchestrator (Neon)\n--bad\tX\n')
+  assert.deepEqual(models.map((m) => [m.id, m.label, m.efforts.map((e) => e.value), m.isDefault]), [
+    ['g', 'G', ['low', 'high'], true],
+    ['orch', 'Orchestrator (Neon)', [], false]
+  ])
+  assert.equal(agyModelId(models[0], 'high'), 'g-high')
+  assert.equal(agyModelId(models[0], ''), 'g-low')
+  assert.equal(agyModelId(models[1], ''), 'orch')
+  assert.equal(agyModelId(undefined, ''), '')
+})
+
+test('antigravity: a run sends the prompt on stdin from an empty directory and temp home', { skip: process.platform === 'win32' }, async () => {
+  const dir = await fs.mkdtemp(path.join(tmp, 'agy-bin-'))
+  await fs.writeFile(
+    path.join(dir, 'agy'),
+    `#!${process.execPath}\nif(process.argv[2]==='--version'){console.log(require('fs').readFileSync(${JSON.stringify(path.join(dir, 'version'))},'utf8'));process.exit(process.env.AGY_CLI_DISABLE_AUTO_UPDATE==='1'?0:1)}\nlet s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const out=o=>console.log(JSON.stringify(o));out({event:'init',init:{agent:'lumen'}});
+      out({event:'step_update',step_update:{step_type:'agent_response',step_index:1,text_delta:[JSON.parse(s).message.content,require('fs').readdirSync('.').length,process.env.HOME.includes('agy-home')].join('|')}});
+      out({event:'result',result:{status:'SUCCESS'}})})`,
+    { mode: 0o755 }
+  )
+  const reply = () => finished(startChatRun({ agent: 'antigravity', model: 'g-low', effort: '', prompt: 'hi', env: { PATH: dir, HOME: dir } }))
+  await fs.writeFile(path.join(dir, 'version'), '1.6.7')
+  const run = await reply()
+  assert.equal(run.error, null)
+  assert.equal(run.text, 'hi|0|true')
+
+  // An unchecked version gets no prompt at all.
+  await fs.writeFile(path.join(dir, 'version'), '1.6.8')
+  const refused = await reply()
+  assert.match(refused.error?.message ?? '', /agy 1\.6\.8 has not been checked/)
+  assert.equal(refused.text, '')
+})
+
 test('chat.start only accepts the two agents and listed models and efforts', async () => {
   const handlers = new Map<string, (i: any) => Promise<any>>()
   const started: unknown[] = []
@@ -138,6 +252,7 @@ test('chat.start only accepts the two agents and listed models and efforts', asy
             ? [{ agent: 'claude', models: [{ id: 'sonnet', efforts: ['low'] }, { id: '--bad', efforts: [] }] }]
             : { agents: [] },
       find: async () => ({ bin: 'x', path: '' }),
+      agyModels: async () => parseAgyModels('g-high\tG (High)\ng-low\tG (Low)\n'),
       startRun: (i) => {
         started.push(i)
         return { text: 'hello', done: true, error: null, tokens: null, changed: async () => {}, stop: () => void stopped++ }
@@ -149,11 +264,16 @@ test('chat.start only accepts the two agents and listed models and efforts', asy
   for (const bad of [{ agent: 'sh' }, { model: '--bad' }, { model: 'opus' }, { effort: '-x' }, { effort: 'max' }, { text: '  ' }]) {
     await assert.rejects(start({ ...ok, ...bad }), `${JSON.stringify(bad)}`)
   }
+  await assert.rejects(start({ ...ok, instructions: { text: 'x'.repeat(MAX_INSTRUCTIONS_CHARS + 1) } }))
   assert.equal(started.length, 0)
   const { runId } = await start(ok)
   assert.deepEqual(await handlers.get('chat.poll')!({ runId, from: 2 }), { text: 'llo', next: 5, done: true })
-  await start(ok)
+  await start({ ...ok, instructions: { text: 'Be brief.' } })
+  assert.equal((started.at(-1) as { instructions: string }).instructions, 'Be brief.')
+  await start({ ...ok, agent: 'antigravity', model: 'g', effort: 'high' })
+  assert.deepEqual([(started.at(-1) as { model: string }).model, (started.at(-1) as { effort: string }).effort], ['g-high', ''])
+  await assert.rejects(start({ ...ok, agent: 'antigravity', model: 'g-high', effort: '' }))
   chat.stopSession('s')
-  assert.equal(stopped, 1)
+  assert.equal(stopped, 2)
   chat.dispose()
 })

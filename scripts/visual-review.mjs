@@ -272,7 +272,10 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
       }
     },
     storage: {
-      async get(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
+      async get(k) {
+        if (window.__failStorageGet && k.includes('instructions')) throw new Error('storage read failed');
+        return storageMap.has(k) ? storageMap.get(k) : null;
+      },
       async set(k, v) { storageMap.set(k, v); },
       async delete(k) { storageMap.delete(k); },
       async keys() { return Array.from(storageMap.keys()); }
@@ -320,6 +323,7 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
             };
           case 'project.readFile': {
             const rel = String(data?.rel || '');
+            if (window.__slowRead) await new Promise((r) => setTimeout(r, window.__slowRead));
             const map = window.__lumenHarnessFiles || (window.__lumenHarnessFiles = {
               'sections/method.tex': '\\\\section{Method}\\nSecondary file initial content.\\n',
               'references.bib': '@article{kriegeskorte2008,\\n  title={Representational similarity analysis},\\n  author={Kriegeskorte, Nikolaus},\\n  year={2008}\\n}\\n'
@@ -469,8 +473,17 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
             return treePrefs;
           case 'review.load':
             return reviewState;
-          case 'review.apply':
-            return { ok: true, state: reviewState };
+          case 'review.apply': {
+            // Like the worker: save, post review.changed, then answer.
+            if (window.__failReviewApply) throw new Error('review folder is not writable');
+            for (const op of data?.ops || []) {
+              if (op.op === 'suggestion.create') reviewState.suggestions = [...reviewState.suggestions, op.suggestion];
+              if (op.op === 'suggestion.setStatus') reviewState.suggestions = reviewState.suggestions.map((s) => (s.id === op.suggestionId ? { ...s, status: op.status } : s));
+            }
+            window.__lumenHarness.emitPlugin('review.changed', { hostKey: 'local', workspaceId: 'ws-harness', projectDir: '/tmp/lumen-harness' });
+            await new Promise((r) => setTimeout(r, 100));
+            return { ok: true, state: { ...reviewState } };
+          }
           case 'collab.detect':
             return {
               projectDir: '/tmp/lumen-harness',
@@ -608,13 +621,15 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
             const efforts = [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }];
             return { agents: [
               { id: 'claude', name: 'Claude', available: true, models: [{ id: 'claude-sonnet-5-6', label: 'Sonnet 5.6', isDefault: true, efforts }] },
-              { id: 'codex', name: 'Codex', available: true, models: [{ id: 'gpt-6-luna', label: 'GPT-6-Luna', isDefault: true, efforts }] }
-            ] };
+              { id: 'codex', name: 'Codex', available: true, models: [{ id: 'gpt-6-luna', label: 'GPT-6-Luna', isDefault: true, efforts }] },
+              { id: 'antigravity', name: 'Antigravity', available: true, models: [{ id: 'gemini-4-carbon', label: 'Gemini Carbon', isDefault: true, efforts }] }
+            ], instructionsFile: Boolean(window.__instructionsFile) };
           }
           case 'chat.start':
             window.__lastChatStart = data;
             return { runId: 'run-demo' };
           case 'chat.poll': {
+            if (window.__editReply) return { text: window.__editReply.slice(data.from), next: window.__editReply.length, done: true };
             const slow = /keep going/.test(window.__lastChatStart.text || '');
             const reply = 'A tighter version. <img src=x onerror=window.__pwned=1>\\n\\n' + String.fromCharCode(96, 96, 96) + 'latex replace:selection\\nREWRITTEN SENTENCE.\\n' + String.fromCharCode(96, 96, 96) + '\\n';
             if (slow) {
@@ -3220,17 +3235,26 @@ with sync_playwright() as p:
     cp.wait_for_selector(".lt-assistant.is-open .lt-assistant-model option", state="attached", timeout=5000)
     cp.wait_for_timeout(300)
     opened = cp.evaluate("() => ({ h: Math.round(document.querySelector('.lt-assistant').getBoundingClientRect().height), models: document.querySelectorAll('.lt-assistant-model option').length, chips: [...document.querySelectorAll('.lt-assistant-chip')].map(c => c.dataset.kind), focus: document.activeElement?.tagName })")
-    record("chat_shortcut_opens_with_picker_and_selection_chip", opened["h"] >= 260 and opened["models"] == 2 and opened["chips"] == ["selection"] and opened["focus"] == "TEXTAREA", json.dumps(opened))
+    record("chat_shortcut_opens_with_picker_and_selection_chip", opened["h"] >= 260 and opened["models"] == 1 and opened["chips"] == ["selection"] and opened["focus"] == "TEXTAREA", json.dumps(opened))
 
     cp.locator(".lt-assistant-chip[data-kind='selection'] button").click()
     cp.wait_for_timeout(150)
     removed = cp.locator(".lt-assistant-chip[data-kind='selection']").count()
+    # Provider, model and effort are three pickers; each provider keeps its own last choice.
+    pickers = lambda: cp.evaluate("() => ['provider','model','effort'].map(k => { const s = document.querySelector('.lt-assistant-' + k); return { value: s.value, options: [...s.options].map(o => o.value) } })")
+    cp.locator(".lt-assistant-effort").select_option("high")
+    cp.locator(".lt-assistant-provider").select_option("antigravity")
+    agy = pickers()
+    cp.locator(".lt-assistant-provider").select_option("claude")
+    back = pickers()
+    record("chat_provider_picker_filters_and_remembers", agy[0]["options"] == ["claude", "codex", "antigravity"] and agy[1]["options"] == ["gemini-4-carbon"] and agy[2]["value"] == "" and back[1]["options"] == ["claude-sonnet-5-6"] and back[2]["value"] == "high", json.dumps({"agy": agy, "back": back}))
+    cp.locator(".lt-assistant-effort").select_option("")
     record("chat_context_chip_removable", removed == 0, f"left={removed}")
 
-    area = cp.locator(".lt-assistant textarea")
+    area = cp.locator(".lt-assistant-input textarea")
     area.fill("")
     area.type("tighten @outline ")
-    mention = cp.evaluate("() => ({ chips: [...document.querySelectorAll('.lt-assistant-chip')].map(c => c.dataset.kind), value: document.querySelector('.lt-assistant textarea').value })")
+    mention = cp.evaluate("() => ({ chips: [...document.querySelectorAll('.lt-assistant-chip')].map(c => c.dataset.kind), value: document.querySelector('.lt-assistant-input textarea').value })")
     record("chat_at_mention_adds_chip", "outline" in mention["chips"] and "@outline" not in mention["value"], json.dumps(mention))
 
     # Fresh selection, send, streamed reply with a rewrite card
@@ -3328,7 +3352,7 @@ with sync_playwright() as p:
     cp.wait_for_timeout(500)
     cp.locator(".lt-assistant-log").evaluate("n => n.replaceChildren()")
     cp.get_by_role("button", name="Clear chat").click()
-    cp.locator(".lt-assistant textarea").fill("tighten all of it")
+    cp.locator(".lt-assistant-input textarea").fill("tighten all of it")
     cp.keyboard.press("Enter")
     cp.wait_for_selector(".lt-assistant-card button", timeout=15000)
     cp.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
@@ -3341,7 +3365,7 @@ with sync_playwright() as p:
     sp.on("pageerror", lambda err: console_errors.append(f"pageerror: {err}"))
     sp.goto(url + "#slow-attach", wait_until="domcontentloaded")
     sp.wait_for_function("() => window.__releaseAttach", timeout=15000)
-    early = sp.locator(".lt-assistant textarea")
+    early = sp.locator(".lt-assistant-input textarea")
     early.click()
     early.fill("asked too early")
     sp.keyboard.press("Enter")
@@ -3356,6 +3380,261 @@ with sync_playwright() as p:
     kept = "asked too early" in sp.locator(".lt-assistant-log").inner_text()
     record("chat_send_waits_for_history", held["disabled"] and held["value"] == "asked too early" and not held["sent"] and kept, json.dumps({**held, "kept": kept}))
     slow_ctx.close()
+
+    # ---- Edit mode (own context)
+    edit_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    ep = edit_ctx.new_page()
+    ep.on("pageerror", lambda err: console_errors.append(f"pageerror: {err}"))
+    ep.goto(url, wait_until="domcontentloaded")
+    ep.wait_for_selector(".cm-editor .cm-content", timeout=15000)
+    ep.wait_for_timeout(900)
+    undo_key = "Meta+z" if sys.platform == "darwin" else "Control+z"
+
+    def eshot(name):
+        path = os.path.join(out_dir, name)
+        ep.screenshot(path=path)
+        results["screenshots"].append(path)
+
+    def buffer(rel):
+        ep.locator(f".lt-file-tab[data-rel='{rel}']").click()
+        ep.wait_for_timeout(250)
+        return ep.locator(".cm-editor:visible .cm-content").inner_text()
+
+    def block(file, old, new):
+        return f"<<<<<<< SEARCH {file}\n{old}\n=======\n{new}\n>>>>>>> REPLACE\n"
+
+    def ask(reply, text="@cite revise"):
+        ep.evaluate("r => { window.__editReply = r }", reply)
+        ep.locator(".lt-assistant-input textarea").fill(text)
+        ep.locator(".lt-assistant-input textarea").press("Enter")
+        ep.wait_for_selector(".lt-assistant-msg:last-child .lt-assistant-outcome", timeout=8000)
+        ep.wait_for_timeout(500)
+        return ep.locator(".lt-assistant-msg").last.inner_text()
+
+    ep.keyboard.press("Alt+Shift+L")
+    ep.wait_for_selector(".lt-assistant.is-open .lt-assistant-model option", state="attached", timeout=5000)
+    ep.get_by_role("button", name="Edit", exact=True).last.click()
+    ep.wait_for_timeout(200)
+    state = ep.evaluate("() => ({ chips: [...document.querySelectorAll('.lt-assistant-chip')].map(c => c.dataset.kind), pressed: [...document.querySelectorAll('.lt-assistant [aria-pressed=true]')].map(b => b.textContent) })")
+    record("edit_mode_attaches_current_file_and_defaults_to_suggest", "file" in state["chips"] and state["pressed"] == ["Edit", "Suggest first"], json.dumps(state))
+    ep.get_by_role("button", name="Write directly").click()
+
+    line = ep.locator(".cm-editor:visible .cm-line", has_text="However, standard linear").first.inner_text()
+    main_edit = block("main.tex", line, "DIRECT EDIT with $x$ and \\alpha.")
+    bib_edit = block("references.bib", "  year={2008}", "  year={2009}")
+    said = ask("Done.\n" + main_edit + bib_edit)
+    sent = ep.evaluate("() => window.__lastChatStart.text")
+    record("edit_sends_instructions_and_each_file", "<edit-mode>" in sent and 'kind="file" file="main.tex"' in sent and 'kind="file" file="references.bib"' in sent, sent[:200])
+    after_main = ep.locator(".cm-editor:visible .cm-content").inner_text()
+    flashed = ep.locator(".cm-lt-chat-flash").count()
+    eshot("harness-edit-direct-light.png")
+    cards = ep.locator(".lt-assistant-msg").last.locator(".lt-assistant-edit").count()
+    record("edit_direct_writes_highlights_and_shows_cards", "DIRECT EDIT with" in after_main and flashed > 0 and cards == 2 and "<<<<<<<" not in said and "Written into" in said, json.dumps({"flash": flashed, "cards": cards, "said": said[-200:]}))
+    record("edit_direct_reaches_the_other_file", "year={2009}" in buffer("references.bib"), "bib")
+
+    buffer("main.tex")
+    ep.locator(".cm-editor:visible .cm-content").focus()
+    ep.keyboard.press(undo_key)
+    ep.wait_for_timeout(200)
+    def restored(text):
+        # Compared by words: Visual mode draws math differently around the cursor line.
+        return "DIRECT EDIT" not in text and "However, standard linear" in text
+    record("edit_direct_one_undo_per_file", restored(ep.locator(".cm-editor:visible .cm-content").inner_text()), "main restored by one undo")
+    ep.keyboard.press("Meta+Shift+z" if sys.platform == "darwin" else "Control+y")
+    ep.wait_for_timeout(200)
+
+    # Revert from the other tab: the hidden primary buffer must change and stay changed.
+    buffer("references.bib")
+    ep.locator(".lt-assistant-revert").last.click()
+    ep.wait_for_timeout(400)
+    bib_back = ep.locator(".cm-editor:visible .cm-content").inner_text()
+    main_back = buffer("main.tex")
+    record("edit_revert_undoes_every_file", "year={2008}" in bib_back and restored(main_back), json.dumps({"bib": "year={2008}" in bib_back, "main": restored(main_back)}))
+
+    ask("Again.\n" + main_edit + bib_edit)
+    ep.locator(".cm-editor:visible .cm-line", has_text="DIRECT EDIT").first.click()
+    ep.keyboard.press("End")
+    ep.keyboard.type(" Hand.")
+    ep.wait_for_timeout(200)
+    ep.locator(".lt-assistant-revert").last.click()
+    ep.wait_for_timeout(400)
+    kept = ep.locator(".cm-editor:visible .cm-content").inner_text()
+    record("edit_revert_refuses_changed_text", "Hand." in kept and "year={2009}" in buffer("references.bib"), "nothing reverted")
+
+    buffer("main.tex")
+    before = ep.locator(".cm-editor:visible .cm-content").inner_text()
+    said = ask("No.\n" + block("main.tex", "DIRECT EDIT with $x$ and \\alpha. Hand.", "GONE") + block("main.tex", "text that is not there", "x"))
+    record("edit_one_bad_block_applies_nothing", "Nothing was changed. Edit 2 (main.tex)" in said and ep.locator(".cm-editor:visible .cm-content").inner_text() == before, said[-200:])
+    eshot("harness-edit-refused-light.png")
+
+    ep.get_by_role("button", name="Suggest first").click()
+    abstract = ep.locator(".cm-editor:visible .cm-line", has_text="Representational alignment").first.inner_text()
+    heading = "DIRECT EDIT with $x$ and \\alpha. Hand."
+    said = ask("Two suggestions.\n" + block("main.tex", heading, "SUGGESTED SENTENCE.") + block("main.tex", abstract, abstract + " % NOTE"))
+    ep.wait_for_timeout(500)
+    mine = ".lt-rail-accept-btn[aria-label*='Claude']"
+    if not ep.locator(mine).count():
+        ep.locator("button[aria-label*='Review']:visible, button[title*='Review']:visible").first.click()
+        ep.wait_for_timeout(500)
+    if not ep.locator(mine).count():
+        ep.get_by_text("Review", exact=True).last.click()
+        ep.wait_for_timeout(500)
+    rail = {"accept": ep.locator(mine).count(), "ins": ep.locator(".cm-lt-track-ins").count()}
+    record("edit_suggest_lands_in_review_rail_under_agent_name", "Suggested in main.tex" in said and rail["ins"] >= 2 and rail["accept"] == 2, json.dumps(rail))
+    eshot("harness-edit-suggest-light.png")
+    ep.evaluate("() => window.__lumenHarness.setTheme('dark')")
+    ep.wait_for_timeout(300)
+    eshot("harness-edit-suggest-dark.png")
+    ep.evaluate("() => window.__lumenHarness.setTheme('light')")
+
+    # Cards follow document order: the sentence comes before the line below it.
+    ep.locator(mine).first.click()
+    ep.wait_for_timeout(400)
+    ep.locator(".lt-rail-reject-btn[aria-label*='Claude']").first.click()
+    ep.wait_for_timeout(400)
+    final = ep.locator(".cm-editor:visible .cm-content").inner_text()
+    left = ep.locator(mine).count()
+    record("edit_suggest_accept_and_reject", left == 0 and "% NOTE" in final and "SUGGESTED SENTENCE." not in final and "DIRECT EDIT" in final, json.dumps({"left": left, "note": "% NOTE" in final, "rejected": "SUGGESTED SENTENCE." not in final}))
+
+    # Writing instructions: button, editor, stored text sent with the next request.
+    ep.evaluate("() => { window.__instructionsFile = true }")
+    button = ep.locator(".lt-assistant-instructions")
+    idle = button.inner_text()
+    button.click()
+    ep.wait_for_selector(".lt-assistant-instructions-file:not([hidden])", timeout=5000)
+    ep.locator(".lt-assistant-editor textarea").fill("Use British spelling.")
+    ep.wait_for_timeout(200)
+    eshot("harness-instructions-light.png")
+    note = ep.locator(".lt-assistant-instructions-file").inner_text()
+    ep.locator(".lt-assistant-editor").get_by_role("button", name="Save").click()
+    ep.wait_for_timeout(300)
+    ask("Nothing to change.", "check this")
+    sent_box = ep.evaluate("() => window.__lastChatStart.instructions")
+    record("instructions_saved_shown_and_sent", "●" in button.inner_text() and "assistant-instructions.md" in note and sent_box == {"text": "Use British spelling."}, json.dumps({"idle": idle, "button": button.inner_text(), "sent": sent_box}))
+    ep.keyboard.press("Meta+Shift+P" if sys.platform == "darwin" else "Control+Shift+P")
+    ep.wait_for_timeout(300)
+    ep.keyboard.type("writing instructions")
+    ep.wait_for_timeout(200)
+    ep.keyboard.press("Enter")
+    ep.wait_for_timeout(400)
+    reopened = ep.locator(".lt-assistant-editor textarea").input_value() if ep.locator(".lt-assistant-editor").is_visible() else None
+    record("instructions_open_from_command_palette", reopened == "Use British spelling.", json.dumps({"value": reopened}))
+    ep.locator(".lt-assistant-editor").get_by_role("button", name="Clear").click()
+    ep.wait_for_timeout(300)
+    ask("Nothing to change.", "check again")
+    record("instructions_clear", ep.evaluate("() => window.__lastChatStart.instructions === undefined"), "cleared")
+    at_send = ep.evaluate("() => { const i = document.querySelector('.lt-assistant textarea:not(.lt-assistant-editor textarea)'); i.value = 'first message'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); const now = i.value; i.value = 'typed after Enter'; return now }")
+    ep.wait_for_timeout(800)
+    kept = ep.evaluate("() => document.querySelector('.lt-assistant textarea:not(.lt-assistant-editor textarea)').value")
+    record("typing_after_enter_is_kept", at_send == "" and kept == "typed after Enter", json.dumps({"atSend": at_send, "kept": kept}))
+    ep.locator(".lt-assistant textarea:not(.lt-assistant-editor textarea)").fill("")
+
+    ep.set_viewport_size({"width": 760, "height": 800})
+    ep.wait_for_timeout(300)
+    header = ep.evaluate("() => { const h = document.querySelector('.lt-assistant-header'); return { over: h.scrollWidth - h.clientWidth, height: Math.round(h.getBoundingClientRect().height), outside: [...h.children].filter(c => c.getBoundingClientRect().right > 760).length } }")
+    record("assistant_header_fits_760", header["over"] <= 0 and header["outside"] == 0, json.dumps(header))
+    eshot("harness-header-760-light.png")
+    for name, vw, vh in (("900", 900, 640), ("600", 600, 800)):
+        ep.set_viewport_size({"width": vw, "height": vh})
+        ep.wait_for_timeout(300)
+        eshot(f"harness-edit-{name}-light.png")
+    edit_ctx.close()
+
+    # Each of these starts clean: only main.tex is open.
+    def fresh(style):
+        ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+        p = ctx.new_page()
+        p.on("pageerror", lambda err: console_errors.append(f"pageerror: {err}"))
+        p.goto(url, wait_until="domcontentloaded")
+        p.wait_for_selector(".cm-editor .cm-content", timeout=15000)
+        p.wait_for_timeout(900)
+        p.keyboard.press("Alt+Shift+L")
+        p.wait_for_selector(".lt-assistant.is-open .lt-assistant-model option", state="attached", timeout=5000)
+        p.get_by_role("button", name="Edit", exact=True).last.click()
+        p.get_by_role("button", name=style).click()
+        return ctx, p
+
+    def submit(p, reply, text="@cite revise"):
+        p.evaluate("r => { window.__editReply = r }", reply)
+        p.locator(".lt-assistant-input textarea").fill(text)
+        p.locator(".lt-assistant-input textarea").press("Enter")
+
+    def text_of(p):
+        return p.locator(".cm-editor:visible .cm-content").inner_text()
+
+    def show(p, rel):
+        p.locator(f".lt-file-tab[data-rel='{rel}']").click()
+        p.wait_for_timeout(300)
+        return text_of(p)
+
+    def line_of(p, has):
+        return p.locator(".cm-editor:visible .cm-line", has_text=has).first.inner_text()
+
+    bib = block("references.bib", "  year={2008}", "  year={2009}")
+
+    ctx, p = fresh("Write directly")
+    p.locator(".cm-editor:visible .cm-line", has_text="However, standard linear").first.click()
+    p.keyboard.press("End")
+    p.keyboard.press("Shift+Home")
+    before = text_of(p)
+    p.evaluate("() => { window.__slowRead = 600 }")
+    submit(p, "Done.\n" + bib)
+    p.wait_for_selector(".lt-assistant-msg", timeout=8000)
+    p.keyboard.type("next question", delay=90)
+    p.wait_for_selector(".lt-assistant-outcome", timeout=8000)
+    p.wait_for_timeout(500)
+    typed = p.locator(".lt-assistant-input textarea").input_value()
+    tabs = p.evaluate("() => [...document.querySelectorAll('.lt-file-tab')].map(t => t.dataset.rel)")
+    active_text = text_of(p)
+    record("edit_typing_during_reply_never_reaches_the_paper", typed == "next question" and "next" not in active_text and "However, standard linear" in active_text and "references.bib" in tabs, json.dumps({"input": typed, "tabs": tabs, "paper_has_typed": "next" in active_text}))
+    record("edit_loads_the_other_file_without_switching", "year={2009}" in show(p, "references.bib"), "bib")
+    ctx.close()
+
+    ctx, p = fresh("Suggest first")
+    heading = line_of(p, "However, standard linear")
+    seeded = p.locator(".cm-editor:visible .cm-lt-track-ins, .cm-editor:visible .cm-lt-track-del").count()
+    p.evaluate("() => { window.__failReviewApply = true }")
+    submit(p, "Try.\n" + block("main.tex", heading, "UNSAVABLE SENTENCE.") + bib)
+    p.wait_for_selector(".lt-assistant-outcome", timeout=8000)
+    p.wait_for_timeout(600)
+    other = show(p, "references.bib")
+    main_text = show(p, "main.tex")
+    said = p.locator(".lt-assistant-msg").last.inner_text()
+    record("edit_suggest_save_failure_takes_the_edits_back", "UNSAVABLE SENTENCE." not in main_text.replace(said, "") and "However, standard linear" in main_text and "year={2008}" in other and "year={2009}" not in other and p.locator(".cm-editor:visible .cm-lt-track-ins, .cm-editor:visible .cm-lt-track-del").count() == seeded and "Suggested in" not in said, json.dumps({"seeded": seeded, "marks": p.locator(".cm-editor:visible .cm-lt-track-ins, .cm-editor:visible .cm-lt-track-del").count(), "unsavable": "UNSAVABLE" in main_text, "original": "However, standard linear" in main_text, "bib": "year={2008}" in other, "said": said[-160:]}))
+    ctx.close()
+
+    ctx, p = fresh("Suggest first")
+    heading = line_of(p, "However, standard linear")
+    submit(p, "Two.\n" + bib + block("main.tex", heading, "SECOND FILE SENTENCE."))
+    p.wait_for_selector(".lt-assistant-outcome", timeout=8000)
+    p.wait_for_timeout(900)
+    show(p, "references.bib")
+    bib_marks = p.locator(".cm-editor:visible .cm-lt-track-ins").count()
+    show(p, "main.tex")
+    mine_marked = p.locator(".cm-editor:visible .cm-lt-track-ins", has_text="SECOND FILE SENTENCE").count()
+    record("edit_suggest_two_files_keep_their_marks", bib_marks >= 1 and mine_marked >= 1, json.dumps({"main": mine_marked, "bib": bib_marks}))
+    ctx.close()
+
+    ctx, p = fresh("Suggest first")
+    p.locator(".lt-assistant-instructions").click()
+    p.locator(".lt-assistant-editor textarea").fill("Keep me.")
+    p.locator(".lt-assistant-editor").get_by_role("button", name="Save").click()
+    p.wait_for_timeout(300)
+    p.evaluate("() => { window.__failStorageGet = true; window.__lastChatStart = null }")
+    p.locator(".lt-assistant-instructions").click()
+    p.wait_for_timeout(300)
+    locked = p.locator(".lt-assistant-editor").get_by_role("button", name="Save").is_disabled() and p.locator(".lt-assistant-editor").get_by_role("button", name="Clear").is_disabled()
+    p.locator(".lt-assistant-instructions").click()
+    submit(p, "Nothing.", "hello")
+    p.wait_for_timeout(800)
+    unsent = p.evaluate("() => window.__lastChatStart === null")
+    shown = p.locator(".lt-assistant-msg").last.inner_text()
+    p.evaluate("() => { window.__failStorageGet = false }")
+    p.locator(".lt-assistant-instructions").click()
+    p.wait_for_timeout(300)
+    kept = p.locator(".lt-assistant-editor textarea").input_value()
+    record("instructions_failed_read_cannot_overwrite", locked and unsent and "Could not read the instructions" in shown and kept == "Keep me.", json.dumps({"locked": locked, "unsent": unsent, "kept": kept}))
+    ctx.close()
 
     # ---- 4. prefers-reduced-motion honored
     page.emulate_media(reduced_motion="reduce")

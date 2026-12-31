@@ -1,9 +1,10 @@
 // Chat mode RPCs: chat.agents, chat.start, chat.poll (long poll), chat.stop.
 import { randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { ChatAgentChoice } from '../../src/protocol'
+import type { AgentModelChoice, ChatAgentChoice } from '../../src/protocol'
 import { discoverAgentTargets, type AgentAskDeps } from '../agent/ask'
-import { CHAT_AGENTS, findCli, startChatRun, type ChatAgentId, type ChatRun } from './cli'
+import { agyModelId } from './agy'
+import { CHAT_AGENTS, findCli, listAgyModels, MAX_INSTRUCTIONS_CHARS, readInstructions, startChatRun, type ChatAgentId, type ChatRun } from './cli'
 
 export const MAX_PROMPT_CHARS = 600_000
 const MAX_RUNS = 4
@@ -16,6 +17,20 @@ export interface ChatHandlerDeps extends AgentAskDeps {
   invalid(message: string): Error
   startRun?: typeof startChatRun
   find?: typeof findCli
+  agyModels?: typeof listAgyModels
+}
+
+const NAMES: Record<ChatAgentId, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }
+const AGY_CACHE_MS = 10 * 60_000
+/** `agy models` asks the network, so its answer is kept for a while. */
+const agyCache = new WeakMap<ChatHandlerDeps, { at: number; models: AgentModelChoice[] }>()
+
+async function antigravityModels(deps: ChatHandlerDeps, refresh: boolean): Promise<AgentModelChoice[]> {
+  const cached = agyCache.get(deps)
+  if (cached && !refresh && Date.now() - cached.at < AGY_CACHE_MS) return cached.models
+  const models = await (deps.agyModels ?? listAgyModels)().catch(() => [])
+  if (models.length) agyCache.set(deps, { at: Date.now(), models })
+  return models
 }
 
 export async function listChatAgents(
@@ -27,12 +42,16 @@ export async function listChatAgents(
   const { installed } = await discoverAgentTargets(orca, deps, { refresh })
   const find = deps.find ?? findCli
   return Promise.all(
-    CHAT_AGENTS.map(async (id) => ({
-      id,
-      name: id === 'claude' ? 'Claude' : 'Codex',
-      available: Boolean(await find(id)),
-      models: installed.find((a) => a.id === id)?.models ?? []
-    }))
+    CHAT_AGENTS.map(async (id) => {
+      const available = Boolean(await find(id))
+      const models =
+        id === 'antigravity'
+          ? available
+            ? await antigravityModels(deps, refresh)
+            : []
+          : (installed.find((a) => a.id === id)?.models ?? [])
+      return { id, name: NAMES[id], available, models }
+    })
   )
 }
 
@@ -55,7 +74,8 @@ export function registerChatHandlers(
 
   const handles = [
     orca.panels.handle('chat.agents', async (input) => ({
-      agents: await listChatAgents(orca, deps, input?.refresh === true)
+      agents: await listChatAgents(orca, deps, input?.refresh === true),
+      instructionsFile: Boolean(await readInstructions())
     })),
 
     orca.panels.handle('chat.start', async (input) => {
@@ -65,6 +85,8 @@ export function registerChatHandlers(
       if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_PROMPT_CHARS) {
         throw deps.invalid('The message is empty or too large.')
       }
+      const instructions = (input.instructions && deps.takeText(input.instructions)) || ''
+      if (instructions.length > MAX_INSTRUCTIONS_CHARS) throw deps.invalid('The writing instructions are too long.')
       const model = input.model ?? ''
       const effort = input.effort ?? ''
       const choice = (await listChatAgents(orca, deps)).find((a) => a.id === agent)
@@ -77,7 +99,12 @@ export function registerChatHandlers(
       }
       const runId = randomUUID()
       runs.set(runId, {
-        run: start({ agent, model, effort, prompt }),
+        run: start(
+          // Antigravity names the effort inside the model id.
+          agent === 'antigravity'
+            ? { agent, model: agyModelId(listed, effort), effort: '', prompt, instructions }
+            : { agent, model, effort, prompt, instructions }
+        ),
         sessionId: typeof input.sessionId === 'string' ? input.sessionId : '',
         seen: Date.now()
       })

@@ -411,11 +411,15 @@ test('regression: hydrateTrackedInView only fills empty field and reconcileTrack
   // reconcileTrackedInView adds missing remote records and removes remotely deleted ones
   const currentSugs = toSuggestions(view.state.field(trackedField).list, view.state.doc.toString(), 'main.tex')
   const keptOnly = [currentSugs[0]]
-  reconcileTrackedInView(view, 'main.tex', keptOnly)
+  // A mark that never reached the saved state is not "removed remotely": it stays.
+  reconcileTrackedInView(view, 'main.tex', keptOnly, new Set())
+  assert.equal(view.state.field(trackedField).list.length, 2)
+  const saved = new Set(currentSugs.map((s) => s.id))
+  reconcileTrackedInView(view, 'main.tex', keptOnly, saved)
   assert.equal(view.state.field(trackedField).list.length, 1)
   assert.equal(view.state.field(trackedField).list[0].id, currentSugs[0].id)
 
-  reconcileTrackedInView(view, 'main.tex', currentSugs)
+  reconcileTrackedInView(view, 'main.tex', currentSugs, saved)
   assert.equal(view.state.field(trackedField).list.length, 2)
 })
 
@@ -468,7 +472,7 @@ test('regression: batch resolveTracked reject skips orphaned records instead of 
       updatedAt: 1,
       track: { kind: 'delete', text: 'ghost', groupId: 'orphan-group-1', orphaned: true }
     }
-  ])
+  ], new Set())
 
   const all = view.state.field(trackedField).list
   const orphan = all.find((r) => r.id === 'orphan-1')

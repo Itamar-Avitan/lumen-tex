@@ -1,4 +1,4 @@
-import { Transaction } from '@codemirror/state'
+import { Transaction, type TransactionSpec } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { buildPaletteActions, createKeyboardController, extractIssuesFromSnapshot } from './controllers/commands'
 import { createBuildSyncController } from './controllers/build-sync'
@@ -887,11 +887,44 @@ export async function boot(): Promise<void> {
     readFile: async (rel) => (await orca.plugin.request('project.readFile', { ...getLoc(), rel }, { timeoutMs: 45_000 })).text,
     getOutline: () => lastProjectData?.outline ?? [], upload: (text) => uploadLargeText(text),
     onLayoutChange: ({ open, height }) => { if (projectKey) writeProjectSession(projectKey, { chatOpen: open, chatHeight: height }) },
-    showToast
+    showToast,
+    files: {
+      getState: (rel) => {
+        if (rel === (activeRel || primaryRel)) return activeViewNow().state
+        if (rel === primaryRel) return primaryView.state
+        return fileSession.getSecondary(rel)?.editorState ?? null
+      },
+      // Never switches: that would move focus, and what you are typing would land in the paper.
+      open: async (rel) => {
+        await fileSession.loadFile(rel)
+        if (!fileSession.getSecondary(rel)) return
+        reviewWiring.hydrateBuffer(rel, {
+          get state() { return fileSession.getSecondary(rel)!.editorState },
+          dispatch: (spec: TransactionSpec) => fileSession.updateBackground(rel, spec)
+        } as EditorView)
+        fileTabs.ensureTab(rel)
+      },
+      isEditable: (rel) => Boolean(rel) && (rel === primaryRel || editableProjectRels.has(rel)),
+      dispatch: (rel, spec) => {
+        const view = rel === (activeRel || primaryRel) ? activeViewNow() : rel === primaryRel ? primaryView : null
+        if (view) view.dispatch(spec)
+        else fileSession.updateBackground(rel, spec)
+        // A hidden primary view must not be overwritten by its older snapshot on the next tab switch.
+        if (rel === primaryRel) fileSession.setPrimaryState(primaryView.state)
+        return rel === (activeRel || primaryRel) ? view : null
+      },
+      saveSuggestions: async (rels) => {
+        await reviewWiring.persistTracked(rels.flatMap((rel) => {
+          const state = rel === (activeRel || primaryRel) ? activeViewNow().state : rel === primaryRel ? primaryView.state : fileSession.getSecondary(rel)?.editorState
+          return state ? [{ rel, state }] : []
+        }))
+      }
+    }
   })
 
   const cmdDeps = {
     toggleAssistant: () => assistant.toggle(),
+    editInstructions: () => assistant.editInstructions(),
     compileNow, syncForward: () => syncForward(), togglePdf: () => layout.setPdfPaneVisible(!layout.isPdfVisible()),
     toggleMode: () => {
       if (!isTexFile(activeRel || primaryRel)) return

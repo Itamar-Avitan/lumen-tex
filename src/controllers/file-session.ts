@@ -5,7 +5,7 @@
  * Multi-file session, draft storage, edit-generation tracking, serialized per-file saves,
  * and epoch-guarded file switching for Lumen TeX.
  */
-import type { EditorState, Transaction } from '@codemirror/state'
+import type { EditorState, TransactionSpec, Transaction } from '@codemirror/state'
 import { mergeText } from '../merge'
 
 export interface StoredDraft {
@@ -139,7 +139,11 @@ export interface FileSessionController {
   getSecondary(rel: string): SecondarySession | undefined
   listSecondaries(): ReadonlyMap<string, SecondarySession>
   noteLocalEdit(rel: string, getText: () => string, docLength?: number): void
+  /** Edits a loaded secondary file that is not on screen; it becomes unsaved, as if typed. */
+  updateBackground(rel: string, spec: TransactionSpec): void
   switchToFile(rel: string): Promise<boolean>
+  /** Loads a file's buffer without showing it or moving focus. */
+  loadFile(rel: string): Promise<void>
   saveActiveFile(opts?: { compilePrimary?: boolean; ifDirty?: boolean }): Promise<void>
   saveSecondaryFile(rel: string): Promise<boolean>
   closeSecondary(rel: string, opts?: { saveFirst?: boolean; nextActiveRel?: string }): Promise<boolean>
@@ -310,6 +314,57 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
     }
   }
 
+  /** Reads a file into a secondary buffer. Changes nothing on screen. */
+  async function loadSecondary(cleanRel: string, stale: () => boolean): Promise<SecondarySession | null> {
+    const startProjectKey = canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir)
+    if (!loc.sessionId) return null
+    const readRes = await deduplicatedReadFile(loc.sessionId, cleanRel)
+    if (
+      destroyed ||
+      stale() ||
+      canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
+    ) {
+      return null
+    }
+
+    let initialText = readRes.text
+    let dirty = false
+    const draft = await readStoredDraft(cleanRel)
+    if (
+      destroyed ||
+      stale() ||
+      canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
+    ) {
+      return null
+    }
+
+    if (draft && draft.text !== readRes.text) {
+      if (draft.baseSha256 === readRes.sha256) {
+        initialText = draft.text
+        dirty = true
+      } else if (typeof draft.baseText === 'string') {
+        initialText = mergeText(draft.baseText, readRes.text, draft.text)
+        dirty = initialText !== readRes.text
+      }
+    }
+
+    // Re-check in case another path populated secondaryFiles while awaiting
+    let sec = secondaryFiles.get(cleanRel)
+    if (!sec) {
+      const state = deps.createSecondaryState({ rel: cleanRel, text: initialText })
+      sec = {
+        rel: cleanRel,
+        editorState: state,
+        baseText: readRes.text,
+        baseSha256: readRes.sha256,
+        dirty,
+        editGen: 0
+      }
+      secondaryFiles.set(cleanRel, sec)
+    }
+    return sec
+  }
+
   async function switchToFile(rel: string): Promise<boolean> {
     if (destroyed) return false
     const epoch = ++switchEpoch
@@ -330,53 +385,8 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
       if (existingSec) {
         preparedTargetState = existingSec.editorState
       } else {
-        if (!loc.sessionId) return false
-        const readRes = await deduplicatedReadFile(loc.sessionId, cleanRel)
-        if (
-          destroyed ||
-          epoch !== switchEpoch ||
-          mutationEpoch !== startMutationEpoch ||
-          canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
-        ) {
-          return false
-        }
-
-        let initialText = readRes.text
-        let dirty = false
-        const draft = await readStoredDraft(cleanRel)
-        if (
-          destroyed ||
-          epoch !== switchEpoch ||
-          mutationEpoch !== startMutationEpoch ||
-          canonicalProjectKey(loc.hostId, loc.workspaceId, loc.projectDir) !== startProjectKey
-        ) {
-          return false
-        }
-
-        if (draft && draft.text !== readRes.text) {
-          if (draft.baseSha256 === readRes.sha256) {
-            initialText = draft.text
-            dirty = true
-          } else if (typeof draft.baseText === 'string') {
-            initialText = mergeText(draft.baseText, readRes.text, draft.text)
-            dirty = initialText !== readRes.text
-          }
-        }
-
-        // Re-check in case another path populated secondaryFiles while awaiting
-        let sec = secondaryFiles.get(cleanRel)
-        if (!sec) {
-          const state = deps.createSecondaryState({ rel: cleanRel, text: initialText })
-          sec = {
-            rel: cleanRel,
-            editorState: state,
-            baseText: readRes.text,
-            baseSha256: readRes.sha256,
-            dirty,
-            editGen: 0
-          }
-          secondaryFiles.set(cleanRel, sec)
-        }
+        const sec = await loadSecondary(cleanRel, () => epoch !== switchEpoch || mutationEpoch !== startMutationEpoch)
+        if (!sec) return false
         preparedTargetState = sec.editorState
       }
     }
@@ -772,7 +782,21 @@ export function createFileSessionController(deps: FileSessionDeps): FileSessionC
       deps.onOverlaySyncNeeded(80)
     },
 
+    updateBackground(rel, spec) {
+      const clean = normRel(rel)
+      const sec = secondaryFiles.get(clean)
+      if (destroyed || !sec || clean === activeRel) return
+      sec.editorState = sec.editorState.update(spec).state
+      this.noteLocalEdit(clean, () => sec.editorState.doc.toString(), sec.editorState.doc.length)
+    },
+
     switchToFile,
+    async loadFile(rel) {
+      const clean = normRel(rel)
+      if (destroyed || clean === loc.primaryRelPath || secondaryFiles.has(clean)) return
+      const startMutationEpoch = mutationEpoch
+      await loadSecondary(clean, () => mutationEpoch !== startMutationEpoch)
+    },
     saveActiveFile,
     saveSecondaryFile,
     closeSecondary,

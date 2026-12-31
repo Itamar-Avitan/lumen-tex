@@ -681,7 +681,8 @@ export function hydrateTrackedInView(
 export function reconcileTrackedInView(
   view: EditorView,
   file: string,
-  suggestions: readonly ReviewSuggestion[]
+  suggestions: readonly ReviewSuggestion[],
+  saved: ReadonlySet<string>
 ): void {
   const existing = view.state.field(trackedField, false)
   if (!existing) return
@@ -694,7 +695,7 @@ export function reconcileTrackedInView(
 
   const missing = remoteForFile.filter((s) => !currentIds.has(s.id))
   const toAdd = missing.length > 0 ? hydrateTracked(view.state.doc.toString(), file, missing) : []
-  const toRemove = existing.list.filter((r) => !remoteIds.has(r.id)).map((r) => r.id)
+  const toRemove = existing.list.filter((r) => !remoteIds.has(r.id) && saved.has(r.id)).map((r) => r.id)
 
   if (toAdd.length === 0 && toRemove.length === 0) return
   view.dispatch({

@@ -673,7 +673,7 @@ export interface InstalledAgentChoice {
 }
 
 export interface ChatAgentChoice {
-  id: 'claude' | 'codex'
+  id: 'claude' | 'codex' | 'antigravity'
   name: string
   /** The CLI binary was found on this machine. */
   available: boolean
@@ -1221,10 +1221,20 @@ declare module 'orca' {
     // Chat mode: headless CLIs on this machine with no tools
     'chat.agents': {
       input: { refresh?: boolean }
-      output: { agents: ChatAgentChoice[] }
+      /** `instructionsFile`: ~/.config/lumen-tex/assistant-instructions.md is in use. */
+      output: { agents: ChatAgentChoice[]; instructionsFile?: boolean }
     }
     'chat.start': {
-      input: { sessionId?: string; agent: string; model: string; effort: string; text?: string; textId?: string }
+      input: {
+        sessionId?: string
+        agent: string
+        model: string
+        effort: string
+        text?: string
+        textId?: string
+        /** The panel's writing instructions. */
+        instructions?: { text?: string; textId?: string }
+      }
       output: { runId: string }
     }
     'chat.poll': {

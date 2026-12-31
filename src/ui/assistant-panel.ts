@@ -1,7 +1,22 @@
-// Chat mode: the terminal-style Assistant panel along the bottom. Model and document text is only
-// ever set with textContent. Chat never edits a file on its own; Apply and Insert are clicks.
+// The terminal-style Assistant panel along the bottom. Model and document text is only ever set with
+// textContent. Chat never edits a file on its own; Apply and Insert are clicks. Edit mode applies a
+// reply's SEARCH/REPLACE blocks once, when that reply finishes.
 import { isolateHistory } from '@codemirror/commands'
+import type { EditorState, StateEffect, TransactionSpec } from '@codemirror/state'
 import type { EditorView } from '@codemirror/view'
+import { editSpec, fileNow, highlight } from '../chat/apply-edits'
+import { resolveTracked } from '../editor/track-changes'
+import {
+  EDIT_INSTRUCTIONS,
+  parseEdits,
+  planEdits,
+  planRevert,
+  undoRecords,
+  type Change,
+  type EditReason,
+  type EditRefusal,
+  type Undo
+} from '../chat/edits'
 import {
   buildPrompt,
   locateTarget,
@@ -24,6 +39,11 @@ import { formatShortcut, isMacPlatform } from '../shortcuts'
 const MIN_HEIGHT = 140
 const DEFAULT_HEIGHT = 280
 const STORE_PREFIX = 'lumen-tex:chat:'
+/** One per user, for every project. */
+const INSTRUCTIONS_KEY = 'lumen-tex:writing-instructions'
+/** The worker's cap too. shortcut: fits one storage value even as 3-byte text; chunk it if the cap grows. */
+const MAX_INSTRUCTIONS_CHARS = 20_000
+const INSTRUCTIONS_FILE = '~/.config/lumen-tex/assistant-instructions.md'
 /** Saved history stays under Orca's 64 KiB request cap. */
 const MAX_STORED_BYTES = 48 * 1024
 
@@ -39,6 +59,28 @@ export interface AssistantDeps {
   upload(text: string): Promise<{ text?: string; textId?: string }>
   onLayoutChange(state: { open: boolean; height: number }): void
   showToast(message: string, variant?: 'info' | 'success' | 'error'): void
+  files: EditHost
+}
+
+/** The editor's buffers, as Edit mode needs them. */
+export interface EditHost {
+  /** The open buffer, or null when the file is not loaded. */
+  getState(rel: string): EditorState | null
+  /** Loads a project file into a buffer without leaving the current tab. */
+  open(rel: string): Promise<void>
+  isEditable(rel: string): boolean
+  /** Applies to the buffer through the normal save path; returns the view when the file is on screen. */
+  dispatch(rel: string, spec: TransactionSpec): EditorView | null
+  saveSuggestions(rels: readonly string[]): Promise<void>
+}
+
+type EditStyle = 'direct' | 'suggest'
+
+interface EditOutcome {
+  style: EditStyle
+  status?: 'applied' | 'suggested' | 'reverted' | 'refused' | 'none' | 'unsaved'
+  files?: string[]
+  refusal?: EditRefusal
 }
 
 interface Targets {
@@ -54,6 +96,9 @@ interface Message {
   targets?: Targets
   error?: { code: string; message: string; name: string; agent: string }
   tokens?: { input: number; output: number }
+  /** Set on replies to Edit mode. */
+  edit?: EditOutcome
+  undo?: Array<{ file: string; records: Undo[] }>
 }
 
 interface Choice {
@@ -67,7 +112,7 @@ type ChipKind = ContextBlock['kind']
 interface Chip {
   kind: ChipKind
   label: string
-  build(): Promise<ContextBlock | null>
+  build(): Promise<ContextBlock | ContextBlock[] | null>
   target?: ReplaceTarget
 }
 
@@ -78,8 +123,23 @@ export interface AssistantPanel {
   setProject(projectKey: string, layout: { open?: boolean; height?: number }): Promise<void>
   refreshContext(): void
   refreshLocale(): void
+  editInstructions(): void
   destroy(): void
 }
+
+const REASON_KEYS: Record<EditReason, UiKey> = {
+  malformed: 'chatWhyMalformed',
+  notSent: 'chatWhyNotSent',
+  readOnly: 'chatWhyReadOnly',
+  missing: 'chatWhyMissing',
+  ambiguous: 'chatWhyAmbiguous',
+  changed: 'chatWhyChanged',
+  overlap: 'chatWhyOverlap',
+  pending: 'chatWhyPending'
+}
+
+const clip = (text: string) => (text.length > 600 ? `${text.slice(0, 600)}…` : text)
+const undoKeys = () => (isMacPlatform() ? '⌘Z' : 'Ctrl+Z')
 
 const ERROR_KEYS: Record<string, UiKey> = {
   missing: 'chatErrMissing',
@@ -111,6 +171,8 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   let projectKey = ''
   let messages: Message[] = []
   let choice: Choice = { agent: 'claude', model: '', effort: '' }
+  /** The last model and effort of each provider, so switching back keeps them. */
+  let prefs: Record<string, { model: string; effort: string }> = {}
   let agents: ChatAgentChoice[] | null = null
   let agentsLoading: Promise<void> | null = null
   let busy = false
@@ -123,6 +185,9 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   const dismissed = new Set<ChipKind>()
   let refreshTimer: number | null = null
   let chipsAt = ''
+  let editing = false
+  let editStyle: EditStyle = 'suggest'
+  let reverting = false
 
   const root = el('section', 'lt-assistant')
   const resizer = el('div', 'lt-assistant-resize')
@@ -131,6 +196,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   resizer.setAttribute('aria-orientation', 'horizontal')
   const header = el('div', 'lt-assistant-header')
   const title = el('span', 'lt-assistant-title')
+  const providerSelect = el('select', 'lt-select lt-assistant-provider')
   const modelSelect = el('select', 'lt-select lt-assistant-model')
   const effortSelect = el('select', 'lt-select lt-assistant-effort')
   const clearBtn = button('lt-btn lt-btn-sm', '', () => {
@@ -141,7 +207,37 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     renderLog()
   })
   const collapseBtn = button('lt-btn lt-btn-sm lt-assistant-collapse', '▾', () => setOpen(false))
-  header.append(title, modelSelect, effortSelect, el('span', 'lt-assistant-spacer'), clearBtn, collapseBtn)
+  const toggle = (options: ReadonlyArray<readonly [string, UiKey]>, pick: (value: string) => void) => {
+    const group = el('span', 'lt-assistant-toggle')
+    group.setAttribute('role', 'group')
+    const items = options.map(([value, key]) => ({ value, key, node: button('lt-btn lt-btn-sm', '', () => pick(value)) }))
+    group.append(...items.map((i) => i.node))
+    return {
+      group,
+      render(current: string, label: UiKey) {
+        group.setAttribute('aria-label', uiText(label))
+        for (const i of items) {
+          i.node.textContent = uiText(i.key)
+          i.node.setAttribute('aria-pressed', String(i.value === current))
+        }
+      }
+    }
+  }
+  const modeToggle = toggle([['chat', 'chatModeChat'], ['edit', 'chatModeEdit']], (v) => {
+    editing = v === 'edit'
+    renderModes()
+    renderChips()
+    input.focus()
+  })
+  const styleToggle = toggle([['direct', 'chatWriteDirect'], ['suggest', 'chatSuggestFirst']], (v) => {
+    editStyle = v as EditStyle
+    renderModes()
+    persist()
+  })
+  const instructionsBtn = button('lt-btn lt-btn-sm lt-assistant-instructions', '', () =>
+    editor.hidden ? openInstructions() : closeInstructions()
+  )
+  header.append(title, modeToggle.group, providerSelect, modelSelect, effortSelect, instructionsBtn, el('span', 'lt-assistant-spacer'), clearBtn, collapseBtn)
   const log = el('div', 'lt-assistant-log')
   log.setAttribute('role', 'log')
   log.tabIndex = 0
@@ -158,9 +254,35 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     setOpen(true)
     input.focus()
   })
-  inputRow.append(prompt, input, sendBtn, expandBtn)
-  root.append(resizer, header, log, chipsRow, menu, inputRow)
+  inputRow.append(prompt, input, styleToggle.group, sendBtn, expandBtn)
+  const editor = el('div', 'lt-assistant-editor')
+  editor.hidden = true
+  const editorLabel = el('label')
+  editorLabel.htmlFor = 'lt-assistant-instructions-text'
+  const editorHelp = el('div', 'lt-assistant-note')
+  const editorText = el('textarea')
+  editorText.id = 'lt-assistant-instructions-text'
+  editorText.maxLength = MAX_INSTRUCTIONS_CHARS
+  const editorFile = el('div', 'lt-assistant-note lt-assistant-instructions-file')
+  editorFile.hidden = true
+  const editorSave = button('lt-btn lt-btn-sm lt-assistant-save', '', () => void saveInstructions(editorText.value))
+  const editorClear = button('lt-btn lt-btn-sm', '', () => {
+    editorText.value = ''
+    void saveInstructions('')
+  })
+  const editorActions = el('div', 'lt-assistant-actions')
+  editorActions.append(editorSave, editorClear)
+  editor.append(editorLabel, editorHelp, editorText, editorFile, editorActions)
+  root.append(resizer, header, editor, log, chipsRow, menu, inputRow)
   sendBtn.disabled = true
+
+  function renderModes(): void {
+    modeToggle.render(editing ? 'edit' : 'chat', 'chatMode')
+    styleToggle.render(editStyle, 'chatWriteStyle')
+    styleToggle.group.hidden = !editing
+    input.placeholder = uiText(editing ? 'chatEditPlaceholder' : 'chatPlaceholder')
+    input.setAttribute('aria-label', input.placeholder)
+  }
 
   // ---------------------------------------------------------------- layout
 
@@ -185,6 +307,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     applyLayout()
     if (open) {
       void loadAgents()
+      void readBox().catch(() => undefined)
       renderChips()
       log.scrollTop = log.scrollHeight
     } else {
@@ -220,6 +343,78 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   })
   window.addEventListener('resize', applyLayout)
 
+  // ---------------------------------------------------------------- writing instructions
+
+  let boxActive = false
+  let fileActive = false
+
+  function renderInstructions(): void {
+    const on = boxActive || fileActive
+    instructionsBtn.textContent = `${uiText('chatInstructionsButton')}${on ? ' ●' : ''}`
+    instructionsBtn.title = on ? uiText('chatInstructions') : ''
+    instructionsBtn.setAttribute('aria-expanded', String(!editor.hidden))
+    editorFile.hidden = !fileActive
+  }
+
+  async function readBox(): Promise<string> {
+    // Throws on a failed read: empty would be sent as "none", and saved over the stored text.
+    const stored: unknown = await orca.storage?.get(INSTRUCTIONS_KEY).catch((err) => {
+      throw new Error(uiText('chatInstructionsReadFailed', { message: err instanceof Error ? err.message : String(err) }))
+    })
+    const text = typeof stored === 'string' ? stored.slice(0, MAX_INSTRUCTIONS_CHARS) : ''
+    boxActive = Boolean(text.trim())
+    renderInstructions()
+    return text
+  }
+
+  async function checkFile(): Promise<void> {
+    const res = await orca.plugin.request('chat.agents', {}, { timeoutMs: 45_000 }).catch(() => null)
+    if (res) fileActive = Boolean(res.instructionsFile)
+    renderInstructions()
+  }
+
+  /** Nothing can be typed, saved or cleared until the stored text has been read. */
+  function lockEditor(locked: boolean): void {
+    editorText.disabled = editorSave.disabled = editorClear.disabled = locked
+  }
+
+  function openInstructions(): void {
+    if (!open) setOpen(true)
+    editor.hidden = false
+    log.hidden = true
+    void checkFile()
+    lockEditor(true)
+    editorText.value = ''
+    void readBox().then(
+      (text) => {
+        lockEditor(false)
+        editorText.value = text
+        editorText.focus()
+      },
+      (err: Error) => deps.showToast(err.message, 'error')
+    )
+  }
+
+  function closeInstructions(): void {
+    editor.hidden = true
+    log.hidden = false
+    renderInstructions()
+    input.focus()
+  }
+
+  async function saveInstructions(text: string): Promise<void> {
+    try {
+      if (!orca.storage) throw new Error('storage unavailable')
+      await orca.storage.set(INSTRUCTIONS_KEY, text)
+    } catch (err) {
+      deps.showToast(uiText('chatInstructionsFailed', { message: err instanceof Error ? err.message : String(err) }), 'error')
+      return
+    }
+    boxActive = Boolean(text.trim())
+    deps.showToast(uiText('chatInstructionsSaved'), 'success')
+    closeInstructions()
+  }
+
   // ---------------------------------------------------------------- agents & models
 
   const agentOf = (id: string) => agents?.find((a) => a.id === id)
@@ -231,6 +426,8 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       .request('chat.agents', {}, { timeoutMs: 45_000 })
       .then((res) => {
         agents = res.agents
+        fileActive = Boolean(res.instructionsFile)
+        renderInstructions()
         settleChoice()
         renderPickers()
       })
@@ -241,51 +438,68 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     return agentsLoading
   }
 
+  /** The provider's remembered model and effort when still listed, else its default. */
+  function choiceFor(agent: ChatAgentChoice, model: string, effort: string): Choice {
+    const found = agent.models.find((m) => m.id === model) ?? agent.models.find((m) => m.isDefault) ?? agent.models[0]
+    const kept = found?.efforts.some((e) => e.value === effort) ? effort : ''
+    return { agent: agent.id, model: found?.id ?? '', effort: kept }
+  }
+
   /** Keeps the saved choice when it is still listed, else the first installed agent's default model. */
   function settleChoice(): void {
     if (!agents) return
     let agent = agentOf(choice.agent)
     if (!agent?.available) agent = agents.find((a) => a.available) ?? agent ?? agents[0]
     if (!agent) return
-    const model = agent.models.find((m) => m.id === choice.model) ?? agent.models.find((m) => m.isDefault) ?? agent.models[0]
-    const effort = model?.efforts.some((e) => e.value === choice.effort) && agent.id === choice.agent ? choice.effort : ''
-    choice = { agent: agent.id, model: model?.id ?? '', effort }
+    const last = agent.id === choice.agent ? choice : prefs[agent.id]
+    choice = choiceFor(agent, last?.model ?? '', last?.effort ?? '')
+  }
+
+  function fill(select: HTMLSelectElement, options: ReadonlyArray<{ value: string; label: string; disabled?: boolean }>, value: string): void {
+    select.replaceChildren(
+      ...options.map((o) => {
+        const option = el('option', '', o.label)
+        option.value = o.value
+        option.disabled = Boolean(o.disabled)
+        return option
+      })
+    )
+    select.value = value
   }
 
   function renderPickers(): void {
-    modelSelect.replaceChildren()
-    for (const agent of agents ?? []) {
-      const group = el('optgroup')
-      group.label = agent.available ? agent.name : uiText('chatNotInstalled', { name: agent.name })
-      for (const m of agent.models.length ? agent.models : [{ id: '', label: uiText('chatDefault') }]) {
-        const option = el('option', '', `${agent.name} · ${m.label}`)
-        option.value = `${agent.id}|${m.id}`
-        option.disabled = !agent.available
-        group.append(option)
-      }
-      modelSelect.append(group)
-    }
-    modelSelect.value = `${choice.agent}|${choice.model}`
-    effortSelect.replaceChildren()
+    const providers = (agents ?? []).map((a) => ({
+      value: a.id,
+      label: a.available ? a.name : uiText('chatNotInstalled', { name: a.name }),
+      disabled: !a.available
+    }))
+    fill(providerSelect, providers, choice.agent)
+    const models = agentOf(choice.agent)?.models ?? []
+    const listed = models.length ? models.map((m) => ({ value: m.id, label: m.label })) : [{ value: '', label: uiText('chatDefault') }]
+    fill(modelSelect, listed, choice.model)
     const efforts = [{ value: '', label: uiText('chatDefault') }, ...(modelOf()?.efforts ?? [])]
-    for (const e of efforts) {
-      const option = el('option', '', `${uiText('chatEffort')}: ${e.label}`)
-      option.value = e.value
-      effortSelect.append(option)
-    }
-    effortSelect.value = choice.effort
+    fill(effortSelect, efforts.map((e) => ({ value: e.value, label: `${uiText('chatEffort')}: ${e.label}` })), choice.effort)
   }
 
-  modelSelect.addEventListener('change', () => {
-    const at = modelSelect.value.indexOf('|')
-    choice = { agent: modelSelect.value.slice(0, at), model: modelSelect.value.slice(at + 1), effort: '' }
+  function choose(next: Choice): void {
+    choice = next
+    prefs[next.agent] = { model: next.model, effort: next.effort }
     renderPickers()
     persist()
+  }
+
+  providerSelect.addEventListener('change', () => {
+    const agent = agentOf(providerSelect.value)
+    if (!agent) return
+    prefs[choice.agent] = { model: choice.model, effort: choice.effort }
+    const last = prefs[agent.id]
+    choose(choiceFor(agent, last?.model ?? '', last?.effort ?? ''))
   })
-  effortSelect.addEventListener('change', () => {
-    choice = { ...choice, effort: effortSelect.value }
-    persist()
+  modelSelect.addEventListener('change', () => {
+    const agent = agentOf(choice.agent)
+    if (agent) choose(choiceFor(agent, modelSelect.value, choice.effort))
   })
+  effortSelect.addEventListener('change', () => choose({ ...choice, effort: effortSelect.value }))
 
   // ---------------------------------------------------------------- context chips
 
@@ -341,14 +555,24 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       out.push({
         kind: 'bib',
         label: bibs.map((b) => b.slice(b.lastIndexOf('/') + 1)).join(', '),
-        build: async () => ({
-          kind: 'bib',
-          file: bibs.join(' '),
-          text: (await Promise.all(bibs.map((b) => deps.readFile(b)))).join('\n')
-        })
+        // Edit mode sends each file under its own name, from the open buffer, so it can be edited.
+        build: editing
+          ? () =>
+              Promise.all(
+                bibs.map(async (b) => ({
+                  kind: 'file' as const,
+                  file: b,
+                  text: deps.files.getState(b)?.doc.toString() ?? (await deps.readFile(b))
+                }))
+              )
+          : async () => ({
+              kind: 'bib',
+              file: bibs.join(' '),
+              text: (await Promise.all(bibs.map((b) => deps.readFile(b)))).join('\n')
+            })
       })
     }
-    if (added.has('file')) {
+    if (added.has('file') || (editing && rel)) {
       out.push({
         kind: 'file',
         label: uiText('chatFile', { file: rel }),
@@ -452,6 +676,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     e.preventDefault()
     e.stopPropagation()
     if (!menu.hidden) menu.hidden = true
+    else if (!editor.hidden) closeInstructions()
     else {
       setOpen(false)
       deps.getView().focus()
@@ -505,6 +730,148 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     view.focus()
   }
 
+  // ---------------------------------------------------------------- edit mode
+
+  async function load(files: Iterable<string>): Promise<void> {
+    for (const file of files) {
+      if (!deps.files.getState(file) && deps.files.isEditable(file)) await deps.files.open(file).catch(() => undefined)
+    }
+  }
+
+  /** Returns the ids of the suggestion marks it made. */
+  function write(file: string, changes: readonly Change[], author?: string): string[] {
+    const spec = editSpec(deps.files.getState(file)!, changes, author)
+    const ids = ((spec.effects ?? []) as ReadonlyArray<StateEffect<{ id: string }>>).map((e) => e.value.id)
+    const view = deps.files.dispatch(file, spec)
+    if (!view) return ids
+    let shift = 0
+    const ranges = changes.map((c) => {
+      const from = c.from + shift
+      shift += c.insert.length - (c.to - c.from)
+      return { from, to: from + c.insert.length }
+    })
+    highlight(view, ranges)
+    return ids
+  }
+
+  /** Rejects the reply's own marks, which puts the text back as it was. */
+  function takeBack(file: string, ids: readonly string[]): void {
+    resolveTracked({
+      get state() { return deps.files.getState(file)! },
+      dispatch: (spec: TransactionSpec) => void deps.files.dispatch(file, spec)
+    } as unknown as EditorView, ids, 'reject')
+  }
+
+  /** All of a reply's blocks or none. Called once, from send(), for a reply that finished. */
+  async function applyEdits(reply: Message, sent: ReadonlyMap<string, string>, author: string, alive: () => boolean): Promise<void> {
+    const outcome = reply.edit!
+    const segments = parseEdits(reply.text)
+    const named = segments.flatMap((s) => (s.type === 'edit' && sent.has(s.file) ? [s.file] : []))
+    await load(new Set(named))
+    if (!alive()) return
+    // From here to the last dispatch nothing awaits, so the buffers cannot change under the plan.
+    const plan = planEdits(segments, sent, (file) => {
+      const state = deps.files.getState(file)
+      return state ? fileNow(state, deps.files.isEditable(file)) : null
+    })
+    if (!plan.ok) {
+      outcome.status = 'refused'
+      outcome.refusal = plan.refusal
+      return
+    }
+    if (!plan.files.size) {
+      outcome.status = 'none'
+      return
+    }
+    outcome.files = [...plan.files.keys()]
+    const suggest = outcome.style === 'suggest'
+    if (!suggest) reply.undo = []
+    const marks: Array<[string, string[]]> = []
+    for (const [file, changes] of plan.files) {
+      reply.undo?.push({ file, records: undoRecords(deps.files.getState(file)!.doc.toString(), changes) })
+      marks.push([file, write(file, changes, suggest ? author : undefined)])
+    }
+    outcome.status = suggest ? 'suggested' : 'applied'
+    if (!suggest) return
+    try {
+      await deps.files.saveSuggestions(outcome.files)
+    } catch (err) {
+      // Unsaved marks do not survive a restart, and the text would then pass as accepted.
+      for (const [file, ids] of marks) takeBack(file, ids)
+      outcome.status = 'unsaved'
+      deps.showToast(uiText('chatEditsSaveFailed', { message: err instanceof Error ? err.message : String(err) }), 'error')
+    }
+  }
+
+  async function revert(message: Message): Promise<void> {
+    if (reverting || busy || !message.undo) return
+    reverting = true
+    const mine = generation
+    try {
+      await load(message.undo.map((u) => u.file))
+      if (mine !== generation || destroyed || !message.undo) return
+      const planned: Array<{ file: string; changes: Change[] }> = []
+      for (const { file, records } of message.undo) {
+        const state = deps.files.getState(file)
+        const now = state && fileNow(state, deps.files.isEditable(file))
+        const changes = now && !now.readOnly ? planRevert(now.text, records) : null
+        // A suggestion made on the same text since then counts as a change.
+        if (!changes || changes.some((c) => now!.pending.some((p) => p.from <= c.to && p.to >= c.from))) {
+          deps.showToast(uiText('chatRevertRefused', { file }), 'error')
+          return
+        }
+        planned.push({ file, changes })
+      }
+      for (const { file, changes } of planned) write(file, changes)
+      message.undo = undefined
+      message.edit!.status = 'reverted'
+      persist()
+      renderLog()
+    } finally {
+      reverting = false
+    }
+  }
+
+  function renderEdits(node: HTMLElement, message: Message, streaming: boolean): void {
+    let edits = 0
+    for (const segment of parseEdits(message.text)) {
+      if (segment.type === 'text') {
+        node.append(el('div', 'lt-assistant-text', segment.text))
+        continue
+      }
+      edits += 1
+      const card = el('div', 'lt-assistant-card lt-assistant-edit')
+      card.append(el('div', 'lt-assistant-file', segment.file || '?'))
+      if (!segment.closed && streaming) card.append(el('div', 'lt-assistant-note', uiText('chatEditPending')))
+      else {
+        for (const [tag, text] of [['del', segment.search], ['ins', segment.replace]] as const) {
+          const pre = el('pre')
+          pre.tabIndex = 0
+          pre.append(el(tag, '', clip(text)))
+          card.append(pre)
+        }
+      }
+      node.append(card)
+    }
+    // A reply that failed before writing any block only needs its error.
+    if (streaming || (!edits && message.error)) return
+    const { status, refusal, files = [] } = message.edit!
+    const list = files.join(', ')
+    let line = ''
+    if (status === 'applied') line = uiText('chatEditsApplied', { files: list, keys: undoKeys() })
+    else if (status === 'suggested') line = uiText('chatEditsSuggested', { files: list })
+    else if (status === 'reverted') line = uiText('chatEditsReverted')
+    else if (status === 'refused' && refusal) {
+      line = uiText('chatEditsRefused', { block: refusal.block, file: refusal.file || '?', why: uiText(REASON_KEYS[refusal.reason]) })
+    } else if (status === 'none' || !edits) line = uiText('chatEditsNone')
+    else line = uiText('chatEditsNotApplied')
+    const note = el('div', status === 'refused' ? 'lt-assistant-error lt-assistant-outcome' : 'lt-assistant-note lt-assistant-outcome', line)
+    node.append(note)
+    if (status === 'applied' && message.undo) {
+      node.append(button('lt-btn lt-btn-sm lt-assistant-revert', uiText('chatRevert'), () => void revert(message)))
+    }
+  }
+
   function renderMessage(message: Message, streaming: boolean): HTMLElement {
     const node = el('div', `lt-assistant-msg lt-assistant-${message.role}`)
     node.append(el('div', 'lt-assistant-who', message.role === 'user' ? uiText('chatYou') : message.label ?? uiText('chatTitle')))
@@ -513,7 +880,8 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       node.append(el('div', 'lt-assistant-text', message.text))
       return node
     }
-    for (const segment of parseReply(message.text)) {
+    if (message.edit) renderEdits(node, message, streaming)
+    for (const segment of message.edit ? [] : parseReply(message.text)) {
       if (segment.type === 'text') {
         node.append(el('div', 'lt-assistant-text', segment.text))
         continue
@@ -542,7 +910,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     if (streaming && !message.text) node.append(el('div', 'lt-assistant-note', uiText('chatThinking')))
     if (message.error) {
       const { code, name, agent } = message.error
-      const command = agent === 'codex' ? 'codex login' : 'claude auth login'
+      const command = agent === 'codex' ? 'codex login' : agent === 'antigravity' ? 'agy login' : 'claude auth login'
       const note = el('div', 'lt-assistant-error', uiText(ERROR_KEYS[code] ?? 'chatErrFailed', { name, command }))
       if (code === 'failed' && message.error.message) note.append(el('div', 'lt-assistant-detail', message.error.message))
       node.append(note)
@@ -573,7 +941,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     sendBtn.textContent = uiText(next ? 'chatStop' : 'chatSend')
     sendBtn.classList.toggle('is-busy', next)
     log.setAttribute('aria-busy', String(next))
-    modelSelect.disabled = effortSelect.disabled = next
+    providerSelect.disabled = modelSelect.disabled = effortSelect.disabled = next
     sendBtn.disabled = !ready && !next
   }
 
@@ -604,10 +972,12 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     try {
       // Taken before any await, so the chips and the Apply targets are what was on screen.
       const picked = chips()
+      // Cleared now, so what is typed while the context loads is not wiped.
+      input.value = ''
+      input.rows = 1
+      const edit: EditOutcome | undefined = editing ? { style: editStyle } : undefined
       await loadAgents()
-      const blocks = (await Promise.all(picked.map((c) => c.build().catch(() => null)))).filter(
-        (b): b is ContextBlock => b !== null
-      )
+      const blocks = (await Promise.all(picked.map((c) => c.build().catch(() => null)))).flatMap((b) => b ?? [])
       if (mine !== generation || destroyed) return
       const targets: Targets = {}
       for (const c of picked) {
@@ -615,13 +985,15 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
         if (!c.target || c.target.text.length > MAX_BLOCK_CHARS) continue
         if (c.kind === 'selection' || c.kind === 'section') targets[c.kind] = c.target
       }
-      const full = buildPrompt(text, blocks, messages)
+      // Only a file the model saw whole may be edited.
+      const sent = new Map(
+        blocks.flatMap((b) => (b.kind === 'file' && b.file && b.text.length <= MAX_BLOCK_CHARS ? [[b.file, b.text] as const] : []))
+      )
+      const full = buildPrompt(edit ? `${EDIT_INSTRUCTIONS}\n\n${text}` : text, blocks, messages)
       const agent = agentOf(choice.agent)
       const name = agent?.name ?? choice.agent
-      reply = { role: 'assistant', text: '', label: modelOf()?.label ?? name, targets }
+      reply = { role: 'assistant', text: '', label: modelOf()?.label ?? name, targets, edit }
       messages.push({ role: 'user', text, chips: picked.map((c) => c.label) }, reply)
-      input.value = ''
-      input.rows = 1
       added.clear()
       dismissed.clear()
       renderChips()
@@ -631,9 +1003,11 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
         reply!.error = { code, message, name, agent: choice.agent }
       }
       const payload = await deps.upload(full)
+      const box = await readBox()
+      const instructions = box.trim() ? await deps.upload(box) : undefined
       const started = await orca.plugin.request(
         'chat.start',
-        { sessionId: deps.getSessionId(), ...choice, ...payload },
+        { sessionId: deps.getSessionId(), ...choice, ...payload, instructions },
         { timeoutMs: 45_000 }
       )
       runId = started.runId
@@ -649,11 +1023,16 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
         renderLast()
         if (res.done) break
       }
+      const alive = () => mine === generation && !destroyed && !cancelled
+      if (edit && !reply.error && alive()) await applyEdits(reply, sent, name, alive)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       if (runId) void orca.plugin.request('chat.stop', { runId }).catch(() => undefined)
       if (reply) reply.error = { code: 'failed', message, name: agentOf(choice.agent)?.name ?? choice.agent, agent: choice.agent }
-      else deps.showToast(message, 'error')
+      else {
+        input.value = input.value ? `${text}\n${input.value}` : text
+        deps.showToast(message, 'error')
+      }
     } finally {
       runId = ''
       setBusy(false)
@@ -671,21 +1050,22 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     const kept = messages.slice(-60)
     const last = kept[kept.length - 1]
     // A reply still running may never finish (tab switch), so it is saved as stopped: it cannot be applied.
-    if (busy && last?.role === 'assistant') {
+    if (busy && last?.role === 'assistant' && !last.edit?.status) {
       const name = agentOf(choice.agent)?.name ?? choice.agent
       kept[kept.length - 1] = { ...last, error: { code: 'stopped', message: '', name, agent: choice.agent } }
     }
-    let json = JSON.stringify({ choice, messages: kept })
+    const encode = () => JSON.stringify({ choice, prefs, editStyle, messages: kept })
+    let json = encode()
     const tooBig = () => new TextEncoder().encode(json).byteLength > MAX_STORED_BYTES
-    // Over budget: older replies lose their Apply targets first, then the oldest messages go.
-    for (let i = 0; i < kept.length - 1 && tooBig(); i += 1) {
-      if (!kept[i].targets) continue
-      kept[i] = { ...kept[i], targets: undefined }
-      json = JSON.stringify({ choice, messages: kept })
+    // Over budget: older replies lose Apply and Revert first, then the oldest messages go.
+    for (let i = 0; i < kept.length && tooBig(); i += 1) {
+      if (!kept[i].targets && !kept[i].undo) continue
+      kept[i] = { ...kept[i], targets: undefined, undo: undefined }
+      json = encode()
     }
     while (kept.length && tooBig()) {
       kept.shift()
-      json = JSON.stringify({ choice, messages: kept })
+      json = encode()
     }
     try {
       localStorage.setItem(STORE_PREFIX + projectKey, json)
@@ -705,13 +1085,17 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       }
     }
     if (key !== projectKey) return
-    const record = stored as { choice?: Choice; messages?: Message[] } | null
+    const record = stored as { choice?: Choice; prefs?: typeof prefs; editStyle?: EditStyle; messages?: Message[] } | null
     const saved = Array.isArray(record?.messages)
       ? record.messages.filter((m) => (m?.role === 'user' || m?.role === 'assistant') && typeof m.text === 'string')
       : []
     // `messages` holds only what was said while there was no project yet.
     messages = [...saved, ...messages]
     if (record?.choice && typeof record.choice.agent === 'string') choice = { ...record.choice }
+    // v1.4.0 saved only the current choice; it becomes that provider's remembered one.
+    prefs = record?.prefs ?? (record?.choice ? { [choice.agent]: { model: choice.model, effort: choice.effort } } : {})
+    editStyle = record?.editStyle === 'direct' ? 'direct' : 'suggest'
+    renderModes()
     settleChoice()
     renderPickers()
     renderLog()
@@ -723,7 +1107,15 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     const keys = formatShortcut('toggle-assistant')
     root.setAttribute('aria-label', uiText('chatTitle'))
     title.textContent = uiText('chatTitle')
+    editorLabel.textContent = uiText('chatInstructionsLabel')
+    editorHelp.textContent = uiText('chatInstructionsHelp')
+    editorText.placeholder = uiText('chatInstructionsExample')
+    editorFile.textContent = uiText('chatInstructionsFile', { path: INSTRUCTIONS_FILE })
+    editorSave.textContent = uiText('chatInstructionsSave')
+    editorClear.textContent = uiText('chatInstructionsClear')
+    renderInstructions()
     resizer.setAttribute('aria-label', uiText('chatResize'))
+    providerSelect.setAttribute('aria-label', uiText('chatProvider'))
     modelSelect.setAttribute('aria-label', uiText('chatModel'))
     effortSelect.setAttribute('aria-label', uiText('chatEffort'))
     clearBtn.textContent = uiText('chatClear')
@@ -731,8 +1123,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     collapseBtn.setAttribute('aria-label', collapseBtn.title)
     expandBtn.title = uiText('chatExpand', { keys })
     expandBtn.setAttribute('aria-label', expandBtn.title)
-    input.placeholder = uiText('chatPlaceholder')
-    input.setAttribute('aria-label', uiText('chatPlaceholder'))
+    renderModes()
     sendBtn.textContent = uiText(busy ? 'chatStop' : 'chatSend')
     renderPickers()
     renderChips()
@@ -772,6 +1163,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     },
     refreshContext,
     refreshLocale,
+    editInstructions: openInstructions,
     destroy() {
       stop()
       if (busy) persist()

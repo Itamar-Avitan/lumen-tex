@@ -2,6 +2,15 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.4.1] - 2026-12-31
+
+### Added
+- **Assistant panel, Edit mode (`src/chat/edits.ts`, `src/chat/apply-edits.ts`, `src/ui/assistant-panel.ts`)**: A **Chat / Edit** switch in the panel header. In Edit mode the current file is attached, and the reply's SEARCH/REPLACE edits are applied by Lumen, either as **Suggest first** (tracked suggestions under the agent's name in the Review rail) or **Write directly** (highlighted, one `⌘Z` per file, and **Revert** for the whole reply). A reply is applied all or nothing; only files sent whole can be edited. Edits can target `.tex` and `.bib` files.
+- **Antigravity (`agy`)** joins Claude Code and Codex, running with a throwaway home, an empty tool list and a hook that denies every tool call (`worker/chat/agy.ts`). Only checked agy versions (1.6.7) run, with auto-update off.
+- **Separate Provider, Model and Effort pickers**, with the last model and effort remembered per provider and project.
+- **Your own writing instructions**: an **Instructions** button in the panel (also in the Command Palette), sent with every request in all projects; `~/.config/lumen-tex/assistant-instructions.md` is used too when present.
+- All 11 locales translated. No new plugin permissions.
+
 ## [1.4.0] - 2026-12-31
 
 ### Added
