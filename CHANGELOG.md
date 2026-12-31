@@ -2,6 +2,12 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.4.0] - 2026-12-31
+
+### Added
+- **Assistant panel, Chat mode (`src/ui/assistant-panel.ts`, `src/chat/prompt.ts`, `worker/chat/`)**: A terminal-style panel along the bottom of the editor (`⌥⇧L` / `Alt+Shift+L`, drag to resize, collapses to one input line, lies over the editor on short windows). Chat with your installed **Claude Code** or **Codex** using your existing sign-in, with a model and effort picker remembered per project, streaming replies and **Stop**. Removable context chips (Selection, Section, Errors, `.bib`) plus `@section`, `@file`, `@errors`, `@cite`, `@outline`. Suggested rewrites arrive as cards with **Copy**, **Insert at cursor** and **Apply** (one `⌘Z` undoes it; Apply refuses if the text changed). Chat never changes a file on its own. Multi-turn history is saved per project; all 11 locales translated.
+- Both CLIs run with **no tools** and without your hooks, plugins, skills, `CLAUDE.md` / `AGENTS.md` or MCP servers, from an empty temporary folder. No new plugin permissions. Codex sends each message whole rather than token by token. Replies count against your Claude or ChatGPT plan.
+
 ## [1.3.2] - 2026-12-31
 
 ### Added

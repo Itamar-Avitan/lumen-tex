@@ -672,6 +672,14 @@ export interface InstalledAgentChoice {
   models: AgentModelChoice[]
 }
 
+export interface ChatAgentChoice {
+  id: 'claude' | 'codex'
+  name: string
+  /** The CLI binary was found on this machine. */
+  available: boolean
+  models: AgentModelChoice[]
+}
+
 export interface RunningAgentChoice {
   targetKind: 'terminal' | 'chat'
   terminalId?: string
@@ -1209,6 +1217,29 @@ declare module 'orca' {
     'agent.focusTerminal': {
       input: { terminalId: string }
       output: { focused: boolean }
+    }
+    // Chat mode: headless CLIs on this machine with no tools
+    'chat.agents': {
+      input: { refresh?: boolean }
+      output: { agents: ChatAgentChoice[] }
+    }
+    'chat.start': {
+      input: { sessionId?: string; agent: string; model: string; effort: string; text?: string; textId?: string }
+      output: { runId: string }
+    }
+    'chat.poll': {
+      input: { runId: string; from: number }
+      output: {
+        text: string
+        next: number
+        done: boolean
+        error?: { code: 'missing' | 'signed_out' | 'timeout' | 'too_large' | 'unsafe' | 'stopped' | 'failed'; message: string }
+        tokens?: { input: number; output: number }
+      }
+    }
+    'chat.stop': {
+      input: { runId: string }
+      output: { ok: true }
     }
     'statusBar.sync': {
       input: {

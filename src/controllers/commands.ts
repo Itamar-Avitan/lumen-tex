@@ -18,6 +18,7 @@ export interface CommandsDeps {
   exitFocusMode?: () => void
   toggleSuggesting: () => void
   toggleSpellcheck: () => void
+  toggleAssistant?: () => void
   toggleSmartIndent?: () => void
   toggleQuietDiagnostics?: () => void
   toggleDraftMode?: () => void
@@ -351,6 +352,13 @@ export function buildPaletteActions(deps: CommandsDeps): PaletteAction[] {
       run: () => deps.openAskAgentForSelection()
     },
     {
+      id: 'toggle-assistant',
+      title: uiText('chatToggle'),
+      shortcut: formatShortcut('toggle-assistant'),
+      keywords: ['chat', 'assistant', 'ai', 'claude', 'codex'],
+      run: () => deps.toggleAssistant?.()
+    },
+    {
       id: 'collab-wizard',
       title: uiText('paletteOpenCollab'),
       keywords: ['git', 'github', 'overleaf', 'sync'],
@@ -494,6 +502,12 @@ export function createKeyboardController(deps: CommandsDeps): () => void {
     if (matchesShortcut(e, 'shortcuts-sheet')) {
       e.preventDefault()
       deps.openShortcutsModal()
+      return
+    }
+    if (matchesShortcut(e, 'toggle-assistant')) {
+      e.preventDefault()
+      e.stopPropagation()
+      deps.toggleAssistant?.()
       return
     }
     if (matchesShortcut(e, 'ask-agent')) {

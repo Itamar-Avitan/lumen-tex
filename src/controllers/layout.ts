@@ -43,6 +43,8 @@ export interface PersistedProjectSession {
   editorMode?: EditorMode
   sidebarOpen?: boolean
   sidebarTab?: 'files' | 'outline'
+  chatOpen?: boolean
+  chatHeight?: number
   reviewOpen?: boolean
   pdfVisible?: boolean
   splitRatio?: number

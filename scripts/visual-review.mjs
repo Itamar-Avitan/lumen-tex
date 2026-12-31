@@ -382,6 +382,7 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
             };
           }
           case 'latex.attach':
+            if (location.hash === '#slow-attach') await new Promise((r) => { window.__releaseAttach = r; });
             return {
               sessionId: 'harness-1',
               projectDir: '/tmp/lumen-harness',
@@ -603,6 +604,30 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
           case 'agent.ask':
             window.__lastAgentAskPayload = data;
             return { ok: true, mode: data?.targetSessionId ? 'sent' : 'launched', terminalId: 'orca_session_id:demo', requestId: 'req-demo', message: 'Launched claude on lab-station.' };
+          case 'chat.agents': {
+            const efforts = [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }];
+            return { agents: [
+              { id: 'claude', name: 'Claude', available: true, models: [{ id: 'claude-sonnet-5-6', label: 'Sonnet 5.6', isDefault: true, efforts }] },
+              { id: 'codex', name: 'Codex', available: true, models: [{ id: 'gpt-6-luna', label: 'GPT-6-Luna', isDefault: true, efforts }] }
+            ] };
+          }
+          case 'chat.start':
+            window.__lastChatStart = data;
+            return { runId: 'run-demo' };
+          case 'chat.poll': {
+            const slow = /keep going/.test(window.__lastChatStart.text || '');
+            const reply = 'A tighter version. <img src=x onerror=window.__pwned=1>\\n\\n' + String.fromCharCode(96, 96, 96) + 'latex replace:selection\\nREWRITTEN SENTENCE.\\n' + String.fromCharCode(96, 96, 96) + '\\n';
+            if (slow) {
+              await new Promise((r) => setTimeout(r, 200));
+              return { text: data.from ? '' : 'Working', next: 7, done: Boolean(window.__chatStopped), ...(window.__chatStopped ? { error: { code: 'stopped', message: '' } } : {}) };
+            }
+            return data.from === 0
+              ? { text: reply.slice(0, 40), next: 40, done: false }
+              : { text: reply.slice(40), next: reply.length, done: true, tokens: { input: 812, output: 44 } };
+          }
+          case 'chat.stop':
+            window.__chatStopped = true;
+            return { ok: true };
           case 'latex.wait':
             return new Promise(() => {});
           case 'latex.update':
@@ -3161,6 +3186,176 @@ with sync_playwright() as p:
       return leaks;
     }""")
     record("zero_raw_placeholder_leaks_in_dom", len(placeholder_leaks) == 0, json.dumps(placeholder_leaks))
+
+    # ---- Chat mode: Assistant panel (own context so nothing above affects it)
+    chat_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    cp = chat_ctx.new_page()
+    cp.on("pageerror", lambda err: console_errors.append(f"pageerror: {err}"))
+    cp.goto(url, wait_until="domcontentloaded")
+    cp.wait_for_selector(".cm-editor .cm-content", timeout=15000)
+    cp.wait_for_timeout(900)
+
+    def height_of(sel):
+        return cp.evaluate("s => Math.round(document.querySelector(s).getBoundingClientRect().height)", sel)
+
+    def doc_text():
+        return cp.evaluate("() => document.querySelector('.cm-editor .cm-content').innerText")
+
+    def shot(name):
+        path = os.path.join(out_dir, name)
+        cp.screenshot(path=path)
+        results["screenshots"].append(path)
+
+    def select_line(prefix):
+        cp.locator(".cm-editor:visible .cm-line", has_text=prefix).first.click()
+        cp.keyboard.press("Home")
+        cp.keyboard.press("Shift+End")
+        cp.wait_for_timeout(350)
+
+    collapsed = height_of(".lt-assistant")
+    record("chat_collapsed_is_one_input_line", 0 < collapsed <= 44 and cp.locator(".lt-assistant-header").is_hidden(), f"height={collapsed}")
+
+    select_line("Representational alignment")
+    cp.keyboard.press("Alt+Shift+L")
+    cp.wait_for_selector(".lt-assistant.is-open .lt-assistant-model option", state="attached", timeout=5000)
+    cp.wait_for_timeout(300)
+    opened = cp.evaluate("() => ({ h: Math.round(document.querySelector('.lt-assistant').getBoundingClientRect().height), models: document.querySelectorAll('.lt-assistant-model option').length, chips: [...document.querySelectorAll('.lt-assistant-chip')].map(c => c.dataset.kind), focus: document.activeElement?.tagName })")
+    record("chat_shortcut_opens_with_picker_and_selection_chip", opened["h"] >= 260 and opened["models"] == 2 and opened["chips"] == ["selection"] and opened["focus"] == "TEXTAREA", json.dumps(opened))
+
+    cp.locator(".lt-assistant-chip[data-kind='selection'] button").click()
+    cp.wait_for_timeout(150)
+    removed = cp.locator(".lt-assistant-chip[data-kind='selection']").count()
+    record("chat_context_chip_removable", removed == 0, f"left={removed}")
+
+    area = cp.locator(".lt-assistant textarea")
+    area.fill("")
+    area.type("tighten @outline ")
+    mention = cp.evaluate("() => ({ chips: [...document.querySelectorAll('.lt-assistant-chip')].map(c => c.dataset.kind), value: document.querySelector('.lt-assistant textarea').value })")
+    record("chat_at_mention_adds_chip", "outline" in mention["chips"] and "@outline" not in mention["value"], json.dumps(mention))
+
+    # Fresh selection, send, streamed reply with a rewrite card
+    select_line("However, standard linear")
+    before = doc_text()
+    area.click()
+    area.fill("tighten this")
+    cp.keyboard.press("Enter")
+    cp.wait_for_selector(".lt-assistant-apply", timeout=5000)
+    cp.wait_for_timeout(200)
+    reply = cp.evaluate("() => ({ img: document.querySelectorAll('.lt-assistant-log img').length, pwned: Boolean(window.__pwned), text: document.querySelector('.lt-assistant-log').innerText, prompt: window.__lastChatStart.text, model: window.__lastChatStart.model })")
+    record("chat_streams_reply_as_inert_text", reply["img"] == 0 and not reply["pwned"] and "<img" in reply["text"] and "812" in reply["text"], json.dumps({"img": reply["img"], "pwned": reply["pwned"]}))
+    record("chat_sends_selection_and_model", 'kind="selection"' in (reply["prompt"] or "") and "stimulus covariance" in reply["prompt"] and reply["model"] == "claude-sonnet-5-6", reply["prompt"][-400:])
+    record("chat_reply_leaves_file_untouched", doc_text() == before, "doc unchanged before Apply")
+    shot("harness-chat-1280-light.png")
+    cp.evaluate("() => window.__lumenHarness.setTheme('dark')")
+    cp.wait_for_timeout(300)
+    shot("harness-chat-1280-dark.png")
+    cp.evaluate("() => window.__lumenHarness.setTheme('light')")
+
+    cp.locator(".lt-assistant-apply").click()
+    cp.wait_for_timeout(200)
+    applied = doc_text()
+    cp.keyboard.press("Meta+z" if sys.platform == "darwin" else "Control+z")
+    cp.wait_for_timeout(200)
+    record("chat_apply_then_one_undo", "REWRITTEN SENTENCE." in applied and doc_text() == before, json.dumps({"applied": "REWRITTEN SENTENCE." in applied, "restored": doc_text() == before}))
+
+    select_line("However, standard linear")
+    cp.keyboard.type("Edited by hand.")
+    edited = doc_text()
+    cp.locator(".lt-assistant-apply").click()
+    cp.wait_for_timeout(250)
+    body = cp.evaluate("() => document.body.innerText")
+    record("chat_apply_refuses_changed_text", doc_text() == edited and "Not applied" in body, json.dumps({"changed": doc_text() != edited, "toasts": cp.evaluate("() => [...document.querySelectorAll('[class*=toast]')].map(t => t.textContent)")}))
+
+    area.click()
+    area.fill("keep going")
+    cp.keyboard.press("Enter")
+    cp.wait_for_selector(".lt-assistant-send.is-busy", timeout=3000)
+    cp.locator(".lt-assistant-send").click()
+    cp.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
+    record("chat_stop_ends_reply", cp.evaluate("() => Boolean(window.__chatStopped)") and "Stopped." in cp.locator(".lt-assistant-log").inner_text(), "stopped")
+
+    start_h = height_of(".lt-assistant")
+    box = cp.locator(".lt-assistant-resize").bounding_box()
+    cp.mouse.move(box["x"] + 300, box["y"] + 2)
+    cp.mouse.down()
+    cp.mouse.move(box["x"] + 300, box["y"] - 100, steps=4)
+    cp.mouse.up()
+    dragged = height_of(".lt-assistant")
+    cp.keyboard.press("Alt+Shift+L")
+    cp.wait_for_timeout(150)
+    closed = height_of(".lt-assistant")
+    cp.keyboard.press("Alt+Shift+L")
+    cp.wait_for_timeout(150)
+    reopened = height_of(".lt-assistant")
+    record("chat_drag_resize_remembered", dragged > start_h + 80 and closed <= 44 and reopened == dragged, json.dumps({"start": start_h, "dragged": dragged, "closed": closed, "reopened": reopened}))
+
+    for vw, vh, name in [(760, 700, "760"), (900, 560, "short")]:
+        cp.set_viewport_size({"width": vw, "height": vh})
+        cp.wait_for_timeout(350)
+        info = cp.evaluate("""() => {
+          const a = document.querySelector('.lt-assistant');
+          const r = a.getBoundingClientRect();
+          const wide = [...a.querySelectorAll('*')].filter(n => n.getClientRects().length && n.getBoundingClientRect().right > innerWidth + 1).length;
+          return { position: getComputedStyle(a).position, bottom: Math.round(r.bottom), top: Math.round(r.top), wide, sx: document.documentElement.scrollWidth - innerWidth };
+        }""")
+        overlay_ok = (info["position"] == "absolute") == (vh <= 640)
+        record(f"chat_panel_fits_{name}", overlay_ok and info["wide"] == 0 and info["sx"] <= 0 and info["bottom"] <= vh + 1 and info["top"] > 0, json.dumps(info))
+        shot(f"harness-chat-{name}-light.png")
+        cp.evaluate("() => window.__lumenHarness.setTheme('dark')")
+        cp.wait_for_timeout(250)
+        shot(f"harness-chat-{name}-dark.png")
+        cp.evaluate("() => window.__lumenHarness.setTheme('light')")
+    # A reply running when the editor is torn down (tab switch) keeps the question, marked Stopped
+    cp.set_viewport_size({"width": 1280, "height": 800})
+    area.click()
+    area.fill("keep going please")
+    cp.evaluate("() => { window.__chatStopped = false }")
+    cp.keyboard.press("Enter")
+    cp.wait_for_selector(".lt-assistant-send.is-busy", timeout=3000)
+    cp.wait_for_timeout(400)
+    stored = cp.evaluate("() => Object.entries(localStorage).filter(([k]) => k.startsWith('lumen-tex:chat:')).map(([, v]) => v).join('')")
+    cp.reload(wait_until="domcontentloaded")
+    cp.wait_for_selector(".lt-assistant.is-open .lt-assistant-msg", timeout=15000)
+    after_log = cp.locator(".lt-assistant-log").inner_text()
+    last_msg = cp.locator(".lt-assistant-msg").last.inner_text()
+    record("chat_running_reply_survives_tab_switch", "keep going please" in stored and "keep going please" in after_log and "Stopped." in last_msg and "Working" in last_msg, json.dumps({"savedOnSend": "keep going please" in stored, "last": last_msg}))
+
+    # A selection too long to send whole gets no Apply
+    cp.locator(".cm-editor:visible .cm-content").first.click()
+    cp.keyboard.press("Meta+a" if sys.platform == "darwin" else "Control+a")
+    cp.keyboard.insert_text(("A long line of the paper.\n" * 6500))
+    cp.keyboard.press("Meta+a" if sys.platform == "darwin" else "Control+a")
+    cp.wait_for_timeout(500)
+    cp.locator(".lt-assistant-log").evaluate("n => n.replaceChildren()")
+    cp.get_by_role("button", name="Clear chat").click()
+    cp.locator(".lt-assistant textarea").fill("tighten all of it")
+    cp.keyboard.press("Enter")
+    cp.wait_for_selector(".lt-assistant-card button", timeout=15000)
+    cp.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
+    record("chat_no_apply_for_truncated_selection", cp.locator(".lt-assistant-apply").count() == 0, f"apply={cp.locator('.lt-assistant-apply').count()}")
+    chat_ctx.close()
+
+    # Nothing can be sent before the project has attached and its history is restored
+    slow_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    sp = slow_ctx.new_page()
+    sp.on("pageerror", lambda err: console_errors.append(f"pageerror: {err}"))
+    sp.goto(url + "#slow-attach", wait_until="domcontentloaded")
+    sp.wait_for_function("() => window.__releaseAttach", timeout=15000)
+    early = sp.locator(".lt-assistant textarea")
+    early.click()
+    early.fill("asked too early")
+    sp.keyboard.press("Enter")
+    sp.wait_for_timeout(300)
+    held = {"disabled": sp.locator(".lt-assistant-send").is_disabled(), "value": early.input_value(), "sent": sp.evaluate("() => Boolean(window.__lastChatStart)")}
+    sp.evaluate("() => window.__releaseAttach()")
+    sp.wait_for_selector(".lt-assistant-send:not([disabled])", timeout=10000)
+    early.click()
+    sp.keyboard.press("Enter")
+    sp.wait_for_selector(".lt-assistant-apply, .lt-assistant-card", timeout=5000)
+    sp.wait_for_timeout(300)
+    kept = "asked too early" in sp.locator(".lt-assistant-log").inner_text()
+    record("chat_send_waits_for_history", held["disabled"] and held["value"] == "asked too early" and not held["sent"] and kept, json.dumps({**held, "kept": kept}))
+    slow_ctx.close()
 
     # ---- 4. prefers-reduced-motion honored
     page.emulate_media(reduced_motion="reduce")

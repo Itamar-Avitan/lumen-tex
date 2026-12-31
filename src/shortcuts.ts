@@ -22,6 +22,7 @@ export type ShortcutId =
   | 'next-issue'
   | 'prev-issue'
   | 'ask-agent'
+  | 'toggle-assistant'
   | 'insert-inline-math'
   | 'insert-display-math'
   | 'insert-link'
@@ -407,6 +408,13 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     cmKey: 'Mod-Shift-a',
     group: 'Agents',
     title: 'Ask an Agent'
+  },
+  {
+    id: 'toggle-assistant',
+    binding: 'Alt-Shift-L',
+    cmKey: 'Alt-Shift-l',
+    group: 'Agents',
+    title: 'Toggle Assistant panel'
   }
 ]
 

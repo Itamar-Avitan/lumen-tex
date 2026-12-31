@@ -1,0 +1,2 @@
+{"type":"assistant","message":{"id":"msg_fixture","model":"<synthetic>","role":"assistant","type":"message","content":[{"type":"text","text":"Not logged in · Please run /login"}]},"error":"authentication_failed","session_id":"00000000-0000-0000-0000-00000000000a"}
+{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","api_error_status":null,"terminal_reason":"api_error","session_id":"00000000-0000-0000-0000-00000000000a","usage":{"input_tokens":0,"output_tokens":0}}

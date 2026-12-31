@@ -6811,3 +6811,43 @@ html.dark .lt-rail-avatar {
 .lt-toast-action {
   flex: none;
 }
+
+/* ---------------------------------------------------------------- Assistant panel (Chat) */
+.lt-app { position: relative; }
+.lt-assistant {
+  display: flex; flex-direction: column; flex: 0 0 auto; min-width: 0; min-height: 0;
+  background: var(--lt-bg); color: var(--lt-fg); border-top: 1px solid var(--lt-border);
+  font: 13px/1.5 var(--lt-mono); z-index: var(--lt-z-base);
+}
+.lt-focus .lt-assistant { display: none; }
+.lt-assistant [hidden] { display: none; }
+.lt-assistant:not(.is-open) > :not(.lt-assistant-input) { display: none; }
+.lt-assistant.is-open .lt-assistant-expand { display: none; }
+.lt-assistant-resize { flex: 0 0 5px; cursor: ns-resize; touch-action: none; }
+.lt-assistant-resize:hover, .lt-assistant-resize:focus-visible { background: var(--lt-ring); outline: none; }
+.lt-assistant-header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 0 10px 4px; border-bottom: 1px solid var(--lt-border); }
+.lt-assistant-title { font-weight: 700; margin-right: 4px; }
+.lt-assistant-header .lt-select { max-width: min(220px, 40vw); }
+.lt-assistant-spacer { flex: 1 1 0; }
+.lt-assistant-log { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 6px 12px; }
+.lt-assistant-msg { margin-bottom: 10px; max-width: 90ch; }
+.lt-assistant-who { font-weight: 700; color: var(--lt-muted); }
+.lt-assistant-user .lt-assistant-who { color: var(--lt-primary); }
+.lt-assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 2px 0; }
+.lt-assistant-sent, .lt-assistant-note, .lt-assistant-detail { color: var(--lt-muted); font-size: 12px; overflow-wrap: anywhere; }
+.lt-assistant-error { color: var(--lt-danger); margin-top: 2px; }
+.lt-assistant-card { margin: 6px 0; border: 1px solid var(--lt-border); border-radius: var(--lt-radius); background: var(--lt-card); color: var(--lt-card-fg); }
+.lt-assistant-card pre { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.lt-assistant-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 8px 6px; border-top: 1px solid var(--lt-border); }
+.lt-assistant-chips, .lt-assistant-mentions { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 12px 0; }
+.lt-assistant-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 0 4px 0 8px; border: 1px solid var(--lt-border); border-radius: 999px; background: var(--lt-muted-bg); font-size: 12px; }
+.lt-assistant-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lt-assistant-chip button { border: 0; background: none; color: inherit; cursor: pointer; font: inherit; min-width: 20px; }
+.lt-assistant-input { display: flex; align-items: flex-end; gap: 6px; padding: 4px 10px; }
+.lt-assistant-prompt { color: var(--lt-primary); font-weight: 700; line-height: 26px; }
+.lt-assistant-input textarea { flex: 1 1 0; min-width: 0; resize: none; border: 0; background: transparent; color: inherit; font: inherit; line-height: 20px; padding: 3px 0; }
+.lt-assistant-input textarea:focus-visible { outline: 1px solid var(--lt-ring); outline-offset: 1px; }
+/* Short windows: the open panel lies over the editor instead of squeezing it. */
+@media (max-height: 640px) {
+  .lt-assistant.is-open { position: absolute; left: 0; right: 0; bottom: 0; z-index: var(--lt-z-drawer); box-shadow: 0 -8px 24px rgb(0 0 0 / 0.25); }
+}

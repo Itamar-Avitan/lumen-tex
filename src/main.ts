@@ -46,6 +46,7 @@ import { CONFLICT_OUTSIDE } from './merge'
 import { PictureStore } from './pictures'
 import type { Issue, Loc, ProjectData, TexLocation } from './protocol'
 import { start as startDocumentSession } from './sync'
+import { createAssistantPanel } from './ui/assistant-panel'
 import type { BeamerPresenterController } from './ui/beamer-presenter'
 import { createDiagnosticsDrawer } from './ui/diagnostics-drawer'
 import { createFileTabs } from './ui/file-tabs'
@@ -799,7 +800,7 @@ export async function boot(): Promise<void> {
       }
     },
     setFocusBuildStatus: (s, l) => focusController.setBuildStatus(s, l),
-    setEditorDiagnostics: (issues) => { setDiagnostics(primaryView, issues); if (secondaryView) setDiagnostics(secondaryView, issues) },
+    setEditorDiagnostics: (issues) => { setDiagnostics(primaryView, issues); if (secondaryView) setDiagnostics(secondaryView, issues); assistant.refreshContext() },
     updateDiagnosticsDrawer: (data) => { diagnosticsDrawer.update(data); pdfPane?.setToolsFound?.(lastToolsInfo.found) },
     openDiagnosticsDrawer: () => { diagnosticsDrawer.setTab('issues'); setDiagnosticsDrawerOpen(true) },
     shouldAutoOpenDiagnostics: () => autoOpenErrorsDrawerOn,
@@ -879,7 +880,18 @@ export async function boot(): Promise<void> {
     palette.open(initialQuery)
   }
 
+  const assistant = createAssistantPanel({
+    getView: () => activeViewNow(), getActiveRel: () => activeRel || primaryRel, getSessionId: () => sessionId,
+    getIssues: () => buildSync.getLastIssues(), isQuiet: () => quietDiagnosticsOn,
+    getBibRels: () => [...editableProjectRels].filter((r) => r.toLowerCase().endsWith('.bib')),
+    readFile: async (rel) => (await orca.plugin.request('project.readFile', { ...getLoc(), rel }, { timeoutMs: 45_000 })).text,
+    getOutline: () => lastProjectData?.outline ?? [], upload: (text) => uploadLargeText(text),
+    onLayoutChange: ({ open, height }) => { if (projectKey) writeProjectSession(projectKey, { chatOpen: open, chatHeight: height }) },
+    showToast
+  })
+
   const cmdDeps = {
+    toggleAssistant: () => assistant.toggle(),
     compileNow, syncForward: () => syncForward(), togglePdf: () => layout.setPdfPaneVisible(!layout.isPdfVisible()),
     toggleMode: () => {
       if (!isTexFile(activeRel || primaryRel)) return
@@ -961,7 +973,7 @@ export async function boot(): Promise<void> {
       }
     )
 
-  shellEl.append(toolbar.element, workbenchEl, toastHostEl)
+  shellEl.append(toolbar.element, workbenchEl, assistant.element, toastHostEl)
   appEl.append(shellEl)
 
   function handleUnattachedResult(attached: { problems?: string[] } | null | undefined): void {
@@ -1030,6 +1042,7 @@ export async function boot(): Promise<void> {
       imageStore.finishAttach()
 
       const persisted = await hydrateProjectSessionFromStorage(projectKey)
+      void assistant.setProject(projectKey, { open: persisted.chatOpen, height: persisted.chatHeight })
       const pane = ensurePdfPane()
       pane.setRemoteCompileDisabled?.(false)
       applyPersistedUiState({
@@ -1109,6 +1122,7 @@ export async function boot(): Promise<void> {
       editorWiring.updateWordStats()
       if (persisted.activeRel && persisted.activeRel !== primaryRel) await switchToFile(persisted.activeRel).catch(() => undefined)
     } finally {
+      if (!sessionId) void assistant.setProject('', {})
       attachInFlight = false
       imageStore.finishAttach()
     }
@@ -1196,7 +1210,7 @@ export async function boot(): Promise<void> {
           })
         },
         onLocaleRefreshed: () => {
-          for (const c of [toolbar, fileTabs, fileSidebar, pdfPane, diagnosticsDrawer, reviewWiring, templateExport, editorWiring, shortcutsModal, palette, beamerPresenter]) c?.refreshLocale?.()
+          for (const c of [toolbar, fileTabs, fileSidebar, pdfPane, diagnosticsDrawer, reviewWiring, templateExport, editorWiring, shortcutsModal, palette, beamerPresenter, assistant]) c?.refreshLocale?.()
         }
       })
 
@@ -1216,7 +1230,7 @@ export async function boot(): Promise<void> {
     flushPendingPrimaryChange()
     disposeKeyboard(); disposeLifecycle?.(); docSession?.dispose()
     for (const d of [fileSession, buildSync, reviewCollab]) d.dispose()
-    for (const c of [layout, templateExport, editorWiring, reviewWiring, pdfPane, toolbar, fileTabs, fileSidebar, diagnosticsDrawer, palette, shortcutsModal, beamerPresenter, focusController, imageStore, pictureStore, primaryView, secondaryView]) c?.destroy()
+    for (const c of [layout, templateExport, editorWiring, reviewWiring, pdfPane, toolbar, fileTabs, fileSidebar, diagnosticsDrawer, palette, shortcutsModal, beamerPresenter, assistant, focusController, imageStore, pictureStore, primaryView, secondaryView]) c?.destroy()
     if (sessionId && typeof orca !== 'undefined' && orca.plugin?.request) void orca.plugin.request('latex.detach', { sessionId }).catch(() => undefined)
   }
 

@@ -23,6 +23,7 @@ import {
 } from '../src/protocol'
 import { clearBundleExports, exportProjectBundle, readBundleExportChunk } from './bundle-export'
 import { registerAgentHandlers, syncStatusBar } from './agent/register'
+import { registerChatHandlers } from './chat/register'
 import { collectAgentSuggestions } from './agent/suggestions'
 import { registerBibHandlers } from './bib/resolve'
 import { createCollabBackend } from './collab/backend'
@@ -281,6 +282,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const opening = new Map<string, Promise<BuildRecord>>()
   const uploads = new Map<string, { parts: Array<string | undefined>; received: number; at: number }>()
   const pendingJumps = new Map<string, { line: number; at: number }>()
+  let chat: ReturnType<typeof registerChatHandlers> | null = null
   const uploadRecords = new Map<string, { inputs: string; size: number; at: number }>()
   const agentRequestMeta = new Map<string, { kind: string; label: string; projectDir?: string | null }>()
   let disposed = false
@@ -1866,6 +1868,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   function detach(session: SessionRecord): void {
     sessions.delete(session.id)
+    chat?.stopSession(session.id)
     const build = session.build
     const knownText = session.lastText ?? build.overlays.get(session.file) ?? build.remoteDiskTexts.get(session.file)
     rememberBuildText(build, session.file, knownText)
@@ -3037,6 +3040,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
+  chat = registerChatHandlers(orca, {
+    resolveSessionWorkspace: async () => null,
+    takeText,
+    invalid: (message) => coded('invalid_params', message)
+  })
+
   orca.panels.handle('review.gitLog', async (input) => {
     const target = await resolveTarget({
       sessionId: input?.sessionId,
@@ -3488,6 +3497,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   activeDeactivate = () => {
     disposed = true
     clearInterval(cleanupTimer)
+    chat?.dispose()
     stopGhPollTimer()
     try {
       settingsSub.dispose()
