@@ -816,7 +816,9 @@ export const de: Translation = {
     editDuplicateLine: 'Zeile duplizieren',
     editDeleteLine: 'Zeile löschen',
     smartIndentToggle: 'Intelligenter Einzug & \\item',
-    smartIndentStatus: 'Intelligenter Einzug & \\item: {state}'
+    smartIndentStatus: 'Intelligenter Einzug & \\item: {state}',
+    quietDiagnosticsToggle: 'Ruhemodus (Fehler im Editor ausblenden)',
+    quietDiagnosticsStatus: 'Ruhemodus — Fehler im Editor ausgeblendet, weiterhin unter Probleme gelistet: {state}'
   },
 
   doc: {

@@ -21,6 +21,7 @@ import {
   readSmartIndentPref,
   syncHostTypographyAndSpellcheck,
   updateProjectMetricsAndOutline,
+  writeBoolPref,
   writeEditorModePref,
   writeProjectSession,
   writeSmartIndentPref
@@ -34,7 +35,7 @@ import { setProjectMetadata } from './editor/completions'
 import { setDiagnostics } from './editor/diagnostics'
 import { createFocusController, setFocusMode } from './editor/focus'
 import { reviewExtension } from './editor/review'
-import { createEditor, createEditorState, fromOutside, isTexFile, replaceText, setMode, setReadOnly, setSmartIndent, setSpellcheck } from './editor/setup'
+import { createEditor, createEditorState, fromOutside, isTexFile, replaceText, setMode, setQuietDiagnostics, setReadOnly, setSmartIndent, setSpellcheck } from './editor/setup'
 import { clearSyncForwardCache, syncForwardBatch } from './editor/sync-batch'
 import { setSuggesting } from './editor/track-changes'
 import { revealLine } from './editor/visual'
@@ -54,6 +55,7 @@ import { createShortcutsModal, type ShortcutsModalController } from './ui/shortc
 import type { EditorMode, VenueBudgetOverride } from './ui/toolbar'
 
 const BOUNDARIES_PREF_KEY = 'lumen-tex:boundaries'
+const QUIET_DIAGNOSTICS_PREF_KEY = 'lumen-tex:quiet-diagnostics'
 const LOCAL_OVERLAY_DEBOUNCE_MS = 120
 const normRel = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
 const dirOfRel = (rel: string) => { const n = normRel(rel); const i = n.lastIndexOf('/'); return i >= 0 ? n.slice(0, i) : '' }
@@ -79,6 +81,7 @@ export async function boot(): Promise<void> {
   let draftModeOn = false, autoOpenErrorsDrawerOn = false
   let citeFormatSettings: CiteFormatSettings = { ...DEFAULT_CITE_FORMAT_SETTINGS }
   const initialSmartIndent = readSmartIndentPref()
+  let quietDiagnosticsOn = readBoolPref(QUIET_DIAGNOSTICS_PREF_KEY, false)
   const boundariesMode = readBoolPref(BOUNDARIES_PREF_KEY, false)
   let venueOverride: VenueBudgetOverride | null = null
   let overlayTimer: number | null = null, waitStopped = false, waitLoopRunning = false, cleaned = false
@@ -262,6 +265,7 @@ export async function boot(): Promise<void> {
     setSuggestingMode: (on) => setSuggestingMode(on),
     setSpellcheckEnabled: (enabled) => editorWiring.setSpellcheckEnabled(enabled, { persist: true }),
     setSmartIndentEnabled: (enabled) => editorWiring.setSmartIndentEnabled(enabled, { persist: true }),
+    setQuietDiagnostics: (quiet) => applyQuietDiagnostics(quiet, { persist: true }),
     runEditAction: (action) => editorWiring.runEditAction(action),
     setDraftMode: (enabled) => void setDraftModeEnabled(enabled),
     togglePdf: () => layout.setPdfPaneVisible(!layout.isPdfVisible()),
@@ -302,6 +306,7 @@ export async function boot(): Promise<void> {
   editorPaneEl.prepend(toolbar.editorBar)
   toolbar.setMode(editorMode)
   toolbar.setSmartIndentEnabled?.(initialSmartIndent)
+  toolbar.setQuietDiagnostics?.(quietDiagnosticsOn)
 
   const layout = createSplitLayoutController({
     appEl: shellEl, workbenchEl: mainSplitEl, editorPaneEl, pdfSlotEl, dividerEl, getPdfPane: () => pdfPane,
@@ -444,6 +449,7 @@ export async function boot(): Promise<void> {
   const primaryView = createEditor({
     parent: primaryEditorHostEl, text: '', readOnly: false, mode: editorMode, boundaries: boundariesMode,
     spellcheck: editorWiring.isSpellcheckEnabled(), smartIndent: editorWiring.isSmartIndentEnabled(), trackAuthor: reviewAuthor,
+    quietDiagnostics: quietDiagnosticsOn,
     agentLens: agentLensOpts(), editorActions: editorActions(),
     onLocalChange: (view) => {
       fileSession.noteLocalEdit(primaryRel || 'main.tex', () => view.state.doc.toString(), view.state.doc.length)
@@ -499,6 +505,7 @@ export async function boot(): Promise<void> {
         text, readOnly: false, mode: editorMode, boundaries: boundariesMode, fileName: rel,
         suggesting: isTexFile(rel) ? suggestingMode : false, spellcheck: editorWiring.isSpellcheckEnabled(),
         smartIndent: editorWiring.isSmartIndentEnabled(),
+        quietDiagnostics: quietDiagnosticsOn,
         trackAuthor: reviewAuthor, agentLens: agentLensOpts(), editorActions: editorActions(),
         onLocalChange: (view) => {
           fileSession.noteLocalEdit(rel, () => view.state.doc.toString(), view.state.doc.length)
@@ -550,6 +557,7 @@ export async function boot(): Promise<void> {
       const view = activeViewNow(), tex = isTexFile(rel)
       setMode(view, editorMode, rel); setSpellcheck(view, editorWiring.isSpellcheckEnabled())
       setSmartIndent(view, editorWiring.isSmartIndentEnabled())
+      setQuietDiagnostics(view, quietDiagnosticsOn)
       setSuggesting(view, tex ? suggestingMode : false, reviewAuthor); setAgentLensEnabled(view, agentEditLensOn)
       setFocusMode(view, focusController.isActive())
       imageStore.setLocation(dirOfRel(rel), baseOfRel(rel))
@@ -584,6 +592,17 @@ export async function boot(): Promise<void> {
       if (active) focusController.updateWords(liveWordCount)
     }
   })
+
+  function applyQuietDiagnostics(quiet: boolean, opts: { persist?: boolean } = {}): void {
+    quietDiagnosticsOn = Boolean(quiet)
+    setQuietDiagnostics(primaryView, quietDiagnosticsOn)
+    if (secondaryView) setQuietDiagnostics(secondaryView, quietDiagnosticsOn)
+    toolbar.setQuietDiagnostics?.(quietDiagnosticsOn)
+    if (opts.persist !== false) {
+      writeBoolPref(QUIET_DIAGNOSTICS_PREF_KEY, quietDiagnosticsOn)
+      if (projectKey) writeProjectSession(projectKey, { quietDiagnostics: quietDiagnosticsOn })
+    }
+  }
 
   function setSuggestingMode(next: boolean): void {
     const tex = isTexFile(activeRel || primaryRel)
@@ -880,6 +899,10 @@ export async function boot(): Promise<void> {
     toggleSuggesting: () => setSuggestingMode(!suggestingMode),
     toggleSpellcheck: () => editorWiring.toggleSpellcheck(),
     toggleSmartIndent: () => editorWiring.toggleSmartIndent(),
+    toggleQuietDiagnostics: () => {
+      applyQuietDiagnostics(!quietDiagnosticsOn, { persist: true })
+      showToast(uiText('quietDiagnosticsStatus', { state: quietDiagnosticsOn ? uiText('toggleOn') : uiText('toggleOff') }), 'info')
+    },
     runEditAction: (action: Parameters<typeof editorWiring.runEditAction>[0]) => editorWiring.runEditAction(action),
     toggleDraftMode: () => void setDraftModeEnabled(!draftModeOn),
     setPdf2Up: (on: boolean) => ensurePdfPane().setLayoutMode?.(on ? 'two-up' : 'single'),
@@ -1017,6 +1040,10 @@ export async function boot(): Promise<void> {
         setSmartIndent: (on) => {
           writeSmartIndentPref(on)
           editorWiring.setSmartIndentEnabled(on, { persist: false })
+        },
+        setQuietDiagnostics: (on) => {
+          writeBoolPref(QUIET_DIAGNOSTICS_PREF_KEY, on)
+          applyQuietDiagnostics(on, { persist: false })
         },
         setEditorMode: (mode) => {
           writeEditorModePref(mode)

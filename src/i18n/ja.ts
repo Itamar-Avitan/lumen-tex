@@ -816,7 +816,9 @@ export const ja: Translation = {
     editDuplicateLine: '行を複製',
     editDeleteLine: '行を削除',
     smartIndentToggle: 'スマート自動インデント & \\item',
-    smartIndentStatus: 'スマート自動インデント & \\item: {state}'
+    smartIndentStatus: 'スマート自動インデント & \\item: {state}',
+    quietDiagnosticsToggle: '静かなモード（エディタ内のエラーを非表示）',
+    quietDiagnosticsStatus: '静かなモード — エディタ内のエラーを非表示（問題一覧には表示）: {state}'
   },
 
   doc: {

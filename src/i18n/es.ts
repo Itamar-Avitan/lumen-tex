@@ -816,7 +816,9 @@ export const es: Translation = {
     editDuplicateLine: 'Duplicar línea',
     editDeleteLine: 'Eliminar línea',
     smartIndentToggle: 'Sangría inteligente y \\item',
-    smartIndentStatus: 'Sangría inteligente y \\item: {state}'
+    smartIndentStatus: 'Sangría inteligente y \\item: {state}',
+    quietDiagnosticsToggle: 'Modo silencioso (ocultar errores en el editor)',
+    quietDiagnosticsStatus: 'Modo silencioso — errores ocultos en el editor, siguen en Problemas: {state}'
   },
 
   doc: {

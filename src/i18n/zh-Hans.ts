@@ -816,7 +816,9 @@ export const zhHans: Translation = {
     editDuplicateLine: '复制当前行',
     editDeleteLine: '删除当前行',
     smartIndentToggle: '智能自动缩进与 \\item',
-    smartIndentStatus: '智能自动缩进与 \\item：{state}'
+    smartIndentStatus: '智能自动缩进与 \\item：{state}',
+    quietDiagnosticsToggle: '安静模式（在编辑器中隐藏错误）',
+    quietDiagnosticsStatus: '安静模式 — 编辑器内隐藏错误，仍列在问题面板中：{state}'
   },
 
   doc: {

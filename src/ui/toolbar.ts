@@ -67,6 +67,7 @@ export interface ToolbarOptions {
   onAskAgent?: () => void
   onToggleSpellcheck?: (enabled: boolean) => void
   onToggleSmartIndent?: (enabled: boolean) => void
+  onToggleQuietDiagnostics?: (quiet: boolean) => void
   onEditAction?: (action: EditAction) => void
   onToggleDraftMode?: (enabled: boolean) => void
   onExportBundle?: () => void
@@ -90,6 +91,7 @@ export interface ToolbarController {
   setFocusOpen(open: boolean): void
   setSpellcheckEnabled?(enabled: boolean): void
   setSmartIndentEnabled?(enabled: boolean): void
+  setQuietDiagnostics?(quiet: boolean): void
   setDraftMode?(enabled: boolean): void
   setReviewBadge(count: number): void
   /** @deprecated Alias for `setReviewBadge`. */
@@ -816,6 +818,19 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   errorsBtn.append(createIcon('errors'), errorsLabel, errorsCountBadge)
   errorsBtn.addEventListener('click', () => options.onToggleDiagnostics())
 
+  // Quiet mode: hide error/warning markers inside the writing area (Issues badge + drawer still list them)
+  const quietBtn = document.createElement('button')
+  quietBtn.type = 'button'
+  quietBtn.className = 'lt-icon-btn lt-toggle-btn lt-quiet-btn'
+  quietBtn.setAttribute('aria-pressed', 'false')
+  quietBtn.append(createIcon('eyeOff'))
+  quietBtn.addEventListener('mousedown', (e) => e.preventDefault())
+  quietBtn.addEventListener('click', () => {
+    quietDiagnosticsOn = !quietDiagnosticsOn
+    syncQuietUi()
+    options.onToggleQuietDiagnostics?.(quietDiagnosticsOn)
+  })
+
   // Surfaced in Editor Sub-Bar: Review (ALWAYS visible — never hidden when count === 0)
   const reviewBtn = document.createElement('button')
   reviewBtn.type = 'button'
@@ -1106,6 +1121,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
 
   let spellcheckEnabled = true
   let smartIndentEnabled = true
+  let quietDiagnosticsOn = false
   let draftModeEnabled = false
   let lastErrorCount = 0
 
@@ -1359,6 +1375,14 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   ovSmartIndent.setAttribute('aria-checked', 'true')
   ovSmartIndent.classList.add('is-pressed')
 
+  const ovQuiet = mkOverflowItem('quiet-diagnostics', 'eyeOff', uiText('quietDiagnosticsToggle'), undefined, () => {
+    quietDiagnosticsOn = !quietDiagnosticsOn
+    syncQuietUi()
+    options.onToggleQuietDiagnostics?.(quietDiagnosticsOn)
+  })
+  ovQuiet.setAttribute('role', 'menuitemcheckbox')
+  ovQuiet.setAttribute('aria-checked', 'false')
+
   const ovDraftMode = mkOverflowItem('draft-mode', 'play', uiText('draftModeToggle'), undefined, () => {
     draftModeEnabled = !draftModeEnabled
     syncDraftModeUi()
@@ -1436,7 +1460,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
   window.addEventListener('resize', onWindowScrollOrResize)
   window.addEventListener('scroll', onWindowScrollOrResize, true)
 
-  edbarPanels.append(filesBtn, errorsBtn, reviewBtn)
+  edbarPanels.append(filesBtn, errorsBtn, quietBtn, reviewBtn)
   edbarActions.append(wordStatsPill, citeBtn, askAgentBtn)
   editorBar.append(edbarPanels, edbarFmtSep, formatGroup, edbarEditSep, editToolsGroup, edbarSpacer, edbarActions)
 
@@ -1466,6 +1490,18 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     ovSpellcheck.setAttribute('aria-checked', String(spellcheckEnabled))
     const stateStr = spellcheckEnabled ? uiText('toggleOn') : uiText('toggleOff')
     ovSpellcheck.title = uiText('spellcheckStatus', { state: stateStr })
+  }
+
+  function syncQuietUi(): void {
+    quietBtn.classList.toggle('is-pressed', quietDiagnosticsOn)
+    quietBtn.setAttribute('aria-pressed', String(quietDiagnosticsOn))
+    ovQuiet.classList.toggle('is-pressed', quietDiagnosticsOn)
+    ovQuiet.setAttribute('aria-checked', String(quietDiagnosticsOn))
+    const stateStr = quietDiagnosticsOn ? uiText('toggleOn') : uiText('toggleOff')
+    const tip = uiText('quietDiagnosticsStatus', { state: stateStr })
+    quietBtn.title = tip
+    quietBtn.setAttribute('aria-label', tip)
+    ovQuiet.title = tip
   }
 
   function syncSmartIndentUi(): void {
@@ -1591,6 +1627,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     setOvLabel(ovPreflight, uiText('preflightRun'))
     setOvLabel(ovSpellcheck, uiText('spellcheckToggle'))
     setOvLabel(ovSmartIndent, uiText('smartIndentToggle'))
+    setOvLabel(ovQuiet, uiText('quietDiagnosticsToggle'))
     setOvLabel(ovDraftMode, uiText('draftModeToggle'))
     setOvLabel(ovTemplate, uiText('newFromTemplate'))
     setOvLabel(ovExportBundle, uiText('exportBundle'))
@@ -1600,6 +1637,7 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
 
     syncSpellcheckUi()
     syncSmartIndentUi()
+    syncQuietUi()
     syncDraftModeUi()
     renderWordStats(lastWordStats)
     renderBuildStatus(lastSnapshot)
@@ -1807,6 +1845,11 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     setSmartIndentEnabled(enabled) {
       smartIndentEnabled = Boolean(enabled)
       syncSmartIndentUi()
+    },
+
+    setQuietDiagnostics(quiet) {
+      quietDiagnosticsOn = Boolean(quiet)
+      syncQuietUi()
     },
 
     setDraftMode(enabled) {

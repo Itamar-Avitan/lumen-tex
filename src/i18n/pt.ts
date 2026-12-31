@@ -816,7 +816,9 @@ export const pt: Translation = {
     editDuplicateLine: 'Duplicar linha',
     editDeleteLine: 'Excluir linha',
     smartIndentToggle: 'Recuo automático e \\item',
-    smartIndentStatus: 'Recuo automático e \\item: {state}'
+    smartIndentStatus: 'Recuo automático e \\item: {state}',
+    quietDiagnosticsToggle: 'Modo silencioso (ocultar erros no editor)',
+    quietDiagnosticsStatus: 'Modo silencioso — erros ocultos no editor, ainda listados em Problemas: {state}'
   },
 
   doc: {

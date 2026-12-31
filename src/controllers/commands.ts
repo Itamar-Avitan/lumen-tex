@@ -19,6 +19,7 @@ export interface CommandsDeps {
   toggleSuggesting: () => void
   toggleSpellcheck: () => void
   toggleSmartIndent?: () => void
+  toggleQuietDiagnostics?: () => void
   toggleDraftMode?: () => void
   runEditAction?: (action: EditAction) => void
   setPdf2Up: (enabled: boolean) => void
@@ -140,6 +141,16 @@ export function buildPaletteActions(deps: CommandsDeps): PaletteAction[] {
             shortcut: formatShortcut('toggle-mode'),
             keywords: ['mode', 'visual', 'code', 'source', 'switch'],
             run: () => deps.toggleMode?.()
+          }
+        ]
+      : []),
+    ...(deps.toggleQuietDiagnostics
+      ? [
+          {
+            id: 'toggle-quiet-diagnostics',
+            title: uiText('quietDiagnosticsToggle'),
+            keywords: ['quiet', 'hide', 'suppress', 'errors', 'warnings', 'focus', 'distraction', 'underline'],
+            run: () => deps.toggleQuietDiagnostics?.()
           }
         ]
       : []),

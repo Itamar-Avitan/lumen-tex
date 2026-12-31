@@ -48,6 +48,7 @@ export interface PersistedProjectSession {
   splitRatio?: number
   spellcheck?: boolean
   smartIndent?: boolean
+  quietDiagnostics?: boolean
   primaryCursor?: { anchor: number; head: number }
   primaryScrollTop?: number
   hasBuiltPdf?: boolean
@@ -519,6 +520,7 @@ export interface ManagedToolbarDeps {
   setSuggestingMode: (next: boolean) => void
   setSpellcheckEnabled: (enabled: boolean) => void
   setSmartIndentEnabled?: (enabled: boolean) => void
+  setQuietDiagnostics?: (quiet: boolean) => void
   runEditAction?: (action: EditAction) => void
   setDraftMode?: (enabled: boolean) => void
   togglePdf: () => void
@@ -558,6 +560,7 @@ export function mountManagedToolbar(deps: ManagedToolbarDeps): ToolbarController
     onSuggestingChange: deps.setSuggestingMode,
     onToggleSpellcheck: deps.setSpellcheckEnabled,
     onToggleSmartIndent: deps.setSmartIndentEnabled,
+    onToggleQuietDiagnostics: deps.setQuietDiagnostics,
     onEditAction: deps.runEditAction,
     onToggleDraftMode: deps.setDraftMode,
     onTogglePdf: deps.togglePdf,
@@ -729,6 +732,7 @@ export function applyPersistedUiState(opts: {
   pane: PdfPaneController
   setSpellcheck: (on: boolean) => void
   setSmartIndent?: (on: boolean) => void
+  setQuietDiagnostics?: (on: boolean) => void
   setEditorMode?: (mode: EditorMode) => void
   setPdfVisible?: (visible: boolean) => void
   setSplitRatio?: (ratio: number) => void
@@ -738,6 +742,7 @@ export function applyPersistedUiState(opts: {
   if (opts.persisted.sidebarTab) opts.fileSidebar.setActiveTab?.(opts.persisted.sidebarTab)
   if (typeof opts.persisted.spellcheck === 'boolean') opts.setSpellcheck(opts.persisted.spellcheck)
   if (typeof opts.persisted.smartIndent === 'boolean') opts.setSmartIndent?.(opts.persisted.smartIndent)
+  if (typeof opts.persisted.quietDiagnostics === 'boolean') opts.setQuietDiagnostics?.(opts.persisted.quietDiagnostics)
   if (opts.persisted.editorMode === 'visual' || opts.persisted.editorMode === 'code') {
     opts.setEditorMode?.(opts.persisted.editorMode)
   }

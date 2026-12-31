@@ -816,7 +816,9 @@ export const fr: Translation = {
     editDuplicateLine: 'Dupliquer la ligne',
     editDeleteLine: 'Supprimer la ligne',
     smartIndentToggle: 'Indentation auto & \\item',
-    smartIndentStatus: 'Indentation auto & \\item : {state}'
+    smartIndentStatus: 'Indentation auto & \\item : {state}',
+    quietDiagnosticsToggle: 'Mode silencieux (masquer les erreurs dans l’éditeur)',
+    quietDiagnosticsStatus: 'Mode silencieux — erreurs masquées dans l’éditeur, toujours listées dans Problèmes : {state}'
   },
 
   doc: {

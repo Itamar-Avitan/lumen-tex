@@ -816,7 +816,9 @@ export const ko: Translation = {
     editDuplicateLine: '줄 복제',
     editDeleteLine: '줄 삭제',
     smartIndentToggle: '스마트 자동 들여쓰기 & \\item',
-    smartIndentStatus: '스마트 자동 들여쓰기 & \\item: {state}'
+    smartIndentStatus: '스마트 자동 들여쓰기 & \\item: {state}',
+    quietDiagnosticsToggle: '조용한 모드 (편집기 내 오류 숨기기)',
+    quietDiagnosticsStatus: '조용한 모드 — 편집기 내 오류 숨김, 문제 목록에는 계속 표시: {state}'
   },
 
   doc: {

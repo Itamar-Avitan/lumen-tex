@@ -27,7 +27,7 @@ import { analysisField } from './analysis'
 import { chipExtension } from './chip'
 import { flashLineExtension, insertDisplayMath, insertInlineMath, insertLink, toggleFormat } from './commands'
 import { latexCompletionSources, projectMetadataField, renderCiteSubline } from './completions'
-import { diagnosticsExtension } from './diagnostics'
+import { diagnosticsExtension, quietDiagnosticsCompartment, quietDiagnosticsFacet, setQuietDiagnostics } from './diagnostics'
 import { focusModeExtension } from './focus'
 import { latexFoldService } from './folding'
 import { latexEditKeyBindings, latexSmartEditBaseExtensions, setSmartIndent } from './latex-edit'
@@ -447,6 +447,8 @@ export interface EditorOptions {
   spellcheck?: boolean
   /** Initial Smart LaTeX Auto-Indent + Auto-\item state (default true). */
   smartIndent?: boolean
+  /** Hide error/warning markers inside the writing area (Issues badge + drawer still list them). */
+  quietDiagnostics?: boolean
   /** Author name for tracked changes (default 'Author'). */
   trackAuthor?: string
   /** Optional Agent Edit Lens callbacks. */
@@ -559,6 +561,7 @@ export function createEditorState(options: Omit<EditorOptions, 'parent'>): Edito
       boundariesCompartment.of(boundaryMarkers.of(options.boundaries)),
       editableCompartment.of(editableExtensions(options.readOnly)),
       diagnosticsCompartment.of(options.diagnostics ?? diagnosticsExtension()),
+      quietDiagnosticsCompartment.of(quietDiagnosticsFacet.of(Boolean(options.quietDiagnostics))),
       reviewCompartment.of(options.review ?? []),
       EditorView.updateListener.of((update) => {
         const local = update.docChanged && !update.transactions.some((tr) => tr.annotation(fromOutside))
@@ -633,4 +636,4 @@ export function replaceText(view: EditorView, text: string, opts?: { skipLens?: 
   })
 }
 
-export { redo, setSmartIndent, setSuggesting, suggestingCompartment, undo }
+export { redo, setQuietDiagnostics, setSmartIndent, setSuggesting, suggestingCompartment, undo }

@@ -816,7 +816,9 @@ export const it: Translation = {
     editDuplicateLine: 'Duplica riga',
     editDeleteLine: 'Elimina riga',
     smartIndentToggle: 'Rientro automatico e \\item',
-    smartIndentStatus: 'Rientro automatico e \\item: {state}'
+    smartIndentStatus: 'Rientro automatico e \\item: {state}',
+    quietDiagnosticsToggle: 'Modalità silenziosa (nascondi gli errori nell’editor)',
+    quietDiagnosticsStatus: 'Modalità silenziosa — errori nascosti nell’editor, ancora elencati in Problemi: {state}'
   },
 
   doc: {

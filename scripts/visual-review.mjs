@@ -3092,6 +3092,55 @@ with sync_playwright() as p:
         "tail": tail_text[-90:]
     }))
 
+    # UX-14: Quiet mode hides error markers in the writing area while the Issues badge + drawer keep listing them
+    page.locator(".lt-seg-btn[data-mode='code']").click()
+    page.wait_for_timeout(150)
+    page.evaluate("""() => {
+      const sc = document.querySelector('.cm-editor:not([hidden]) .cm-scroller');
+      if (sc) sc.scrollTop = 0;
+    }""")
+    page.wait_for_timeout(200)
+    marker_js = "() => document.querySelectorAll('.cm-editor:not([hidden]) .cm-lt-error-line, .cm-editor:not([hidden]) .cm-lt-diag-underline, .cm-editor:not([hidden]) .cm-lt-diag-gutter-marker').length"
+    quiet_markers_before = page.evaluate(marker_js)
+    page.locator(".lt-quiet-btn").click()
+    page.wait_for_timeout(200)
+    quiet_markers_after = page.evaluate(marker_js)
+    quiet_state = page.evaluate("""() => ({
+      pressed: document.querySelector('.lt-quiet-btn')?.getAttribute('aria-pressed'),
+      badge: document.querySelector('.lt-errors-btn .lt-pill-count')?.textContent || '',
+      stored: localStorage.getItem('lumen-tex:quiet-diagnostics')
+    })""")
+    page.locator(".lt-errors-btn").click()
+    page.wait_for_timeout(200)
+    quiet_drawer_text = page.evaluate("() => document.querySelector('.lt-diagnostics-drawer')?.textContent || ''")
+    shot_quiet = os.path.join(out_dir, "ux14-quiet-mode.png")
+    page.screenshot(path=shot_quiet)
+    results["screenshots"].append(shot_quiet)
+    page.locator(".lt-errors-btn").click()
+    page.wait_for_timeout(120)
+    # Turn quiet mode off again -> markers come back
+    page.locator(".lt-quiet-btn").click()
+    page.wait_for_timeout(200)
+    quiet_markers_restored = page.evaluate(marker_js)
+    page.locator(".lt-seg-btn[data-mode='visual']").click()
+    page.wait_for_timeout(120)
+    ux14_ok = (
+        quiet_markers_before > 0
+        and quiet_markers_after == 0
+        and quiet_state["pressed"] == "true"
+        and quiet_state["badge"] == "1"
+        and quiet_state["stored"] == "true"
+        and "Placeholder unfinished error" in quiet_drawer_text
+        and quiet_markers_restored > 0
+    )
+    record("ux14_quiet_mode_hides_editor_markers_keeps_issue_list", ux14_ok, json.dumps({
+        "before": quiet_markers_before,
+        "after": quiet_markers_after,
+        "state": quiet_state,
+        "drawerHasIssue": "Placeholder unfinished error" in quiet_drawer_text,
+        "restored": quiet_markers_restored
+    }))
+
     # 7) Zero raw {placeholder} leaks in rendered UI chrome
     placeholder_leaks = page.evaluate("""() => {
       const re = /\\{(?:keys|path|fileCount|filename|ext|severity|location|message|name|count|n|page|total|host|used|limit|unit|state|file|line|pkg|cmd|author|time|m|start|end|label|agent|branch|base|target|id|ahead|behind|minutes|seconds|number|login|ratio|rows|cols)\\}/g;

@@ -1,4 +1,5 @@
 import {
+  Compartment,
   type EditorState,
   type Extension,
   Facet,
@@ -30,6 +31,19 @@ export const setDiagnosticsEffect = StateEffect.define<{
   issues: Issue[]
   activeFile?: string | null
 }>()
+
+/**
+ * Quiet mode: hides every error/warning marker inside the writing area (line shading, underlines,
+ * gutter dots, hover tooltips). Issues still reach the Issues badge, status pill, and Errors drawer.
+ */
+export const quietDiagnosticsFacet = Facet.define<boolean, boolean>({
+  combine: (values) => values.some(Boolean)
+})
+export const quietDiagnosticsCompartment = new Compartment()
+
+export function setQuietDiagnostics(view: EditorView, quiet: boolean): void {
+  view.dispatch({ effects: quietDiagnosticsCompartment.reconfigure(quietDiagnosticsFacet.of(quiet)) })
+}
 
 export const setActiveDiagnosticsFileEffect = StateEffect.define<string | null>()
 export const setResultsBridgeEffect = StateEffect.define<LiveResultsData | null>()
@@ -186,7 +200,10 @@ export const diagnosticsField = StateField.define<DiagnosticsState>({
     }
     return buildDiagnostics(tr.state, issues, activeFile)
   },
-  provide: (field) => EditorView.decorations.from(field, (s) => s.decorations)
+  provide: (field) =>
+    EditorView.decorations.compute([field, quietDiagnosticsFacet], (state) =>
+      state.facet(quietDiagnosticsFacet) ? Decoration.none : state.field(field).decorations
+    )
 })
 
 class DiagMarker extends GutterMarker {
@@ -218,6 +235,7 @@ class DiagMarker extends GutterMarker {
 const diagGutter = gutter({
   class: 'cm-lt-diag-gutter',
   lineMarker(view, line) {
+    if (view.state.facet(quietDiagnosticsFacet)) return null
     const diag = view.state.field(diagnosticsField, false)
     if (!diag || diag.byLine.size === 0) return null
     const lineNo = view.state.doc.lineAt(line.from).number
@@ -228,7 +246,10 @@ const diagGutter = gutter({
     return new DiagMarker(worst, title)
   },
   lineMarkerChange(update) {
-    return update.state.field(diagnosticsField, false) !== update.startState.field(diagnosticsField, false)
+    return (
+      update.state.field(diagnosticsField, false) !== update.startState.field(diagnosticsField, false) ||
+      update.state.facet(quietDiagnosticsFacet) !== update.startState.facet(quietDiagnosticsFacet)
+    )
   }
 })
 
@@ -309,6 +330,7 @@ export function buildDiagnosticsTooltipDOM(
 
 const diagHoverTooltip = hoverTooltip(
   (view, pos) => {
+    if (view.state.facet(quietDiagnosticsFacet)) return null
     const diag = view.state.field(diagnosticsField, false)
     if (!diag || diag.byLine.size === 0) return null
     const ln = view.state.doc.lineAt(pos)

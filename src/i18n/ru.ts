@@ -836,7 +836,9 @@ export const ru: Translation = {
     editDuplicateLine: 'Дублировать строку',
     editDeleteLine: 'Удалить строку',
     smartIndentToggle: 'Умный автоотступ и \\item',
-    smartIndentStatus: 'Умный автоотступ и \\item: {state}'
+    smartIndentStatus: 'Умный автоотступ и \\item: {state}',
+    quietDiagnosticsToggle: 'Тихий режим (скрыть ошибки в редакторе)',
+    quietDiagnosticsStatus: 'Тихий режим — ошибки скрыты в редакторе, но остаются в списке проблем: {state}'
   },
 
   doc: {

@@ -816,7 +816,9 @@ export const zhHant: Translation = {
     editDuplicateLine: '複製該行',
     editDeleteLine: '刪除該行',
     smartIndentToggle: '智慧自動縮排與 \\item',
-    smartIndentStatus: '智慧自動縮排與 \\item：{state}'
+    smartIndentStatus: '智慧自動縮排與 \\item：{state}',
+    quietDiagnosticsToggle: '安靜模式（在編輯器中隱藏錯誤）',
+    quietDiagnosticsStatus: '安靜模式 — 編輯器內隱藏錯誤，仍列在問題面板中：{state}'
   },
 
   doc: {

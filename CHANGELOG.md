@@ -2,6 +2,11 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.3.2] - 2026-12-31
+
+### Added
+- **Quiet mode: hide errors inside the writing area (`src/editor/diagnostics.ts`, `src/ui/toolbar.ts`, `src/main.ts`, `src/controllers/commands.ts`)**: A new eye-off toggle sits right next to the **Issues** button on the editor bar (also in the `⋯` menu and the Command Palette). While it is on, the editor shows no error/warning line shading, red/amber underlines, gutter dots or error hover popups, so unfinished placeholders stop distracting you. Nothing is lost: the Issues badge count, status pill and the Errors drawer keep listing every error and warning. The choice is remembered per project and applies to every open tab; all 11 locales translated.
+
 ## [1.3.1] - 2026-12-31
 
 ### Added

@@ -831,7 +831,9 @@ export const en = {
     editDuplicateLine: 'Duplicate line',
     editDeleteLine: 'Delete line',
     smartIndentToggle: 'Smart Auto-Indent & \\item',
-    smartIndentStatus: 'Smart Auto-Indent & \\item: {state}'
+    smartIndentStatus: 'Smart Auto-Indent & \\item: {state}',
+    quietDiagnosticsToggle: 'Quiet mode (hide errors in the editor)',
+    quietDiagnosticsStatus: 'Quiet mode — errors hidden in the editor, still listed under Issues: {state}'
   },
 
   /** What LaTeX prints for its constructs, in the document's language (babel's `\figurename`…). */

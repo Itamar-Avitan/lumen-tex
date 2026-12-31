@@ -619,18 +619,21 @@ body {
   }
 }
 
-@container lt-editor-bar (max-width: 425px) {
+@container lt-editor-bar (max-width: 480px) {
   .lt-editor-bar .lt-edit-primary-btn {
     display: none;
   }
 }
 
-@container lt-editor-bar (max-width: 350px) {
+@container lt-editor-bar (max-width: 400px) {
   .lt-editor-bar .lt-fmt-primary-btn {
     display: none;
   }
   .lt-editor-bar .lt-fmt-overflow-btn {
     display: inline-flex;
+  }
+  .lt-editor-bar .lt-fmt-overflow-btn > span {
+    display: none;
   }
 }
 
