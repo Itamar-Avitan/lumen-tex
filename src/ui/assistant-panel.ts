@@ -21,17 +21,23 @@ import {
 import { ASK_INSTRUCTIONS, errorCount, FIX_INSTRUCTIONS, runFixLoop, setupLines, warningCount, type StopReason } from '../chat/fix'
 import {
   buildPrompt,
+  fitContext,
   locateTarget,
   headingLines,
   MAX_BLOCK_CHARS,
   MENTIONS,
   parseReply,
+  parseSlash,
   sectionRange,
+  SLASH,
+  SLASH_PROMPTS,
   takeMentions,
+  TARGET_CONTEXT_CHARS,
   type ContextBlock,
   type Mention,
   type ReplaceKind,
-  type ReplaceTarget
+  type ReplaceTarget,
+  type Slash
 } from '../chat/prompt'
 import { copyTextToClipboard } from '../clipboard'
 import { uiText, type UiKey } from '../i18n/index'
@@ -167,12 +173,22 @@ const STOP_KEYS: Record<StopReason, UiKey> = {
 /** Room left for history and instructions under the worker's prompt cap. */
 const MAX_FIX_FILE_CHARS = 400_000
 
+const SLASH_KEYS: Record<Slash, UiKey> = {
+  shorten: 'chatCmdShorten',
+  formal: 'chatCmdFormal',
+  explain: 'chatCmdExplain',
+  cite: 'chatCmdCite',
+  fix: 'chatCmdFix'
+}
+type ApiChoice = ChatAgentChoice & { api: true }
+
 const clip = (text: string) => (text.length > 600 ? `${text.slice(0, 600)}…` : text)
 const undoKeys = () => (isMacPlatform() ? '⌘Z' : 'Ctrl+Z')
 
 const ERROR_KEYS: Record<string, UiKey> = {
   missing: 'chatErrMissing',
   signed_out: 'chatErrSignedOut',
+  bad_key: 'chatErrBadKey',
   timeout: 'chatErrTimeout',
   too_large: 'chatErrTooLarge',
   unsafe: 'chatErrUnsafe',
@@ -266,7 +282,8 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   const instructionsBtn = button('lt-btn lt-btn-sm lt-assistant-instructions', '', () =>
     editor.hidden ? openInstructions() : closeInstructions()
   )
-  header.append(title, modeToggle.group, providerSelect, modelSelect, effortSelect, instructionsBtn, el('span', 'lt-assistant-spacer'), clearBtn, collapseBtn)
+  const keysBtn = button('lt-btn lt-btn-sm lt-assistant-keys-btn', '', () => (keyEditor.hidden ? openKeys() : closeKeys()))
+  header.append(title, modeToggle.group, providerSelect, modelSelect, effortSelect, keysBtn, instructionsBtn, el('span', 'lt-assistant-spacer'), clearBtn, collapseBtn)
   const log = el('div', 'lt-assistant-log')
   log.setAttribute('role', 'log')
   log.tabIndex = 0
@@ -296,13 +313,18 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   editorFile.hidden = true
   const editorSave = button('lt-btn lt-btn-sm lt-assistant-save', '', () => void saveInstructions(editorText.value))
   const editorClear = button('lt-btn lt-btn-sm', '', () => {
-    editorText.value = ''
+    editorText.value = draft = ''
     void saveInstructions('')
   })
   const editorActions = el('div', 'lt-assistant-actions')
   editorActions.append(editorSave, editorClear)
   editor.append(editorLabel, editorHelp, editorText, editorFile, editorActions)
-  root.append(resizer, header, editor, log, chipsRow, menu, inputRow)
+  const keyEditor = el('div', 'lt-assistant-keys')
+  keyEditor.hidden = true
+  /** What was typed into the instructions box and not saved; kept while the box is closed. */
+  let draft: string | null = null
+  editorText.addEventListener('input', () => (draft = editorText.value))
+  root.append(resizer, header, editor, keyEditor, log, chipsRow, menu, inputRow)
   sendBtn.disabled = true
 
   function renderModes(): void {
@@ -409,6 +431,8 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
 
   function openInstructions(): void {
     if (!open) setOpen(true)
+    keyEditor.hidden = true
+    keysBtn.setAttribute('aria-expanded', 'false')
     editor.hidden = false
     log.hidden = true
     void checkFile()
@@ -417,7 +441,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     void readBox().then(
       (text) => {
         lockEditor(false)
-        editorText.value = text
+        editorText.value = draft ?? text
         editorText.focus()
       },
       (err: Error) => deps.showToast(err.message, 'error')
@@ -440,8 +464,88 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       return
     }
     boxActive = Boolean(text.trim())
+    draft = null
     deps.showToast(uiText('chatInstructionsSaved'), 'success')
     closeInstructions()
+  }
+
+  // ---------------------------------------------------------------- API keys
+
+  /** The frame only ever writes and deletes a key; it never asks for one back. */
+  async function changeKey(agent: ApiChoice, value: string | null): Promise<void> {
+    const name = `api_key_${agent.id}`
+    try {
+      if (!orca.secrets) throw new Error('unavailable')
+      if (value === null) await orca.secrets.delete(name)
+      else await orca.secrets.set(name, value)
+    } catch {
+      // The host's message is not shown: it may quote the value.
+      deps.showToast(uiText('chatKeyFailed', { name: agent.name }), 'error')
+      return
+    }
+    deps.showToast(uiText(value === null ? 'chatKeyRemoved' : 'chatKeySaved', { name: agent.name }), 'success')
+    await loadAgents(true)
+    // A provider that just got its key is the one the user wants.
+    const added = value === null ? undefined : agentOf(agent.id)
+    if (added?.available) choose(choiceFor(added, prefs[added.id]?.model ?? '', prefs[added.id]?.effort ?? ''))
+    else {
+      settleChoice()
+      renderPickers()
+    }
+    if (!keyEditor.hidden) renderKeys(value === null ? agent.id : '')
+  }
+
+  function renderKeys(focus = ''): void {
+    const rows = (agents ?? []).filter((a): a is ApiChoice => Boolean(a.api) && a.id !== 'ollama')
+    keyEditor.replaceChildren(el('div', 'lt-assistant-note', uiText('chatKeysHelp')))
+    for (const agent of rows) {
+      const row = el('form', 'lt-assistant-key')
+      row.dataset.agent = agent.id
+      const field = el('input')
+      field.type = 'password'
+      field.autocomplete = 'off'
+      field.spellcheck = false
+      field.maxLength = 500
+      field.id = `lt-assistant-key-${agent.id}`
+      field.placeholder = uiText(agent.hasKey ? 'chatKeyStored' : 'chatKeyNone')
+      const label = el('label', '', agent.name)
+      label.htmlFor = field.id
+      const save = el('button', 'lt-btn lt-btn-sm', uiText(agent.hasKey ? 'chatKeyReplace' : 'chatKeyAdd'))
+      save.type = 'submit'
+      row.append(label, field, save)
+      if (agent.hasKey) row.append(button('lt-btn lt-btn-sm lt-assistant-key-remove', uiText('chatKeyRemove'), () => void changeKey(agent, null)))
+      row.addEventListener('submit', (e) => {
+        e.preventDefault()
+        const value = field.value.trim()
+        if (!value) return field.focus()
+        field.value = ''
+        if (/^[\x21-\x7e]+$/.test(value)) void changeKey(agent, value)
+        else deps.showToast(uiText('chatKeyInvalid'), 'error')
+      })
+      keyEditor.append(row)
+      if (agent.id === focus) field.focus()
+    }
+  }
+
+  function openKeys(agent = ''): void {
+    if (!open) setOpen(true)
+    editor.hidden = true
+    renderInstructions()
+    keyEditor.hidden = false
+    log.hidden = true
+    keysBtn.setAttribute('aria-expanded', 'true')
+    void loadAgents().then(() => {
+      if (!keyEditor.hidden) renderKeys(agent || 'anthropic-api')
+    })
+  }
+
+  function closeKeys(): void {
+    // Anything half typed goes with the fields.
+    keyEditor.replaceChildren()
+    keyEditor.hidden = true
+    log.hidden = false
+    keysBtn.setAttribute('aria-expanded', 'false')
+    input.focus()
   }
 
   // ---------------------------------------------------------------- agents & models
@@ -449,10 +553,12 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   const agentOf = (id: string) => agents?.find((a) => a.id === id)
   const modelOf = () => agentOf(choice.agent)?.models.find((m) => m.id === choice.model)
 
-  function loadAgents(): Promise<void> {
-    if (agents) return Promise.resolve()
+  function loadAgents(refresh = false): Promise<void> {
+    if (agents && !refresh) return Promise.resolve()
+    // A listing already on its way was asked before the keys changed.
+    if (refresh && agentsLoading) return agentsLoading.then(() => loadAgents(true))
     agentsLoading ??= orca.plugin
-      .request('chat.agents', {}, { timeoutMs: 45_000 })
+      .request('chat.agents', refresh ? { refresh: true } : {}, { timeoutMs: 45_000 })
       .then((res) => {
         agents = res.agents
         fileActive = Boolean(res.instructionsFile)
@@ -467,18 +573,23 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     return agentsLoading
   }
 
-  /** The provider's remembered model and effort when still listed, else its default. */
+  /** Each request is paid for, so Lumen never picks such a provider or its model by itself. */
+  const billed = (a: ChatAgentChoice) => a.api === true && a.id !== 'ollama'
+
+  /** The provider's remembered model and effort when still listed, else its default (none when billed). */
   function choiceFor(agent: ChatAgentChoice, model: string, effort: string): Choice {
-    const found = agent.models.find((m) => m.id === model) ?? agent.models.find((m) => m.isDefault) ?? agent.models[0]
+    let found = agent.models.find((m) => m.id === model)
+    if (!billed(agent)) found ??= agent.models.find((m) => m.isDefault) ?? agent.models[0]
     const kept = found?.efforts.some((e) => e.value === effort) ? effort : ''
-    return { agent: agent.id, model: found?.id ?? '', effort: kept }
+    // With no list to check against, a remembered id is kept for next time.
+    return { agent: agent.id, model: found?.id ?? (billed(agent) && !agent.models.length ? model : ''), effort: kept }
   }
 
   /** Keeps the saved choice when it is still listed, else the first installed agent's default model. */
   function settleChoice(): void {
     if (!agents) return
     let agent = agentOf(choice.agent)
-    if (!agent?.available) agent = agents.find((a) => a.available) ?? agent ?? agents[0]
+    if (!agent?.available) agent = agents.find((a) => a.available && !billed(a)) ?? agent ?? agents[0]
     if (!agent) return
     const last = agent.id === choice.agent ? choice : prefs[agent.id]
     choice = choiceFor(agent, last?.model ?? '', last?.effort ?? '')
@@ -496,15 +607,28 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     select.value = value
   }
 
+  const needsKey = (a: ChatAgentChoice) => a.api === true && a.id !== 'ollama' && !a.hasKey
+
+  function providerLabel(a: ChatAgentChoice): string {
+    if (needsKey(a)) return uiText('chatAddKey', { name: a.name })
+    if (a.error === 'bad_key') return uiText('chatKeyRefused', { name: a.name })
+    if (a.available) return a.name
+    return uiText(a.id === 'ollama' ? 'chatNotRunning' : 'chatNotInstalled', { name: a.name })
+  }
+
   function renderPickers(): void {
     const providers = (agents ?? []).map((a) => ({
       value: a.id,
-      label: a.available ? a.name : uiText('chatNotInstalled', { name: a.name }),
-      disabled: !a.available
+      label: providerLabel(a),
+      disabled: !a.available && !needsKey(a)
     }))
     fill(providerSelect, providers, choice.agent)
-    const models = agentOf(choice.agent)?.models ?? []
-    const listed = models.length ? models.map((m) => ({ value: m.id, label: m.label })) : [{ value: '', label: uiText('chatDefault') }]
+    const agent = agentOf(choice.agent)
+    const listed = (agent?.models ?? []).map((m) => ({ value: m.id, label: m.label }))
+    if (agent && billed(agent)) {
+      if (!choice.model) listed.unshift({ value: '', label: uiText('chatChooseModel') })
+      else if (!listed.length) listed.push({ value: choice.model, label: choice.model })
+    } else if (!listed.length) listed.push({ value: '', label: uiText('chatDefault') })
     fill(modelSelect, listed, choice.model)
     const efforts = [{ value: '', label: uiText('chatDefault') }, ...(modelOf()?.efforts ?? [])]
     fill(effortSelect, efforts.map((e) => ({ value: e.value, label: `${uiText('chatEffort')}: ${e.label}` })), choice.effort)
@@ -520,6 +644,11 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   providerSelect.addEventListener('change', () => {
     const agent = agentOf(providerSelect.value)
     if (!agent) return
+    if (needsKey(agent)) {
+      providerSelect.value = choice.agent
+      openKeys(agent.id)
+      return
+    }
     prefs[choice.agent] = { model: choice.model, effort: choice.effort }
     const last = prefs[agent.id]
     choose(choiceFor(agent, last?.model ?? '', last?.effort ?? ''))
@@ -549,12 +678,14 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     }
     const addText = (kind: ReplaceKind, from: number, to: number, label: string) => {
       const text = doc.sliceString(from, to)
+      const pre = doc.sliceString(Math.max(0, from - TARGET_CONTEXT_CHARS), from)
+      const post = doc.sliceString(to, Math.min(doc.length, to + TARGET_CONTEXT_CHARS))
       const l = lines(from, to)
       if (!dismissed.has(kind)) targetText += text
       out.push({
         kind,
         label,
-        target: { rel, from, text },
+        target: { rel, from, text, pre, post },
         build: async () => ({ kind, file: rel, lines: `${l.from}-${l.to}`, text })
       })
     }
@@ -643,7 +774,14 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       node.append(el('span', '', chip.label), remove)
       chipsRow.append(node)
     }
-    chipsRow.hidden = chipsRow.childElementCount === 0
+    const commands = el('span', 'lt-assistant-commands')
+    commands.append(...SLASH.map((name) => {
+      const quick = button('lt-btn lt-btn-sm', `/${name}`, () => void send(undefined, name))
+      quick.title = uiText(SLASH_KEYS[name])
+      return quick
+    }))
+    chipsRow.append(commands)
+    chipsRow.hidden = false
   }
 
   function refreshContext(): void {
@@ -667,6 +805,22 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
   }
 
   function updateMenu(): void {
+    // A command typed in full is left alone, so Enter sends it.
+    const slash = /^\/([a-z]*)$/.exec(input.value)?.[1]
+    if (slash !== undefined) {
+      const found = SLASH.filter((c) => c.startsWith(slash) && c !== slash)
+      menu.replaceChildren(
+        ...found.map((name) =>
+          button('lt-btn lt-btn-sm', `/${name} · ${uiText(SLASH_KEYS[name])}`, () => {
+            input.value = `/${name} `
+            menu.hidden = true
+            input.focus()
+          })
+        )
+      )
+      menu.hidden = found.length === 0
+      return
+    }
     const typed = /(?:^|\s)@(\w*)$/.exec(input.value.slice(0, input.selectionStart))?.[1]
     const names = typed === undefined ? [] : MENTIONS.filter((m) => m.startsWith(typed))
     menu.replaceChildren()
@@ -716,6 +870,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     e.stopPropagation()
     if (!menu.hidden) menu.hidden = true
     else if (!editor.hidden) closeInstructions()
+    else if (!keyEditor.hidden) closeKeys()
     else {
       setOpen(false)
       deps.getView().focus()
@@ -1189,14 +1344,28 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     }
   }
 
-  async function send(question?: 'chatFixWhy' | 'chatFixSetup'): Promise<void> {
+  async function send(question?: 'chatFixWhy' | 'chatFixSetup', quick?: Slash): Promise<void> {
     if (busy || !ready) return
-    const taken = takeMentions(input.value, true)
-    for (const m of taken.mentions) addMention(m)
-    const typed = taken.value.trim()
-    const text = question ? uiText(question) : typed || (mode === 'fix' ? uiText('chatFixDefault') : '')
-    input.value = typed
-    if (!text) return
+    // A chip or a ready question leaves the draft alone, mentions included.
+    const taken = question || quick ? null : takeMentions(input.value, true)
+    for (const m of taken?.mentions ?? []) addMention(m)
+    const typed = taken?.value.trim() ?? ''
+    // A quick chip sends its command and leaves what is in the box.
+    const slash = question ? null : quick ? { command: quick, rest: '' } : parseSlash(typed)
+    const shown = quick ? `/${quick}` : question ? uiText(question) : typed || (mode === 'fix' ? uiText('chatFixDefault') : '')
+    if (taken) input.value = typed
+    menu.hidden = true
+    if (!shown) return
+    if (slash?.command === 'fix') mode = 'fix'
+    else if (slash && (mode === 'fix' || slash.command === 'explain' || slash.command === 'cite')) mode = 'chat'
+    if (slash) renderModes()
+    if (slash?.command === 'cite') addMention('cite')
+    if ((slash?.command === 'shorten' || slash?.command === 'formal') && !chips().some((c) => c.kind === 'selection' || c.kind === 'section')) {
+      deps.showToast(uiText('chatCmdNeedsText', { name: `/${slash.command}` }), 'info')
+      return
+    }
+    const text = slash?.command === 'fix' ? slash.rest || uiText('chatFixDefault') : shown
+    const asked = slash && slash.command !== 'fix' ? [SLASH_PROMPTS[slash.command], slash.rest].filter(Boolean).join('\n') : text
     setOpen(true)
     const mine = generation
     cancelled = false
@@ -1207,7 +1376,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       // Taken before any await, so the chips and the Apply targets are what was on screen.
       const picked = mode === 'fix' ? [] : chips()
       // Cleared now, so what is typed while the context loads is not wiped. A ready question keeps the draft.
-      if (!question) {
+      if (!question && !quick) {
         input.value = ''
         input.rows = 1
       }
@@ -1219,17 +1388,15 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       }
       const blocks = (await Promise.all(picked.map((c) => c.build().catch(() => null)))).flatMap((b) => b ?? [])
       if (mine !== generation || destroyed) return
+      // What did not fit whole was not all seen by the model: it may not be edited or replaced.
+      const whole = fitContext(blocks).whole
       const targets: Targets = {}
       for (const c of picked) {
-        // Text too long to send whole was not all seen by the model, so nothing may replace it.
-        if (!c.target || c.target.text.length > MAX_BLOCK_CHARS) continue
+        if (!c.target || !whole.some((b) => b.kind === c.kind)) continue
         if (c.kind === 'selection' || c.kind === 'section') targets[c.kind] = c.target
       }
-      // Only a file the model saw whole may be edited.
-      const sent = new Map(
-        blocks.flatMap((b) => (b.kind === 'file' && b.file && b.text.length <= MAX_BLOCK_CHARS ? [[b.file, b.text] as const] : []))
-      )
-      const full = buildPrompt(edit ? `${EDIT_INSTRUCTIONS}\n\n${text}` : text, blocks, messages)
+      const sent = new Map(whole.flatMap((b) => (b.kind === 'file' && b.file ? [[b.file, b.text] as const] : [])))
+      const full = buildPrompt(edit ? `${EDIT_INSTRUCTIONS}\n\n${asked}` : asked, blocks, messages)
       const name = agentOf(choice.agent)?.name ?? choice.agent
       reply = { role: 'assistant', text: '', label: modelOf()?.label ?? name, targets, edit }
       messages.push({ role: 'user', text, chips: picked.map((c) => c.label) }, reply)
@@ -1250,7 +1417,7 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
       const failed = reply as Message | null
       if (failed) failed.error = { code: 'failed', message, name: agentOf(choice.agent)?.name ?? choice.agent, agent: choice.agent }
       else {
-        input.value = input.value ? `${text}\n${input.value}` : text
+        if (!question && !quick) input.value = input.value ? `${shown}\n${input.value}` : shown
         deps.showToast(message, 'error')
       }
     } finally {
@@ -1333,6 +1500,9 @@ export function createAssistantPanel(deps: AssistantDeps): AssistantPanel {
     editorFile.textContent = uiText('chatInstructionsFile', { path: INSTRUCTIONS_FILE })
     editorSave.textContent = uiText('chatInstructionsSave')
     editorClear.textContent = uiText('chatInstructionsClear')
+    keysBtn.textContent = uiText('chatKeysButton')
+    keyEditor.setAttribute('aria-label', uiText('chatKeysButton'))
+    if (!keyEditor.hidden) renderKeys()
     renderInstructions()
     resizer.setAttribute('aria-label', uiText('chatResize'))
     providerSelect.setAttribute('aria-label', uiText('chatProvider'))

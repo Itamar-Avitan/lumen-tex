@@ -2,6 +2,21 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.5.0] - 2026-12-31
+
+### Added
+- **Your own API keys** (`worker/chat/api.ts`): Anthropic, OpenAI, Gemini, OpenRouter and local Ollama in the Assistant's provider picker, with streaming, Stop, token counts, model lists fetched from each provider, and effort where the list states it. A key editor in the panel adds, replaces and removes keys (Orca plugin secrets). API use is billed by the provider, and no billed provider or model is ever chosen for you. No new plugin permissions.
+- **Slash commands** `/shorten`, `/formal`, `/explain`, `/cite`, `/fix`, listed when you type `/`, also as chips.
+
+### Fixed
+- Stopping Codex before it answers gives it five seconds to save a refreshed login. A run that reports a tool is killed at once.
+- Apply and Edit no longer pick another copy of a short selection.
+- Long replies are stopped after five minutes of silence (30 minutes in total), not five minutes in total.
+- Many large context chips no longer make the message "too large".
+- Unsaved writing instructions are kept when the box is closed.
+- Fix counts errors past the first 100, names the main file among those to save, and no longer loses the rebuild it is waiting for while you type.
+- Undoing a suggestion removes its Review entry instead of leaving it orphaned; redo brings it back.
+
 ## [1.4.2] - 2026-12-31
 
 ### Added

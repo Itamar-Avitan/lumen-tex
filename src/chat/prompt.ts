@@ -8,6 +8,27 @@ export interface ReplaceTarget {
   rel: string
   from: number
   text: string
+  /** The characters around it, which tell equal copies apart. */
+  pre?: string
+  post?: string
+}
+
+export const TARGET_CONTEXT_CHARS = 32
+export const SLASH = ['shorten', 'formal', 'explain', 'cite', 'fix'] as const
+export type Slash = (typeof SLASH)[number]
+
+/** What a command asks of the model. /fix is not here: it runs Fix mode. */
+export const SLASH_PROMPTS: Record<Exclude<Slash, 'fix'>, string> = {
+  shorten: 'Make this text shorter and tighter. Keep its meaning, claims, citations, labels and LaTeX commands. Give the rewrite as a replacement.',
+  formal: 'Rewrite this text in a more formal academic register. Keep its meaning, claims, citations, labels and LaTeX commands. Give the rewrite as a replacement.',
+  explain: 'Explain this in plain words: what it says, and what any mathematics or notation in it means. Do not propose a replacement.',
+  cite: 'Suggest where this text needs citations, using only keys that exist in the bibliography given here. Never invent a key or a reference; say which claims no listed entry supports.'
+}
+
+export function parseSlash(input: string): { command: Slash; rest: string } | null {
+  const m = /^\/([a-z]+)(?:\s+([\s\S]*))?$/.exec(input.trim())
+  const command = SLASH.find((c) => c === m?.[1])
+  return command ? { command, rest: m![2] ?? '' } : null
 }
 
 export interface ContextBlock {
@@ -24,6 +45,26 @@ export interface ChatTurn {
 
 export const MAX_BLOCK_CHARS = 150_000
 export const MAX_HISTORY_CHARS = 40_000
+/** All context blocks together. With history and instructions this stays under the worker's prompt cap. */
+export const MAX_CONTEXT_CHARS = 480_000
+
+/** The blocks that fit whole. One that does not is cut, or dropped when nothing is left; either way it was not sent. */
+export function fitContext(context: readonly ContextBlock[]): { blocks: ContextBlock[]; whole: ContextBlock[] } {
+  let left = MAX_CONTEXT_CHARS
+  const blocks: ContextBlock[] = []
+  const whole: ContextBlock[] = []
+  for (const block of context) {
+    const room = Math.min(left, MAX_BLOCK_CHARS)
+    if (block.text.length <= room) {
+      blocks.push(block)
+      whole.push(block)
+    } else if (room > 1000 || (room > 0 && left === MAX_CONTEXT_CHARS)) {
+      blocks.push({ ...block, text: `${block.text.slice(0, room)}\n[truncated]` })
+    } else continue
+    left -= Math.min(block.text.length, room)
+  }
+  return { blocks, whole }
+}
 
 /** Stops document text from closing the tag it sits in. */
 const fence = (text: string) => text.replace(/<\/(context|history|turn)\b/gi, '<\\/$1')
@@ -40,15 +81,13 @@ export function buildPrompt(message: string, context: readonly ContextBlock[], h
     turns.unshift(`<turn role="${turn.role}">\n${fence(turn.text)}\n</turn>`)
   }
   if (turns.length) parts.push(`<history>\n${turns.join('\n')}\n</history>`)
-  for (const block of context) {
+  for (const block of fitContext(context).blocks) {
     const attrs = [
       `kind="${block.kind}"`,
       ...(block.file ? [`file="${block.file.replace(/["<>\r\n]/g, '')}"`] : []),
       ...(block.lines ? [`lines="${block.lines}"`] : [])
     ]
-    const cut = block.text.length > MAX_BLOCK_CHARS
-    const text = cut ? `${block.text.slice(0, MAX_BLOCK_CHARS)}\n[truncated]` : block.text
-    parts.push(`<context ${attrs.join(' ')}>\n${fence(text)}\n</context>`)
+    parts.push(`<context ${attrs.join(' ')}>\n${fence(block.text)}\n</context>`)
   }
   parts.push(message)
   return parts.join('\n\n')
@@ -116,10 +155,20 @@ export function parseReply(reply: string): ReplySegment[] {
 export function locateTarget(doc: string, target: ReplaceTarget, code: string): { from: number; to: number; insert: string } | null {
   const { text } = target
   if (!text) return null
+  const { pre = '', post = '' } = target
+  const surrounded = (at: number) => doc.slice(Math.max(0, at - pre.length), at) === pre && doc.startsWith(post, at + text.length)
   let from = target.from
-  if (doc.slice(from, from + text.length) !== text) {
-    from = doc.indexOf(text)
-    if (from < 0 || doc.indexOf(text, from + 1) >= 0) return null
+  if (!doc.startsWith(text, from) || !surrounded(from)) {
+    const found: number[] = []
+    // shortcut: a short text in a long paper has many copies; stopping at 1000 refuses, which is safe.
+    for (let at = doc.indexOf(text); at >= 0 && found.length <= 1000; at = doc.indexOf(text, at + 1)) found.push(at)
+    // Moved text that occurs once is the same text; among several, only the surroundings can tell.
+    const same = found.length === 1 ? found : pre || post ? found.filter(surrounded) : []
+    if (same.length !== 1 || found.length > 1000) return null
+    from = same[0]
+    // A short text that is now the only copy may be another one; one side must still match.
+    const near = (pre && doc.slice(Math.max(0, from - pre.length), from) === pre) || (post && doc.startsWith(post, from + text.length))
+    if (text.length < TARGET_CONTEXT_CHARS && (pre || post) && !near) return null
   }
   // A selection of whole lines keeps its final newline.
   const insert = text.endsWith('\n') && !code.endsWith('\n') ? `${code}\n` : code

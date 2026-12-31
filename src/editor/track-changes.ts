@@ -482,6 +482,20 @@ export const trackHistory = invertedEffects.of((tr) => {
   return out
 })
 
+/** The marks an undo or redo took away or brought back, so Review can follow them. */
+export function historyDelta(transactions: readonly Transaction[]): { removed: string[]; added: string[] } | null {
+  const removed: string[] = []
+  const added: string[] = []
+  for (const tr of transactions) {
+    if (!tr.isUserEvent('undo') && !tr.isUserEvent('redo')) continue
+    const before = new Set(tr.startState.field(trackedField, false)?.list.map((r) => r.id))
+    const after = new Set(tr.state.field(trackedField, false)?.list.map((r) => r.id))
+    removed.push(...[...before].filter((id) => !after.has(id)))
+    added.push(...[...after].filter((id) => !before.has(id)))
+  }
+  return removed.length || added.length ? { removed, added } : null
+}
+
 export const trackTheme = EditorView.baseTheme({
   '.cm-lt-track-ins': {
     backgroundColor: 'var(--lt-track-ins-bg, rgba(26, 127, 55, 0.16))',

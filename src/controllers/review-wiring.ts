@@ -124,6 +124,8 @@ export interface ReviewWiringController {
   syncReviewToEditor(): void
   syncTrackedInActiveView(): void
   scheduleTrackedSync(): void
+  /** Removes the Review entry of a suggestion that was undone, and saves it again on redo. */
+  followHistory(delta: { removed: readonly string[]; added: readonly string[] }, rel: string, state: EditorState): Promise<void>
   /** Saves the pending suggestions held in any file's buffer to Review. */
   persistTracked(files: ReadonlyArray<{ rel: string; state: EditorState }>): Promise<void>
   hydrateBuffer(rel: string, view: Pick<EditorView, 'state' | 'dispatch'>): void
@@ -274,6 +276,27 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
         applyingTracked = false
       }
     }
+  }
+
+  /** Entries removed by an undo, which a redo brings back. */
+  const undone = new Set<string>()
+
+  async function followHistory(delta: { removed: readonly string[]; added: readonly string[] }, rel: string, state: EditorState): Promise<void> {
+    const pending = new Set(reviewState.suggestions.filter((s) => s.source === 'track' && s.status === 'pending').map((s) => s.id))
+    const gone = delta.removed.filter((id) => pending.has(id))
+    for (const id of gone) {
+      undone.add(id)
+      savedIds.delete(id)
+    }
+    const back = new Set(delta.added.filter((id) => undone.has(id)))
+    const ops: ReviewOp[] = [
+      ...gone.map((suggestionId) => ({ op: 'suggestion.delete' as const, suggestionId })),
+      ...(back.size ? serializeTracked(state, normRel(rel)) : [])
+        .filter((s) => back.has(s.id))
+        .map((suggestion) => ({ op: 'suggestion.create' as const, suggestion }))
+    ]
+    for (const id of back) undone.delete(id)
+    await applyReviewOps(ops)
   }
 
   /** A buffer loaded off screen gets the saved marks too, so an edit cannot run over a pending one. */
@@ -1137,6 +1160,7 @@ export function createReviewWiringController(deps: ReviewWiringDeps): ReviewWiri
     syncReviewToEditor,
     syncTrackedInActiveView,
     scheduleTrackedSync,
+    followHistory,
     persistTracked,
     hydrateBuffer,
     loadReviewState,

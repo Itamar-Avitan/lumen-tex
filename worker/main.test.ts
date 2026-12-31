@@ -160,6 +160,14 @@ test('worker/main.ts handles latex.attach, latex.update, latex.compile, latex.di
       sessionId: attached.sessionId
     })) as { status: string; issues: unknown[]; engine: string }
     assert.equal(diag.engine, 'pdflatex')
+
+    const report = (await worker.request('latex.report', { sessionId: attached.sessionId })) as {
+      issues: Array<{ severity: string }>
+      errorCount: number
+      warningCount: number
+    }
+    assert.equal(report.errorCount, report.issues.filter((i) => i.severity === 'error').length)
+    assert.equal(typeof report.warningCount, 'number')
     assert.ok(Array.isArray(diag.issues))
 
     // If TeX is installed locally and produced a PDF, verify latex.chunk streams valid PDF bytes

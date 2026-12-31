@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { buildPrompt, headingLines, locateTarget, parseReply, sectionRange, takeMentions } from './prompt'
+import { buildPrompt, fitContext, headingLines, locateTarget, MAX_BLOCK_CHARS, MAX_CONTEXT_CHARS, parseSlash, parseReply, sectionRange, takeMentions } from './prompt'
 
 const DOC = '\\documentclass{article}\n\\begin{document}\n\\section{Intro}\nAlpha beta.\n\\subsection{Why}\nBecause.\n\\section{Method}\nGamma.\n\\end{document}\n'
 
@@ -64,4 +64,35 @@ test('@mentions are taken out once finished', () => {
   assert.deepEqual(takeMentions('@cite'), { value: '@cite', mentions: [] })
   assert.deepEqual(takeMentions('why @outline', true), { value: 'why ', mentions: ['outline'] })
   assert.deepEqual(takeMentions('a@file.com ', true).mentions, [])
+})
+
+test('a short selection is found by its surroundings, not by a shifted offset', () => {
+  const doc = 'see the dog and the cat'
+  const target = { rel: 'a.tex', from: 16, text: 'the', pre: 'see the dog and ', post: ' cat' }
+  assert.equal(locateTarget(doc, target, 'a')?.from, 16)
+  // Eight characters typed before it put the first "the" at the saved offset.
+  const shifted = `oh well ${'x'.repeat(4)}${doc}`
+  assert.equal(shifted.slice(16, 19), 'the')
+  assert.equal(locateTarget(shifted, target, 'a')?.from, 28, 'the copy with the same surroundings, not the one at the offset')
+  assert.equal(locateTarget(shifted.replace('and the cat', 'and a cat'), target, 'a'), null)
+  const later = { rel: 'a.tex', from: 4, text: 'the', pre: 'see ', post: ' dog' }
+  assert.equal(locateTarget(`the ${doc}`, later, 'a')?.from, 8)
+  assert.equal(locateTarget('the the', { rel: 'a.tex', from: 1, text: 'the' }, 'a'), null)
+})
+
+test('the context has one total budget, and only whole blocks count as sent', () => {
+  const file = (name: string, size: number) => ({ kind: 'file' as const, file: name, text: 'x'.repeat(size) })
+  const all = ['a', 'b', 'c', 'd', 'e'].map((n) => file(n, MAX_BLOCK_CHARS))
+  const { blocks, whole } = fitContext(all)
+  assert.deepEqual(whole.map((b) => b.file), ['a', 'b', 'c'])
+  assert.equal(blocks.length, 4)
+  assert.ok(blocks[3].text.endsWith('[truncated]'))
+  assert.ok(buildPrompt('m', all, []).length < MAX_CONTEXT_CHARS + 2000)
+  assert.equal(fitContext([file('huge', MAX_BLOCK_CHARS + 1)]).whole.length, 0)
+})
+
+test('slash commands are read only from the start of a message', () => {
+  assert.deepEqual(parseSlash(' /shorten  the intro\nplease '), { command: 'shorten', rest: 'the intro\nplease' })
+  assert.deepEqual(parseSlash('/fix'), { command: 'fix', rest: '' })
+  for (const not of ['/section{x}', '/nope', 'say /fix', '/fixes']) assert.equal(parseSlash(not), null, not)
 })

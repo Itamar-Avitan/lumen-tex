@@ -118,13 +118,97 @@ test('stop, timeout, output cap and a failed exit end a run', { skip: process.pl
   const stopped = startChatRun({ ...input, prompt: 'x', env: hang })
   stopped.stop()
   assert.equal(stopped.error?.code, 'stopped')
-  assert.equal((await finished(startChatRun({ ...input, prompt: 'x', env: hang, timeoutMs: 300 }))).error?.code, 'timeout')
+  assert.equal((await finished(startChatRun({ ...input, prompt: 'x', env: hang, idleMs: 300 }))).error?.code, 'timeout')
   const loud = await fakeCli('loud', `const l=JSON.stringify({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:'x'.repeat(50000)}}});for(let i=0;i<20;i++)console.log(l);setInterval(()=>{},1000)`)
   const capped = await finished(startChatRun({ ...input, prompt: 'x', env: loud }))
   assert.equal(capped.error?.code, 'too_large')
   assert.equal(capped.text.length, 200_000)
   const broken = await fakeCli('broken', `process.stderr.write('Error: Not logged in.');process.exit(1)`)
   assert.equal((await finished(startChatRun({ ...input, prompt: 'x', env: broken }))).error?.code, 'signed_out')
+})
+
+const alivePid = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+/** A fake CLI that writes its pid, ignores SIGTERM, then runs `then`. */
+const stubborn = async (name: string, then: string) => {
+  const pidFile = path.join(tmp, `${name}.pid`)
+  // `codex debug models` is asked before a run; it must answer and exit.
+  const env = await fakeCli(name, `if(process.argv[2]==='debug'){console.log('{"models":[{"slug":"m"}]}');process.exit(0)}require('fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.on('SIGTERM',()=>{});process.stdin.resume();${then};setInterval(()=>{},1000)`)
+  const pid = async () => {
+    for (;;) {
+      const n = Number(await fs.readFile(pidFile, 'utf8').catch(() => ''))
+      if (n) return n
+      await sleep(20)
+    }
+  }
+  return { env, pid }
+}
+
+test('a codex stopped before it answers may finish saving its login; shutdown does not wait', { skip: process.platform === 'win32' }, async () => {
+  const codex = { agent: 'codex' as const, model: '', effort: '', prompt: 'x', stopGraceMs: 600 }
+  const fake = await stubborn('codex-grace', '')
+  // An empty home of its own, so the real login is never linked.
+  const fakeEnv: NodeJS.ProcessEnv = { ...fake.env, HOME: tmp, CODEX_HOME: tmp }
+  await fs.rename(path.join(fakeEnv.PATH!, 'claude'), path.join(fakeEnv.PATH!, 'codex'))
+  const run = startChatRun({ ...codex, env: fakeEnv })
+  const pid = await fake.pid()
+  run.stop()
+  assert.equal(run.error?.code, 'stopped', 'the panel hears at once')
+  await sleep(250)
+  assert.ok(alivePid(pid), 'still running inside the grace time')
+  await sleep(2800)
+  assert.ok(!alivePid(pid), 'killed after it')
+})
+
+test('disposing the plugin kills a stopped codex that is still in its grace time', { skip: process.platform === 'win32', timeout: 15_000 }, async () => {
+  const fake = await stubborn('codex-dispose', '')
+  await fs.rename(path.join(fake.env.PATH!, 'claude'), path.join(fake.env.PATH!, 'codex'))
+  const env: NodeJS.ProcessEnv = { ...fake.env, HOME: tmp, CODEX_HOME: tmp }
+  const handlers = new Map<string, (i: any) => Promise<any>>()
+  const chat = registerChatHandlers(
+    { ...mockHost(), panels: { handle: (n: string, h: any) => (handlers.set(n, h), { dispose() {} }), post() {} }, host: { has: () => false, call: async () => null } } as never,
+    {
+      resolveSessionWorkspace: async () => null,
+      takeText: (i) => i.text,
+      invalid: (m) => new Error(m),
+      execOrcaCli: async () => ({ agents: [] }),
+      find: async () => ({ bin: 'x', path: '' }),
+      startRun: (i) => startChatRun({ ...i, env, stopGraceMs: 10_000 })
+    }
+  )
+  const { runId } = await handlers.get('chat.start')!({ agent: 'codex', model: '', effort: '', text: 'x', sessionId: 's' })
+  const pid = await fake.pid()
+  await handlers.get('chat.stop')!({ runId })
+  assert.equal((await handlers.get('chat.poll')!({ runId, from: 0 })).done, true)
+  chat.stopSession('s')
+  assert.ok(alivePid(pid), 'still in its grace time')
+  chat.dispose()
+  await sleep(500)
+  assert.ok(!alivePid(pid), 'killed with the plugin')
+})
+
+test('a run that reports a tool is force-killed at once', { skip: process.platform === 'win32' }, async () => {
+  const init = JSON.stringify({ type: 'system', subtype: 'init', tools: ['Bash'], mcp_servers: [] })
+  const fake = await stubborn('unsafe', `console.log(${JSON.stringify(init)})`)
+  const run = await finished(startChatRun({ ...input, prompt: 'x', env: fake.env }))
+  assert.equal(run.error?.code, 'unsafe')
+  const pid = await fake.pid()
+  await sleep(500)
+  assert.ok(!alivePid(pid), 'no two seconds of grace')
+})
+
+test('a reply that keeps coming outlives the silence limit', { skip: process.platform === 'win32' }, async () => {
+  const line = JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } } })
+  const env = await fakeCli('steady', `let n=0;const t=setInterval(()=>{console.log(${JSON.stringify(line)});if(++n===12){console.log(JSON.stringify({type:'result',is_error:false,usage:{}}));clearInterval(t)}},100)`)
+  const run = await finished(startChatRun({ ...input, prompt: 'x', env, idleMs: 600 }))
+  assert.deepEqual([run.error, run.text.length], [null, 12])
 })
 
 test('the writing instructions file is followed through a link, capped and appended', { skip: process.platform === 'win32' }, async () => {

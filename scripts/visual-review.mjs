@@ -281,9 +281,9 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
       async keys() { return Array.from(storageMap.keys()); }
     },
     secrets: {
-      async get() { return null; },
-      async set() {},
-      async delete() {}
+      async get(key) { (window.__secretGets ||= []).push(key); return null; },
+      async set(key, value) { (window.__stored ||= {})[key] = value; },
+      async delete(key) { delete (window.__stored ||= {})[key]; }
     },
     host: {
       has() { return false; },
@@ -500,6 +500,8 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
             if (window.__failReviewApply) throw new Error('review folder is not writable');
             for (const op of data?.ops || []) {
               if (op.op === 'suggestion.create') reviewState.suggestions = [...reviewState.suggestions, op.suggestion];
+              if (op.op === 'suggestion.delete') reviewState.suggestions = reviewState.suggestions.filter((s) => s.id !== op.suggestionId);
+              window.__pendingSuggestions = () => reviewState.suggestions.filter((s) => s.status === 'pending').length;
               if (op.op === 'suggestion.setStatus') reviewState.suggestions = reviewState.suggestions.map((s) => (s.id === op.suggestionId ? { ...s, status: op.status } : s));
             }
             window.__lumenHarness.emitPlugin('review.changed', { hostKey: 'local', workspaceId: 'ws-harness', projectDir: '/tmp/lumen-harness' });
@@ -641,12 +643,21 @@ function buildHarnessHtml(initialTex, initialReviewState, pdfBase64) {
             return { ok: true, mode: data?.targetSessionId ? 'sent' : 'launched', terminalId: 'orca_session_id:demo', requestId: 'req-demo', message: 'Launched claude on lab-station.' };
           case 'chat.agents': {
             const efforts = [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }];
+            const api = window.__api ? [['anthropic-api', 'Anthropic API'], ['openai-api', 'OpenAI API'], ['gemini-api', 'Gemini API'], ['openrouter-api', 'OpenRouter'], ['ollama', 'Ollama (local)']].map(([id, name]) => {
+              const hasKey = Boolean(window.__stored?.['api_key_' + id]);
+              return { id, name, api: true, hasKey, available: hasKey, models: hasKey ? [{ id: 'model-from-' + id, label: 'Model from ' + name, efforts: [] }] : [] };
+            }) : [];
             return { agents: [
-              { id: 'claude', name: 'Claude', available: true, models: [{ id: 'claude-sonnet-5-6', label: 'Sonnet 5.6', isDefault: true, efforts }] },
-              { id: 'codex', name: 'Codex', available: true, models: [{ id: 'gpt-6-luna', label: 'GPT-6-Luna', isDefault: true, efforts }] },
-              { id: 'antigravity', name: 'Antigravity', available: true, models: [{ id: 'gemini-4-carbon', label: 'Gemini Carbon', isDefault: true, efforts }] }
+              { id: 'claude', name: 'Claude', available: !window.__noCli, models: [{ id: 'claude-sonnet-5-6', label: 'Sonnet 5.6', isDefault: true, efforts }] },
+              { id: 'codex', name: 'Codex', available: !window.__noCli, models: [{ id: 'gpt-6-luna', label: 'GPT-6-Luna', isDefault: true, efforts }] },
+              { id: 'antigravity', name: 'Antigravity', available: !window.__noCli, models: [{ id: 'gemini-4-carbon', label: 'Gemini Carbon', isDefault: true, efforts }] },
+              ...api
             ], instructionsFile: Boolean(window.__instructionsFile) };
           }
+          case 'latex.text':
+            (window.__texts ||= {})[data.uploadId] ||= [];
+            window.__texts[data.uploadId][data.index] = data.part;
+            return { ok: true };
           case 'chat.start':
             window.__lastChatStart = data;
             if (window.__editReplies?.length) window.__editReply = window.__editReplies.shift();
@@ -1459,19 +1470,25 @@ with sync_playwright() as p:
             page.wait_for_timeout(150)
 
     # Figure Peek hover check (hover over .cm-rt-ref or fig:setup token)
-    ref_pos = page.evaluate("""() => {
+    ref_pos = page.evaluate("""async () => {
       const chips = Array.from(document.querySelectorAll('.cm-rt-ref'));
       const chip = chips[chips.length - 1];
       if (chip) {
         chip.scrollIntoView({ block: 'center' });
-        const r = chip.getBoundingClientRect();
+        // The editor re-measures on the next frames; a position read before that can be stale.
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+        const r = document.querySelectorAll('.cm-rt-ref')[chips.length - 1].getBoundingClientRect();
         return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
       }
       return null;
     }""")
     if ref_pos:
         page.mouse.move(ref_pos["x"], ref_pos["y"])
-        page.wait_for_timeout(550)
+        # Hover delay plus an image that loads afterwards: wait for the result, not for a fixed time.
+        try:
+            page.wait_for_selector('.cm-lt-hover-tooltip .lt-pdf-peek-img', timeout=5000)
+        except Exception:
+            pass
         peek_info = page.evaluate("""() => {
           const tip = document.querySelector('.cm-lt-hover-tooltip');
           return {
@@ -3380,7 +3397,153 @@ with sync_playwright() as p:
     cp.wait_for_selector(".lt-assistant-card button", timeout=15000)
     cp.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
     record("chat_no_apply_for_truncated_selection", cp.locator(".lt-assistant-apply").count() == 0, f"apply={cp.locator('.lt-assistant-apply').count()}")
+
+    # ---- Stress: a very long paper, many rapid sends and Stops, tab switches mid-run
+    cp.locator(".cm-editor:visible .cm-content").first.click()
+    cp.keyboard.press("Meta+a" if sys.platform == "darwin" else "Control+a")
+    # 700 KB in 1,400 lines: far over the cap, without making the browser insert a huge number of DOM lines.
+    cp.keyboard.insert_text(("\\section{Part}\n" + "word " * 200 + "\n") * 700)
+    cp.wait_for_timeout(800)
+    cp.get_by_role("button", name="Edit", exact=True).last.click()
+    area = cp.locator(".lt-assistant-input textarea")
+    cp.get_by_role("button", name="Clear chat").click()
+    cp.evaluate("() => { window.__lastChatStart = null }")
+    area.fill("tighten")
+    started_at = time.time()
+    area.press("Enter")
+    cp.wait_for_function("() => window.__lastChatStart", timeout=15000)
+    cp.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=15000)
+    took = round(time.time() - started_at, 2)
+    size = cp.evaluate("() => { const s = window.__lastChatStart; return (s.text ?? (window.__texts?.[s.textId] || []).join('')).length }")
+    record("stress_very_long_paper_stays_under_the_prompt_cap", 0 < size < 600000 and took < 10, json.dumps({"promptChars": size, "seconds": took}))
+    cp.get_by_role("button", name="Chat", exact=True).last.click()
+    cp.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
+    cp.evaluate("() => { window.__chatStopped = false }")
+    for i in range(30):
+        cp.evaluate("() => { window.__chatStopped = false }")
+        area.fill(f"keep going {i}")
+        area.press("Enter")
+        cp.locator(".lt-assistant-send").click()
+        cp.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
+    last_msg = cp.locator(".lt-assistant-msg").last.inner_text()
+    record("stress_rapid_send_and_stop", "Stopped." in last_msg and not cp.locator(".lt-assistant-send").is_disabled(), last_msg[-200:])
+    cp.evaluate("() => { window.__chatStopped = false }")
+    area.fill("keep going across tabs")
+    area.press("Enter")
+    cp.wait_for_selector(".lt-assistant-send.is-busy", timeout=3000)
+    tabs = cp.locator(".lt-file-tab[data-rel]")
+    for i in range(12):
+        if tabs.count() > 1:
+            tabs.nth(i % tabs.count()).click()
+    area.click()
+    cp.locator(".lt-assistant-send").click()
+    cp.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
+    record("stress_switching_files_mid_run", "Stopped." in cp.locator(".lt-assistant-msg").last.inner_text(), f"tabs={tabs.count()}")
     chat_ctx.close()
+
+    # ---- API providers, the key editor and slash commands (own context)
+    api_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    api_ctx.add_init_script("window.__api = true")
+    ap = api_ctx.new_page()
+    ap.on("pageerror", lambda err: console_errors.append(f"pageerror: {err}"))
+    logged = []
+    ap.on("console", lambda m: logged.append(m.text))
+    ap.goto(url, wait_until="domcontentloaded")
+    ap.wait_for_selector(".cm-editor .cm-content", timeout=15000)
+    ap.wait_for_timeout(900)
+    ap.keyboard.press("Alt+Shift+L")
+    ap.wait_for_selector(".lt-assistant.is-open .lt-assistant-model option", state="attached", timeout=5000)
+    provider = ap.locator(".lt-assistant-provider")
+    offered = provider.locator("option").all_inner_texts()
+    provider.select_option("openai-api")
+    ap.wait_for_selector("#lt-assistant-key-openai-api", timeout=3000)
+    record("api_provider_without_a_key_opens_the_key_editor", "OpenAI API — add key…" in offered and provider.input_value() == "claude" and "billed by the provider" in ap.locator(".lt-assistant-keys").inner_text(), json.dumps(offered))
+    def ashot(name):
+        path = os.path.join(out_dir, name)
+        ap.screenshot(path=path)
+        results["screenshots"].append(path)
+    ashot("harness-keys-light.png")
+    ap.evaluate("() => window.__lumenHarness.setTheme('dark')")
+    ap.wait_for_timeout(300)
+    ashot("harness-keys-dark.png")
+    ap.evaluate("() => window.__lumenHarness.setTheme('light')")
+    secret = "sk-harness-not-a-real-key"
+    field = ap.locator("#lt-assistant-key-openai-api")
+    field.fill(secret)
+    field.press("Enter")
+    ap.wait_for_selector(".lt-assistant-key[data-agent='openai-api'] .lt-assistant-key-remove", timeout=5000)
+    leaked = ap.evaluate("s => [document.documentElement.outerHTML.includes(s), [...document.querySelectorAll('input, textarea')].some(i => i.value.includes(s)), JSON.stringify(localStorage).includes(s), (window.__secretGets || []).some(k => k.startsWith('api_key_'))]", secret)
+    stored = ap.evaluate("() => window.__stored['api_key_openai-api']")
+    record("api_key_is_stored_and_never_shown_or_read_back", stored == secret and not any(leaked) and not any(secret in t for t in logged) and provider.input_value() == "openai-api", json.dumps(leaked))
+    ashot("harness-keys-stored-light.png")
+    model = ap.locator(".lt-assistant-model")
+    record("api_new_key_picks_no_model", model.input_value() == "" and "Choose a model" in model.locator("option").all_inner_texts(), json.dumps(model.locator("option").all_inner_texts()))
+    model.select_option("model-from-openai-api")
+    ap.set_viewport_size({"width": 600, "height": 800})
+    ap.wait_for_timeout(300)
+    over = ap.evaluate("() => { const k = document.querySelector('.lt-assistant-keys'); return k.scrollWidth - k.clientWidth }")
+    record("api_key_editor_fits_600", over <= 0, str(over))
+    ashot("harness-keys-600-light.png")
+    ap.set_viewport_size({"width": 1280, "height": 800})
+    ap.locator(".lt-assistant-key[data-agent='openai-api'] .lt-assistant-key-remove").click()
+    ap.wait_for_timeout(500)
+    record("api_key_remove", ap.evaluate("() => !('api_key_openai-api' in window.__stored)") and provider.input_value() == "claude", provider.input_value())
+    ap.locator(".lt-assistant-keys-btn").click()
+
+    # A CLI that is not found must not hand the next message to a stored, billed key.
+    bctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    bctx.add_init_script("window.__api = true; window.__noCli = true; window.__stored = { 'api_key_openai-api': 'sk-harness-not-a-real-key' }")
+    bp = bctx.new_page()
+    bp.goto(url, wait_until="domcontentloaded")
+    bp.wait_for_selector(".cm-editor .cm-content", timeout=15000)
+    bp.wait_for_timeout(900)
+    bp.keyboard.press("Alt+Shift+L")
+    bp.wait_for_selector(".lt-assistant.is-open .lt-assistant-model option", state="attached", timeout=5000)
+    picked = bp.locator(".lt-assistant-provider").input_value()
+    bp.locator(".lt-assistant-provider").select_option("openai-api")
+    record("billed_provider_is_never_a_fallback_or_given_a_model", picked == "claude" and bp.locator(".lt-assistant-model").input_value() == "", picked)
+    bctx.close()
+
+    box = ap.locator(".lt-assistant-input textarea")
+    ap.locator(".cm-editor:visible .cm-line", has_text="Representational alignment").first.click()
+    ap.keyboard.press("Home")
+    ap.keyboard.press("Shift+End")
+    ap.wait_for_timeout(350)
+    box.click()
+    box.type("/")
+    ap.wait_for_timeout(150)
+    listed = ap.locator(".lt-assistant-mentions button").all_inner_texts()
+    ashot("harness-slash-light.png")
+    box.type("sho")
+    box.press("Enter")
+    completed = box.input_value()
+    box.press("Enter")
+    ap.wait_for_selector(".lt-assistant-apply", timeout=8000)
+    sent = ap.evaluate("() => window.__lastChatStart.text")
+    bubble = ap.locator(".lt-assistant-user").last.inner_text()
+    record("slash_command_is_listed_completed_and_sent", len(listed) == 5 and completed == "/shorten " and "Make this text shorter" in sent and "/shorten" in bubble and "Make this text shorter" not in bubble, json.dumps({"listed": listed, "completed": completed}))
+    ap.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
+    box.fill("my draft")
+    ap.evaluate("() => { window.__lastChatStart = null }")
+    ap.locator(".lt-assistant-commands button", has_text="/explain").click()
+    ap.wait_for_function("() => window.__lastChatStart", timeout=5000)
+    record("quick_chip_sends_and_keeps_the_draft", "Explain this in plain words" in ap.evaluate("() => window.__lastChatStart.text") and box.input_value() == "my draft", box.input_value())
+    ashot("harness-commands-light.png")
+    ap.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
+    box.evaluate("n => { n.value = 'see @file please' }")
+    ap.evaluate("() => { window.__lastChatStart = null }")
+    ap.locator(".lt-assistant-commands button", has_text="/explain").click()
+    ap.wait_for_function("() => window.__lastChatStart", timeout=5000)
+    record("chip_leaves_mentions_in_the_draft", box.input_value() == "see @file please" and 'kind="file"' not in ap.evaluate("() => window.__lastChatStart.text"), box.input_value())
+    ap.wait_for_selector(".lt-assistant-send:not(.is-busy)", timeout=5000)
+    ap.get_by_role("button", name="Edit", exact=True).last.click()
+    ap.evaluate("() => { window.__lastChatStart = null }")
+    box.fill("/cite")
+    box.press("Enter")
+    ap.wait_for_function("() => window.__lastChatStart", timeout=5000)
+    pressed = ap.locator(".lt-assistant-toggle button[aria-pressed='true']").first.inner_text()
+    record("cite_is_sent_as_chat_even_from_edit", pressed == "Chat" and "<edit-mode>" not in ap.evaluate("() => window.__lastChatStart.text") and "SEARCH" not in ap.evaluate("() => window.__lastChatStart.text"), pressed)
+    api_ctx.close()
 
     # Nothing can be sent before the project has attached and its history is restored
     slow_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
@@ -3542,6 +3705,12 @@ with sync_playwright() as p:
     ep.wait_for_timeout(400)
     reopened = ep.locator(".lt-assistant-editor textarea").input_value() if ep.locator(".lt-assistant-editor").is_visible() else None
     record("instructions_open_from_command_palette", reopened == "Use British spelling.", json.dumps({"value": reopened}))
+    ep.locator(".lt-assistant-editor textarea").fill("Unsaved draft.")
+    ep.keyboard.press("Escape")
+    ep.locator(".lt-assistant-instructions").click()
+    ep.wait_for_timeout(300)
+    draft = ep.locator(".lt-assistant-editor textarea").input_value()
+    record("instructions_draft_survives_closing_the_box", draft == "Unsaved draft.", draft)
     ep.locator(".lt-assistant-editor").get_by_role("button", name="Clear").click()
     ep.wait_for_timeout(300)
     ask("Nothing to change.", "check again")
@@ -3681,13 +3850,32 @@ with sync_playwright() as p:
         p.screenshot(path=path)
         results["screenshots"].append(path)
 
+    ctx, p = fresh("Suggest first")
+    heading = line_of(p, "However, standard linear")
+    def pending():
+        return p.evaluate("() => window.__pendingSuggestions ? window.__pendingSuggestions() : null")
+    p.evaluate("() => window.__lumenHarness.emitPlugin('review.changed', { hostKey: 'local', workspaceId: 'ws-harness', projectDir: '/tmp/lumen-harness' })")
+    submit(p, "Shorter.\n" + block("main.tex", heading, "SUGGESTED SENTENCE."))
+    p.wait_for_selector(".lt-assistant-outcome", timeout=10000)
+    p.wait_for_timeout(500)
+    made = pending()
+    p.locator(".cm-editor:visible .cm-content").focus()
+    p.keyboard.press("Meta+z" if sys.platform == "darwin" else "Control+z")
+    p.wait_for_timeout(600)
+    undone = pending()
+    p.keyboard.press("Meta+Shift+z" if sys.platform == "darwin" else "Control+y")
+    p.wait_for_timeout(600)
+    redone = pending()
+    record("undo_of_a_suggestion_removes_its_review_entry", undone < made and redone == made and "SUGGESTED SENTENCE." in text_of(p), json.dumps({"made": made, "undone": undone, "redone": redone}))
+    ctx.close()
+
     ctx, p = fix_page("Write directly", [1, 0])
     heading = line_of(p, "However, standard linear")
     fix(p, "The macro is undefined.\n" + block("main.tex", heading, "FIXED SENTENCE."))
     log_text = done(p, "nothing left to fix")
     sent = p.evaluate("() => window.__lastChatStart.text")
     record("fix_sends_report_and_files", all(t in sent for t in ("<fix-mode>", 'kind="log"', 'kind="build"', 'kind="errors"', 'kind="file" file="main.tex"', "Fix the build errors.")), sent[:300])
-    record("fix_failing_then_passing_build_shows_each_step", all(t in log_text for t in ("Errors: 1, warnings: 0", "Round 1", "The macro is undefined.", "Errors left: 0", "Fix saved no files")) and log_text.index("The macro is undefined.") < log_text.index("Errors left: 0") and "FIXED SENTENCE." in text_of(p), log_text[-600:])
+    record("fix_failing_then_passing_build_shows_each_step", all(t in log_text for t in ("Errors: 1, warnings: 0", "Round 1", "The macro is undefined.", "Errors left: 0", "Fix saved no files", "Save to keep the changes to: main.tex")) and log_text.index("The macro is undefined.") < log_text.index("Errors left: 0") and "FIXED SENTENCE." in text_of(p), log_text[-600:])
     pshot(p, "harness-fix-fixed-light.png")
     p.evaluate("() => window.__lumenHarness.setTheme('dark')")
     p.wait_for_timeout(300)

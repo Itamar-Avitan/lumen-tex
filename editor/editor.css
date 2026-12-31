@@ -6848,6 +6848,14 @@ html.dark .lt-rail-avatar {
 .lt-assistant-toggle button[aria-pressed="true"], .lt-assistant-toggle button[aria-pressed="true"]:hover { background: var(--lt-primary); color: var(--lt-primary-fg, #fff); }
 .lt-assistant-editor { flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding: 6px 12px; }
 .lt-assistant-editor[hidden], .lt-assistant-log[hidden] { display: none; }
+.lt-assistant-keys { flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding: 6px 12px; }
+.lt-assistant-keys[hidden] { display: none; }
+.lt-assistant-key { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 90ch; }
+.lt-assistant-keys .lt-assistant-key label { flex: 0 0 120px; }
+.lt-assistant-key input { flex: 1 1 160px; min-width: 0; font: inherit; padding: 3px 8px; background: var(--lt-card); color: var(--lt-card-fg); border: 1px solid var(--lt-border); border-radius: var(--lt-radius); }
+.lt-assistant-key input:focus-visible { outline: 1px solid var(--lt-ring); outline-offset: 1px; }
+.lt-assistant-commands { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+.lt-assistant-commands .lt-btn { color: var(--lt-muted); }
 .lt-assistant-editor label { font-weight: 700; }
 .lt-assistant-editor textarea { flex: 1 0 64px; max-width: 90ch; resize: none; font: inherit; padding: 6px 8px; background: var(--lt-card); color: var(--lt-card-fg); border: 1px solid var(--lt-border); border-radius: var(--lt-radius); }
 .lt-assistant-editor textarea:focus-visible { outline: 1px solid var(--lt-ring); outline-offset: 1px; }

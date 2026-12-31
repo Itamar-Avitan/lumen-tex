@@ -11,9 +11,13 @@ export type ChatAgentId = 'claude' | 'codex' | 'antigravity'
 export const CHAT_AGENTS: readonly ChatAgentId[] = ['claude', 'codex', 'antigravity']
 const BINARIES: Record<ChatAgentId, string> = { claude: 'claude', codex: 'codex', antigravity: 'agy' }
 
-export type ChatErrorCode = 'missing' | 'signed_out' | 'timeout' | 'too_large' | 'unsafe' | 'stopped' | 'failed'
+export type ChatErrorCode = 'missing' | 'signed_out' | 'bad_key' | 'timeout' | 'too_large' | 'unsafe' | 'stopped' | 'failed'
 
-export const CHAT_TIMEOUT_MS = 5 * 60_000
+/** Silence this long ends a run; a reply that keeps coming may take up to the total. */
+export const CHAT_IDLE_MS = 5 * 60_000
+export const CHAT_TOTAL_MS = 30 * 60_000
+/** A codex stopped before it answered may be saving a refreshed login, so it gets this long first. */
+export const CODEX_STOP_GRACE_MS = 5_000
 export const MAX_REPLY_CHARS = 200_000
 /** Raw stdout cap; claude repeats the whole reply in several events. */
 export const MAX_STDOUT_BYTES = 8 * 1024 * 1024
@@ -403,7 +407,10 @@ export interface ChatRun {
   tokens: { input: number; output: number } | null
   /** Resolves on the next change. */
   changed(): Promise<void>
-  stop(): void
+  /** `now`: the worker is going away, so nothing may be left to a timer. */
+  stop(now?: boolean): void
+  /** Set while a stopped run's process is still being given time; resolves when it is gone. */
+  exited?: Promise<void>
 }
 
 export interface ChatRunInput {
@@ -414,7 +421,9 @@ export interface ChatRunInput {
   /** Writing instructions typed in the panel; the user's file is read here. */
   instructions?: string
   env?: NodeJS.ProcessEnv
-  timeoutMs?: number
+  idleMs?: number
+  maxMs?: number
+  stopGraceMs?: number
 }
 
 function killTree(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -427,11 +436,18 @@ function killTree(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
-export function startChatRun(input: ChatRunInput): ChatRun {
-  const env = input.env ?? process.env
-  let child: ChildProcess | null = null
+/** The shared life of a run, CLI or API: its text, its end, and the two timeouts. */
+export function createRun({
+  idleMs = CHAT_IDLE_MS,
+  maxMs = CHAT_TOTAL_MS,
+  onDone
+}: {
+  idleMs?: number
+  maxMs?: number
+  onDone(error: ChatErrorCode | null): void
+}) {
   let waiters: Array<() => void> = []
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let idle: ReturnType<typeof setTimeout> | undefined
   const wake = () => {
     for (const w of waiters.splice(0)) w()
   }
@@ -441,21 +457,22 @@ export function startChatRun(input: ChatRunInput): ChatRun {
     error: null,
     tokens: null,
     changed: () => new Promise((resolve) => (run.done ? resolve() : waiters.push(resolve))),
-    stop: () => {
-      fail('stopped', '')
-      // The worker may exit before the SIGKILL timer on shutdown.
-      if (child) killTree(child, 'SIGKILL')
-    }
+    stop: () => fail('stopped', '')
+  }
+  const total = setTimeout(() => fail('timeout', ''), maxMs)
+  total.unref?.()
+  function alive(): void {
+    clearTimeout(idle)
+    if (run.done) return
+    idle = setTimeout(() => fail('timeout', ''), idleMs)
+    idle.unref?.()
   }
   function finish(): void {
     if (run.done) return
     run.done = true
-    clearTimeout(timer)
-    if (child) {
-      const c = child
-      killTree(c, 'SIGTERM')
-      setTimeout(() => killTree(c, 'SIGKILL'), 2000).unref?.()
-    }
+    clearTimeout(idle)
+    clearTimeout(total)
+    onDone(run.error?.code ?? null)
     wake()
   }
   function fail(code: ChatErrorCode, message: string): void {
@@ -474,6 +491,39 @@ export function startChatRun(input: ChatRunInput): ChatRun {
     } else if (event.type === 'tokens') run.tokens = { input: event.input, output: event.output }
     else if (event.type === 'error') fail(event.code, event.message)
     else finish()
+  }
+  alive()
+  return { run, apply, fail, alive }
+}
+
+export function startChatRun(input: ChatRunInput): ChatRun {
+  const env = input.env ?? process.env
+  let child: ChildProcess | null = null
+  /** Codex has started on the answer, so its login is settled. */
+  let answering = false
+  let grace = 0
+  const { run, apply, fail, alive } = createRun({
+    idleMs: input.idleMs,
+    maxMs: input.maxMs,
+    onDone: (error) => {
+      const c = child
+      if (!c) return
+      // A tool run gets no chance to finish anything.
+      if (error === 'unsafe') return killTree(c, 'SIGKILL')
+      setTimeout(() => {
+        killTree(c, 'SIGTERM')
+        setTimeout(() => killTree(c, 'SIGKILL'), 2000).unref?.()
+      }, grace).unref?.()
+      if (!grace) killTree(c, 'SIGTERM')
+    }
+  })
+  run.stop = (now = false) => {
+    if (!now && input.agent === 'codex' && child && !answering && !run.done) grace = input.stopGraceMs ?? CODEX_STOP_GRACE_MS
+    const c = child
+    if (c && grace && !run.exited) run.exited = new Promise((resolve) => c.once('close', () => resolve()))
+    fail('stopped', '')
+    // The worker may exit before a kill timer on shutdown.
+    if (child && (now || !grace)) killTree(child, 'SIGKILL')
   }
 
   void (async () => {
@@ -521,6 +571,8 @@ export function startChatRun(input: ChatRunInput): ChatRun {
     child.stdout!.setEncoding('utf8')
     child.stderr!.setEncoding('utf8')
     child.stdout!.on('data', (chunk: string) => {
+      alive()
+      if (input.agent === 'codex' && chunk.includes('"item.')) answering = true
       bytes += Buffer.byteLength(chunk)
       if (bytes > MAX_STDOUT_BYTES) return fail('too_large', '')
       for (const event of parse(chunk)) apply(event)
@@ -542,7 +594,5 @@ export function startChatRun(input: ChatRunInput): ChatRun {
     child.stdin!.end(input.agent === 'antigravity' ? agyStdin(input.prompt) : input.prompt)
   })().catch((err) => fail('failed', err instanceof Error ? err.message : String(err)))
 
-  timer = setTimeout(() => fail('timeout', ''), input.timeoutMs ?? CHAT_TIMEOUT_MS)
-  timer.unref?.()
   return run
 }

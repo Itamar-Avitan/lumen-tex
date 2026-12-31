@@ -37,7 +37,7 @@ import { overleafStatus } from './review/overleaf'
 import { registerReviewHandlers } from './review/register'
 import { isReviewSidecarName, isReviewSidecarPath } from './review/store'
 import { applyReviewOps } from './review/store-v2'
-import { logExcerpt, shellEscapePossible } from './tex/fix-report'
+import { logExcerpt, rebuildAgain, shellEscapePossible } from './tex/fix-report'
 import { GENERATED } from './tex/compile'
 import { isInside, isInsidePosix, isSensitiveRelPath, normalizeHostKey, projectIdentityKey, relativeSegments, samePath } from './tex/paths'
 import { RootFinder } from './tex/picture/root'
@@ -180,6 +180,8 @@ interface BuildRecord {
   compiling: boolean
   startedRuns?: number
   doneRun?: number
+  /** The newest run number latex.recompile has promised. */
+  requestedRun?: number
   queued: boolean
   chain: number
   trigger: string | null
@@ -1494,7 +1496,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     changed(build)
     if (!build.queued) void uploadPdf(build)
     if (build.queued) {
-      if (build.chain < MAX_CHAINED_REBUILDS) void runBuild(build, { chained: true })
+      // A run someone asked for by number still has to happen, however long the chain is.
+      if (rebuildAgain(build.chain, MAX_CHAINED_REBUILDS, build.requestedRun ?? 0, run)) void runBuild(build, { chained: true })
       else {
         build.queued = false
         void uploadPdf(build)
@@ -2356,6 +2359,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     build.trigger = 'recompile'
     // The first run to start from here reads these overlays.
     const run = (build.startedRuns ?? 0) + 1
+    build.requestedRun = run
     scheduleBuild(build, 0)
     const state = snapshot(build)
     return state && { ...state, run }
@@ -2391,6 +2395,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       root: build.root,
       produced: Boolean(result?.produced),
       issues: (result?.issues ?? []).slice(0, 100).map((i) => ({ ...i, message: i.message.slice(0, 400) })),
+      // Counted before the cut, so Fix sees progress on a long list.
+      errorCount: (result?.issues ?? []).filter((i) => i.severity === 'error').length,
+      warningCount: (result?.issues ?? []).filter((i) => i.severity === 'warning').length,
       requirements: (result?.requirements ?? []).slice(0, 10),
       engine: build.engine,
       engineSetting: String(engineSetting),

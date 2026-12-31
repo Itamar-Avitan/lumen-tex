@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { BuildReport, Issue } from '../protocol'
 import { parseEdits, planEdits } from './edits'
-import { runFixLoop, type FixIO } from './fix'
+import { errorCount, runFixLoop, warningCount, type FixIO } from './fix'
 
 const report = (errors: number, extra: Partial<BuildReport> = {}, warnings = 0): BuildReport => ({
   done: true,
@@ -95,4 +95,9 @@ test('fix mode refuses edits that add file-writing or command-running TeX', () =
     assert.equal(plan.ok ? '' : plan.refusal.reason, 'risky', bad)
     assert.equal(planEdits(reply, sent, now).ok, true)
   }
+})
+
+test('totals from the worker count past the 100 issues it sends', () => {
+  const long = report(100, { errorCount: 120, warningCount: 7 })
+  assert.deepEqual([errorCount(long), warningCount(long)], [120, 7])
 })

@@ -4,7 +4,19 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { AgentModelChoice, ChatAgentChoice } from '../../src/protocol'
 import { discoverAgentTargets, type AgentAskDeps } from '../agent/ask'
 import { agyModelId } from './agy'
-import { CHAT_AGENTS, findCli, listAgyModels, MAX_INSTRUCTIONS_CHARS, readInstructions, startChatRun, type ChatAgentId, type ChatRun } from './cli'
+import { API_AGENTS, API_NAMES, ApiError, listApiModels, secretKey, startApiRun, type ApiAgentId, type ApiModel } from './api'
+import {
+  CHAT_AGENTS,
+  combineInstructions,
+  findCli,
+  listAgyModels,
+  MAX_INSTRUCTIONS_CHARS,
+  readInstructions,
+  startChatRun,
+  systemPrompt,
+  type ChatAgentId,
+  type ChatRun
+} from './cli'
 
 export const MAX_PROMPT_CHARS = 600_000
 const MAX_RUNS = 4
@@ -18,19 +30,64 @@ export interface ChatHandlerDeps extends AgentAskDeps {
   startRun?: typeof startChatRun
   find?: typeof findCli
   agyModels?: typeof listAgyModels
+  /** Tests point the providers at a local mock server with this. */
+  fetch?: typeof fetch
 }
 
 const NAMES: Record<ChatAgentId, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }
-const AGY_CACHE_MS = 10 * 60_000
-/** `agy models` asks the network, so its answer is kept for a while. */
-const agyCache = new WeakMap<ChatHandlerDeps, { at: number; models: AgentModelChoice[] }>()
+/** Model lists ask the network, so they are kept for a while, and failures briefly. */
+const CACHE_MS = 10 * 60_000
+const FAILED_CACHE_MS = 30_000
+interface Listed {
+  at: number
+  models: ApiModel[]
+  error?: 'bad_key' | 'failed'
+}
+const cache = new WeakMap<ChatHandlerDeps, Map<string, Listed>>()
 
-async function antigravityModels(deps: ChatHandlerDeps, refresh: boolean): Promise<AgentModelChoice[]> {
-  const cached = agyCache.get(deps)
-  if (cached && !refresh && Date.now() - cached.at < AGY_CACHE_MS) return cached.models
-  const models = await (deps.agyModels ?? listAgyModels)().catch(() => [])
-  if (models.length) agyCache.set(deps, { at: Date.now(), models })
-  return models
+async function cached(deps: ChatHandlerDeps, id: string, refresh: boolean, list: () => Promise<ApiModel[]>): Promise<Listed> {
+  let byId = cache.get(deps)
+  if (!byId) cache.set(deps, (byId = new Map()))
+  const hit = byId.get(id)
+  if (hit && !refresh && Date.now() - hit.at < (hit.models.length ? CACHE_MS : FAILED_CACHE_MS)) return hit
+  let entry: Listed
+  try {
+    entry = { at: Date.now(), models: await list() }
+  } catch (err) {
+    entry = { at: Date.now(), models: [], error: err instanceof ApiError && err.code === 'bad_key' ? 'bad_key' : 'failed' }
+  }
+  byId.set(id, entry)
+  return entry
+}
+
+const isApi = (id: unknown): id is ApiAgentId => API_AGENTS.includes(id as ApiAgentId)
+
+async function apiKey(orca: OrcaWorkerApi, id: ApiAgentId): Promise<string> {
+  if (id === 'ollama') return ''
+  return (await orca.secrets.get(secretKey(id)).catch(() => null)) ?? ''
+}
+
+async function apiChoice(orca: OrcaWorkerApi, deps: ChatHandlerDeps, id: ApiAgentId, refresh: boolean) {
+  const key = await apiKey(orca, id)
+  const hasKey = Boolean(key)
+  const base = { id, name: API_NAMES[id], api: true, hasKey }
+  if (id !== 'ollama' && !hasKey) return { ...base, available: false, models: [] as ApiModel[] }
+  const listed = await cached(deps, id, refresh, () => listApiModels(id, key, deps.fetch))
+  // Ollama needs no key: it is there when its local server answers.
+  const available = id === 'ollama' ? !listed.error : true
+  return { ...base, available, models: listed.models, ...(listed.error && id !== 'ollama' ? { error: listed.error } : {}) }
+}
+
+async function cliChoice(orca: OrcaWorkerApi, deps: ChatHandlerDeps, id: ChatAgentId, refresh: boolean) {
+  const available = Boolean(await (deps.find ?? findCli)(id))
+  let models: AgentModelChoice[] = []
+  if (id !== 'antigravity') {
+    // No sessionId: the CLIs run on this machine, even for a project on an SSH host.
+    models = (await discoverAgentTargets(orca, deps, { refresh })).installed.find((a) => a.id === id)?.models ?? []
+  } else if (available) {
+    models = (await cached(deps, id, refresh, () => (deps.agyModels ?? listAgyModels)())).models
+  }
+  return { id, name: NAMES[id], available, models }
 }
 
 export async function listChatAgents(
@@ -38,21 +95,10 @@ export async function listChatAgents(
   deps: ChatHandlerDeps,
   refresh = false
 ): Promise<ChatAgentChoice[]> {
-  // No sessionId: the CLIs run on this machine, even for a project on an SSH host.
-  const { installed } = await discoverAgentTargets(orca, deps, { refresh })
-  const find = deps.find ?? findCli
-  return Promise.all(
-    CHAT_AGENTS.map(async (id) => {
-      const available = Boolean(await find(id))
-      const models =
-        id === 'antigravity'
-          ? available
-            ? await antigravityModels(deps, refresh)
-            : []
-          : (installed.find((a) => a.id === id)?.models ?? [])
-      return { id, name: NAMES[id], available, models }
-    })
-  )
+  return Promise.all([
+    ...CHAT_AGENTS.map((id) => cliChoice(orca, deps, id, refresh)),
+    ...API_AGENTS.map((id) => apiChoice(orca, deps, id, refresh))
+  ])
 }
 
 export function registerChatHandlers(
@@ -62,12 +108,19 @@ export function registerChatHandlers(
   const runs = new Map<string, { run: ChatRun; sessionId: string; seen: number }>()
   const start = deps.startRun ?? startChatRun
 
+  /** A run whose process is still alive stays listed, so `dispose` can kill it. */
+  function forget(id: string): void {
+    const exited = runs.get(id)?.run.exited
+    if (exited) void exited.then(() => runs.delete(id))
+    else runs.delete(id)
+  }
+
   const sweep = setInterval(() => {
     const now = Date.now()
     for (const [id, entry] of runs) {
       if (now - entry.seen < IDLE_MS) continue
       entry.run.stop()
-      runs.delete(id)
+      forget(id)
     }
   }, 10_000)
   sweep.unref?.()
@@ -80,8 +133,8 @@ export function registerChatHandlers(
 
     orca.panels.handle('chat.start', async (input) => {
       const prompt = deps.takeText(input ?? {})
-      const agent = input?.agent as ChatAgentId
-      if (!CHAT_AGENTS.includes(agent)) throw deps.invalid('Unknown agent.')
+      const agent = input?.agent as ChatAgentId | ApiAgentId
+      if (!CHAT_AGENTS.includes(agent as ChatAgentId) && !isApi(agent)) throw deps.invalid('Unknown agent.')
       if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_PROMPT_CHARS) {
         throw deps.invalid('The message is empty or too large.')
       }
@@ -89,22 +142,37 @@ export function registerChatHandlers(
       if (instructions.length > MAX_INSTRUCTIONS_CHARS) throw deps.invalid('The writing instructions are too long.')
       const model = input.model ?? ''
       const effort = input.effort ?? ''
-      const choice = (await listChatAgents(orca, deps)).find((a) => a.id === agent)
+      // Only the chosen provider is asked, so a slow one does not hold up the others.
+      const choice = isApi(agent) ? await apiChoice(orca, deps, agent, false) : await cliChoice(orca, deps, agent, false)
       // Listed ids are already sanitized (no leading "-"), so membership is the whole check.
-      const listed = choice?.models.find((m) => m.id === model)
+      const listed = choice.models.find((m) => m.id === model)
       if (model !== '' && !listed) throw deps.invalid('Unknown model.')
       if (effort !== '' && !listed?.efforts.some((e) => e.value === effort)) throw deps.invalid('Unknown effort.')
       if ([...runs.values()].filter((e) => !e.run.done).length >= MAX_RUNS) {
         throw deps.invalid('Too many replies are running; stop one first.')
       }
-      const runId = randomUUID()
-      runs.set(runId, {
-        run: start(
-          // Antigravity names the effort inside the model id.
+      let run: ChatRun
+      if (isApi(agent)) {
+        const key = await apiKey(orca, agent)
+        const error = (choice as { error?: string }).error
+        if (agent !== 'ollama' && !key) throw deps.invalid(`Add an API key for ${API_NAMES[agent]} first.`)
+        if (error === 'bad_key') throw deps.invalid(`${API_NAMES[agent]} refused the API key. Replace it in the key editor.`)
+        if (!listed) {
+          throw deps.invalid(choice.models.length ? 'Choose a model.' : `${API_NAMES[agent]} gave no model list. Try again, or check that it is running.`)
+        }
+        const system = systemPrompt(combineInstructions(await readInstructions(), instructions))
+        run = startApiRun({ agent, model: listed, effort, key, system, prompt, fetch: deps.fetch })
+      } else {
+        // Antigravity names the effort inside the model id.
+        run = start(
           agent === 'antigravity'
             ? { agent, model: agyModelId(listed, effort), effort: '', prompt, instructions }
             : { agent, model, effort, prompt, instructions }
-        ),
+        )
+      }
+      const runId = randomUUID()
+      runs.set(runId, {
+        run,
         sessionId: typeof input.sessionId === 'string' ? input.sessionId : '',
         seen: Date.now()
       })
@@ -127,7 +195,7 @@ export function registerChatHandlers(
       if (!run.done) await new Promise((r) => setTimeout(r, 50))
       entry.seen = Date.now()
       const text = run.text.slice(from)
-      if (run.done) runs.delete(input.runId)
+      if (run.done) forget(input.runId)
       return {
         text,
         next: run.text.length,
@@ -143,11 +211,12 @@ export function registerChatHandlers(
     })
   ]
 
-  const stopWhere = (match: (sessionId: string) => boolean) => {
+  const stopWhere = (match: (sessionId: string) => boolean, now = false) => {
     for (const [id, entry] of runs) {
       if (!match(entry.sessionId)) continue
-      entry.run.stop()
-      runs.delete(id)
+      entry.run.stop(now)
+      if (now) runs.delete(id)
+      else forget(id)
     }
   }
 
@@ -155,7 +224,7 @@ export function registerChatHandlers(
     stopSession: (sessionId) => stopWhere((s) => s === sessionId),
     dispose() {
       clearInterval(sweep)
-      stopWhere(() => true)
+      stopWhere(() => true, true)
       for (const h of handles) h.dispose()
     }
   }

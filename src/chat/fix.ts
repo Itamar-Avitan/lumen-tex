@@ -30,8 +30,8 @@ export function setupLines(tex: string): string {
 }
 
 export const errorCount = (r: BuildReport): number =>
-  r.issues.filter((i) => i.severity === 'error').length || (r.produced ? 0 : 1)
-export const warningCount = (r: BuildReport): number => r.issues.filter((i) => i.severity === 'warning').length
+  (r.errorCount ?? r.issues.filter((i) => i.severity === 'error').length) || (r.produced ? 0 : 1)
+export const warningCount = (r: BuildReport): number => r.warningCount ?? r.issues.filter((i) => i.severity === 'warning').length
 
 export type StopReason =
   | 'clean'

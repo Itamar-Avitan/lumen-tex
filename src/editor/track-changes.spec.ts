@@ -7,6 +7,7 @@ import { analysisField } from './analysis'
 import { crlfLineBreaks, fromOutside } from './setup'
 import {
   hydrateTracked,
+  historyDelta,
   hydrateTrackedInView,
   reconcileTrackedInView,
   resolveTracked,
@@ -481,4 +482,22 @@ test('regression: batch resolveTracked reject skips orphaned records instead of 
   // Rejecting ALL IDs (including orphan) must succeed for the valid ones instead of aborting!
   assert.equal(resolveTracked(view, all.map((r) => r.id), 'reject'), true)
   assert.equal(view.state.doc.toString(), 'one two three')
+})
+
+test('historyDelta names the marks an undo took away and a redo brought back', () => {
+  const view = createHeadlessView('start  end')
+  const seen: Transaction[] = []
+  const dispatch = view.dispatch.bind(view)
+  view.dispatch = ((spec: Transaction | TransactionSpec) => {
+    const tr = spec instanceof Transaction ? spec : view.state.update(spec)
+    seen.push(tr)
+    dispatch(tr)
+  }) as EditorView['dispatch']
+  view.dispatch({ changes: { from: 6, insert: 'hi' }, userEvent: 'input.type' })
+  const [id] = view.state.field(trackedField).list.map((r) => r.id)
+  assert.equal(historyDelta(seen), null, 'typing is not history')
+  undo(view)
+  assert.deepEqual(historyDelta(seen.slice(-1)), { removed: [id], added: [] })
+  redo(view)
+  assert.deepEqual(historyDelta(seen.slice(-1)), { removed: [], added: [id] })
 })

@@ -28,3 +28,7 @@ export function logExcerpt(log: string, max = 10_000): string {
   }
   return `${keep.join('\n').slice(0, max * 0.7)}\n[end of log]\n${log.slice(-max * 0.3)}`
 }
+
+/** Whether a queued build runs now: always while someone waits for its run number, else `max` in a row. */
+export const rebuildAgain = (chain: number, max: number, requestedRun: number, finishedRun: number): boolean =>
+  chain < max || requestedRun > finishedRun

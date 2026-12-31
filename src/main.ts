@@ -37,7 +37,7 @@ import { createFocusController, setFocusMode } from './editor/focus'
 import { reviewExtension } from './editor/review'
 import { createEditor, createEditorState, fromOutside, isTexFile, replaceText, setMode, setQuietDiagnostics, setReadOnly, setSmartIndent, setSpellcheck } from './editor/setup'
 import { clearSyncForwardCache, syncForwardBatch } from './editor/sync-batch'
-import { setSuggesting } from './editor/track-changes'
+import { historyDelta, setSuggesting } from './editor/track-changes'
 import { revealLine } from './editor/visual'
 import { uiText } from './i18n/index'
 import { ImageStore } from './images'
@@ -414,13 +414,19 @@ export async function boot(): Promise<void> {
       onJumpToLocation: (f, l) => void jumpToProjectLocation(f, l, true)
     })
 
-  const buildSharedExtensions = (isPrimary: boolean) =>
+  const followUndo = EditorView.updateListener.of((update) => {
+    const delta = historyDelta(update.transactions)
+    if (delta) void reviewWiring.followHistory(delta, activeRel || primaryRel, update.state).catch(() => undefined)
+  })
+  const buildSharedExtensions = (isPrimary: boolean) => [
     buildSharedEditorExtensions({
       isPrimary, imageStore, pictureStore, onSyncForward: () => void syncForward(), onSecondaryActivity: () => {},
       onPlainPaste: (v, from, to, t) => editorWiring.handlePlainPaste(v, from, to, t),
       onPlainPasteDismiss: () => editorWiring.dismissPastePill(),
       onDropFiles: (_v, f, p) => editorWiring.handleDroppedImages(f, p)
-    })
+    }),
+    followUndo
+  ]
 
   const railExt = () => [
     reviewExtension({
@@ -909,7 +915,8 @@ export async function boot(): Promise<void> {
     build: (alive) => buildForFix(alive),
     report: async () => (sessionId ? orca.plugin.request('latex.report', { sessionId }) : null),
     getEditableRels: () => [...new Set([primaryRel, ...editableProjectRels])].filter(Boolean),
-    getUnsavedRels: () => [...fileSession.listSecondaries()].filter(([, sec]) => sec.dirty).map(([rel]) => rel),
+    // Orca does not say whether its own document is saved, so the main file is always listed when Fix changed it.
+    getUnsavedRels: () => [primaryRel, ...[...fileSession.listSecondaries()].filter(([, sec]) => sec.dirty).map(([rel]) => rel)],
     onLayoutChange: ({ open, height }) => { if (projectKey) writeProjectSession(projectKey, { chatOpen: open, chatHeight: height }) },
     showToast,
     files: {

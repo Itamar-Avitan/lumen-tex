@@ -122,6 +122,9 @@ export interface BuildReport {
   root: string
   produced: boolean
   issues: Issue[]
+  /** Totals; `issues` holds at most 100. */
+  errorCount?: number
+  warningCount?: number
   requirements: Requirement[]
   engine: string
   engineSetting: string
@@ -693,11 +696,16 @@ export interface InstalledAgentChoice {
 }
 
 export interface ChatAgentChoice {
-  id: 'claude' | 'codex' | 'antigravity'
+  id: 'claude' | 'codex' | 'antigravity' | 'anthropic-api' | 'openai-api' | 'gemini-api' | 'openrouter-api' | 'ollama'
   name: string
-  /** The CLI binary was found on this machine. */
+  /** The CLI binary was found, a key is stored, or (Ollama) the local server answers. */
   available: boolean
   models: AgentModelChoice[]
+  /** Set on API providers. Whether a key is stored; its value never leaves the worker. */
+  api?: boolean
+  hasKey?: boolean
+  /** Why the model list is empty. */
+  error?: 'bad_key' | 'failed'
 }
 
 export interface RunningAgentChoice {
@@ -1267,7 +1275,7 @@ declare module 'orca' {
         text: string
         next: number
         done: boolean
-        error?: { code: 'missing' | 'signed_out' | 'timeout' | 'too_large' | 'unsafe' | 'stopped' | 'failed'; message: string }
+        error?: { code: 'missing' | 'signed_out' | 'bad_key' | 'timeout' | 'too_large' | 'unsafe' | 'stopped' | 'failed'; message: string }
         tokens?: { input: number; output: number }
       }
     }

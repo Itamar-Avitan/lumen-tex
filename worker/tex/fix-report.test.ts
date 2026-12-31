@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { logExcerpt, shellEscapePossible } from './fix-report'
+import { logExcerpt, rebuildAgain, shellEscapePossible } from './fix-report'
 
 test('fix mode treats shell escape as possible unless the settings and the log both rule it out', () => {
   const off = { shellEscape: false, trustRc: false }
@@ -22,4 +22,11 @@ test('the log excerpt keeps errors with their context and stays small', () => {
   const out = logExcerpt(log)
   assert.match(out, /! Undefined control sequence\.\nl\.7 \\foo/)
   assert.ok(out.length <= 10_100)
+})
+
+test('a build someone waits for is never dropped by the chain limit', () => {
+  assert.equal(rebuildAgain(1, 3, 0, 2), true)
+  assert.equal(rebuildAgain(3, 3, 0, 4), false)
+  assert.equal(rebuildAgain(3, 3, 5, 4), true)
+  assert.equal(rebuildAgain(4, 3, 5, 5), false)
 })
