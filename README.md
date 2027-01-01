@@ -2,9 +2,9 @@
 
 **Write LaTeX the way you think: rendered math as you type, a live PDF beside you, and one keystroke back to the raw source.**
 
-Lumen TeX is a unified single-window LaTeX authoring, review, and remote-compile plugin for **Orca** (`v1.3.0`, MIT License).
+Lumen TeX is a unified single-window LaTeX authoring, review, and remote-compile plugin for **Orca** (MIT License).
 
-![Lumen TeX split editor and live PDF preview](assets/cover.png)
+![Lumen TeX split editor, live PDF preview and Assistant panel](assets/cover.png)
 
 ---
 

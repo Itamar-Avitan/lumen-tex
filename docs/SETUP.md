@@ -33,6 +33,7 @@ orca plugin update itamar-avitan.lumen-tex
 | **`gh` (GitHub CLI)** | Shared GitHub PR review thread & suggestion sync | Optional |
 | **`python3`** *(on SSH host only)* | Zero-install remote SSH compilation & SyncTeX | Only on SSH servers |
 | **Zotero + Better BibTeX** | Picking citations directly from local Zotero (`127.0.0.1:23119`) | Optional |
+| **`claude`**, **`codex`** or **`agy`** signed in, your own API key, or **Ollama** | The [Assistant panel](../README.md#assistant-panel-chat-edit-and-fix) (`⌥⇧L` / `Alt+Shift+L`), on the computer running Orca | Optional |
 
 ---
 

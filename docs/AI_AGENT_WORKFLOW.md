@@ -4,7 +4,9 @@ Lumen TeX is designed so researchers and AI coding agents (Claude, Codex, Gemini
 
 ---
 
-## 1. Two Safe Ways to Co-Author with Agents
+## 1. Three Safe Ways to Co-Author with Agents
+
+The [Assistant panel](../README.md#assistant-panel-chat-edit-and-fix) (C) stays inside the editor; A and B use agents in Orca terminals.
 
 ### A. Explicit "Ask an Agent" (`Mod-Shift-A` / Diagnostic Fix)
 1. **On prose or equations**: Select any LaTeX span and click **Ask Agent** in the Selection Pill (or press `⇧⌘A` on macOS / `Ctrl+Shift+A` on Windows & Linux).
@@ -17,6 +19,14 @@ Lumen TeX is designed so researchers and AI coding agents (Claude, Codex, Gemini
 When an agent edits a `.tex` file directly on disk (locally or over SSH):
 - **Agent-safe 3-way line merge**: If you have unsaved edits in the same file, Lumen automatically merges non-overlapping line changes and preserves your cursor and undo stack. True same-line conflicts are wrapped in `%` conflict markers so your PDF keeps compiling while you resolve them.
 - **Agent Edit Lens (Labs)**: Via Orca's `agent.tool.after` hook, Lumen highlights lines touched by an agent in the gutter/margin and gives you **Keep** or **Revert** controls on each hunk. You can toggle this in Settings (`Labs · Agent Edit Lens`).
+
+### C. The Assistant panel (`⌥⇧L` / `Alt+Shift+L`)
+A panel along the bottom of the editor, using your installed Claude Code, Codex or Antigravity sign-in, your own API key, or a local Ollama.
+- **Chat** never changes a file; you **Copy**, **Insert** or **Apply** what you like.
+- **Edit** changes the text, either as tracked suggestions in the Review Rail (**Suggest first**) or directly, with one **Revert** (**Write directly**).
+- **Fix** repairs a failing build and recompiles to check it.
+
+Requirements, what is sent and the safety limits are in the [README](../README.md#assistant-panel-chat-edit-and-fix).
 
 ---
 
