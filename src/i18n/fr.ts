@@ -942,7 +942,11 @@ export const fr: Translation = {
     smartIndentToggle: 'Indentation auto & \\item',
     smartIndentStatus: 'Indentation auto & \\item : {state}',
     quietDiagnosticsToggle: 'Mode silencieux (masquer les erreurs dans l’éditeur)',
-    quietDiagnosticsStatus: 'Mode silencieux — erreurs masquées dans l’éditeur, toujours listées dans Problèmes : {state}'
+    quietDiagnosticsStatus: 'Mode silencieux — erreurs masquées dans l’éditeur, toujours listées dans Problèmes : {state}',
+    editorTextSize: 'Taille du texte',
+    editorZoomIn: 'Éditeur : Zoom avant',
+    editorZoomOut: 'Éditeur : Zoom arrière',
+    editorZoomReset: 'Éditeur : Réinitialiser le zoom'
   },
 
   doc: {

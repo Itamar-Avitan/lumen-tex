@@ -962,7 +962,11 @@ export const ru: Translation = {
     smartIndentToggle: 'Умный автоотступ и \\item',
     smartIndentStatus: 'Умный автоотступ и \\item: {state}',
     quietDiagnosticsToggle: 'Тихий режим (скрыть ошибки в редакторе)',
-    quietDiagnosticsStatus: 'Тихий режим — ошибки скрыты в редакторе, но остаются в списке проблем: {state}'
+    quietDiagnosticsStatus: 'Тихий режим — ошибки скрыты в редакторе, но остаются в списке проблем: {state}',
+    editorTextSize: 'Размер текста',
+    editorZoomIn: 'Редактор: увеличить масштаб',
+    editorZoomOut: 'Редактор: уменьшить масштаб',
+    editorZoomReset: 'Редактор: сбросить масштаб'
   },
 
   doc: {

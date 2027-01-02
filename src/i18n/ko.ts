@@ -942,7 +942,11 @@ export const ko: Translation = {
     smartIndentToggle: '스마트 자동 들여쓰기 & \\item',
     smartIndentStatus: '스마트 자동 들여쓰기 & \\item: {state}',
     quietDiagnosticsToggle: '조용한 모드 (편집기 내 오류 숨기기)',
-    quietDiagnosticsStatus: '조용한 모드 — 편집기 내 오류 숨김, 문제 목록에는 계속 표시: {state}'
+    quietDiagnosticsStatus: '조용한 모드 — 편집기 내 오류 숨김, 문제 목록에는 계속 표시: {state}',
+    editorTextSize: '글자 크기',
+    editorZoomIn: '편집기: 확대',
+    editorZoomOut: '편집기: 축소',
+    editorZoomReset: '편집기: 확대/축소 초기화'
   },
 
   doc: {

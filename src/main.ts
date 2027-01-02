@@ -6,11 +6,14 @@ import { computeWordStats, buildAgentLensOptions, buildEditorActionsHost, buildS
 import { createFileSessionController } from './controllers/file-session'
 import {
   applyColorTheme,
+  applyEditorZoom,
   applyPersistedUiState,
+  bindEditorWheelZoom,
   bindHostLifecycleListeners,
   createOrcaFileSessionStorage,
   createSplitLayoutController,
   createWorkbenchDom,
+  hydrateEditorZoomFromStorage,
   hydrateProjectSessionFromStorage,
   mountManagedFileSidebar,
   mountManagedPdfPane,
@@ -18,11 +21,15 @@ import {
   openBeamerPresenterWithPane,
   readBoolPref,
   readEditorModePref,
+  readEditorZoomFromHostStorage,
+  readEditorZoomPref,
   readSmartIndentPref,
+  stepEditorZoom,
   syncHostTypographyAndSpellcheck,
   updateProjectMetricsAndOutline,
   writeBoolPref,
   writeEditorModePref,
+  writeEditorZoomPref,
   writeProjectSession,
   writeSmartIndentPref
 } from './controllers/layout'
@@ -79,6 +86,8 @@ export async function boot(): Promise<void> {
   let lastHostLabel: string | null = null, lastIsRemote = false, lastBuildRev = -1, lastIssueIndex = -1
   let lastBodyEndHit: { page: number; y: number } | null = null
   let suggestingMode = false, editorMode: EditorMode = readEditorModePref(), reviewAuthor = 'Author', agentEditLensOn = true
+  let editorZoom = applyEditorZoom(readEditorZoomPref())
+  let editorZoomPillTimer: number | null = null
   let draftModeOn = false, autoOpenErrorsDrawerOn = false
   let citeFormatSettings: CiteFormatSettings = { ...DEFAULT_CITE_FORMAT_SETTINGS }
   const initialSmartIndent = readSmartIndentPref()
@@ -297,7 +306,10 @@ export async function boot(): Promise<void> {
     insertTableSize: (r, c) => editorWiring.insertTableSize(r, c), saveActiveFile: () => void saveActiveFile(),
     onCite: () => editorWiring.openCiteModal(), onAskAgent: () => reviewWiring.openAskAgentForSelection(),
     onNewFromTemplate: () => templateExport.openTemplateModal(), onExportBundle: () => templateExport.openBundleModal(),
-    onToggleFocus: () => focusController.toggle(), onRunPreflight: () => void runPreflightChecks(false),
+    onToggleFocus: () => focusController.toggle(),
+    onEditorZoomStep: (dir) => setEditorZoomScale(stepEditorZoom(editorZoom, dir), { announce: true }),
+    onEditorZoomReset: () => setEditorZoomScale(1, { announce: true }),
+    onRunPreflight: () => void runPreflightChecks(false),
     onCycleAgentEdits: () => { if (!nextOutsideEdit(activeViewNow())) showToast(uiText('paletteNextAgentEditEmpty'), 'info') },
     onBudgetOverride: (ov) => { venueOverride = ov; if (lastProjectData) refreshBudgetAndHeatmap(lastProjectData) },
     getPrimaryText: () => primaryView.state.doc.toString(),
@@ -306,8 +318,51 @@ export async function boot(): Promise<void> {
   })
   editorPaneEl.prepend(toolbar.editorBar)
   toolbar.setMode(editorMode)
+  toolbar.setEditorZoom?.(editorZoom)
   toolbar.setSmartIndentEnabled?.(initialSmartIndent)
   toolbar.setQuietDiagnostics?.(quietDiagnosticsOn)
+
+  const editorZoomPillEl = document.createElement('div')
+  editorZoomPillEl.className = 'lt-editor-zoom-pill'
+  editorZoomPillEl.setAttribute('role', 'status')
+  editorZoomPillEl.setAttribute('aria-live', 'polite')
+  editorZoomPillEl.hidden = true
+  editorHostEl.append(editorZoomPillEl)
+
+  function showEditorZoomPill(scale: number): void {
+    editorZoomPillEl.textContent = `${Math.round(scale * 100)}%`
+    editorZoomPillEl.hidden = false
+    editorZoomPillEl.classList.add('is-visible')
+    if (editorZoomPillTimer !== null) window.clearTimeout(editorZoomPillTimer)
+    editorZoomPillTimer = window.setTimeout(() => {
+      editorZoomPillTimer = null
+      editorZoomPillEl.classList.remove('is-visible')
+      editorZoomPillEl.hidden = true
+    }, 950)
+  }
+
+  function requestViewsMeasure(): void {
+    try { primaryView.requestMeasure() } catch { /* Ignore during boot/teardown */ }
+    try { secondaryView?.requestMeasure() } catch { /* Ignore during boot/teardown */ }
+  }
+
+  function setEditorZoomScale(
+    next: number,
+    opts: { persist?: boolean; announce?: boolean } = {}
+  ): void {
+    const applied = applyEditorZoom(next)
+    const changed = applied !== editorZoom
+    editorZoom = applied
+    toolbar.setEditorZoom?.(editorZoom)
+    if (changed) requestViewsMeasure()
+    if (opts.persist !== false) writeEditorZoomPref(editorZoom)
+    if (opts.announce) showEditorZoomPill(editorZoom)
+  }
+
+  const disposeEditorWheelZoom = bindEditorWheelZoom({
+    targetEl: editorHostEl,
+    onStep: (dir) => setEditorZoomScale(stepEditorZoom(editorZoom, dir), { announce: true })
+  })
 
   const layout = createSplitLayoutController({
     appEl: shellEl, workbenchEl: mainSplitEl, editorPaneEl, pdfSlotEl, dividerEl, getPdfPane: () => pdfPane,
@@ -970,6 +1025,8 @@ export async function boot(): Promise<void> {
       if (projectKey) writeProjectSession(projectKey, { sidebarOpen: true, sidebarTab: 'outline' })
     },
     toggleFocusMode: () => focusController.toggle(),
+    stepEditorZoom: (dir: 1 | -1) => setEditorZoomScale(stepEditorZoom(editorZoom, dir), { announce: true }),
+    resetEditorZoom: () => setEditorZoomScale(1, { announce: true }),
     isFocusModeActive: () => focusController.isActive(),
     exitFocusMode: () => { if (focusController.isActive()) focusController.toggle(false) },
     toggleSuggesting: () => setSuggestingMode(!suggestingMode),
@@ -1034,7 +1091,8 @@ export async function boot(): Promise<void> {
         setAgentLensEnabled(primaryView, agentEditLensOn)
         if (secondaryView) setAgentLensEnabled(secondaryView, agentEditLensOn)
         pdfPane?.setLayoutDiffFlashEnabled(s.layoutDiffFlash)
-      }
+      },
+      requestViewsMeasure
     )
 
   shellEl.append(toolbar.element, workbenchEl, assistant.element, toastHostEl)
@@ -1231,6 +1289,12 @@ export async function boot(): Promise<void> {
 
       disposeLifecycle = bindHostLifecycleListeners({
         onTheme: (scheme) => { currentColorScheme = scheme; applyColorTheme(scheme, { primaryView, secondaryView, pdfPane }) },
+        onTypographyChanged: requestViewsMeasure,
+        onEditorZoomStorageChanged: () => {
+          void readEditorZoomFromHostStorage().then((remote) => {
+            if (remote !== null && !cleaned) setEditorZoomScale(remote, { persist: false, announce: false })
+          })
+        },
         onSettingsChanged: () => {
           void syncSettingsFromHost()
           if (!sessionId && remoteCompileDisabledShown && typeof orca !== 'undefined' && orca.settings?.get) {
@@ -1278,7 +1342,12 @@ export async function boot(): Promise<void> {
         }
       })
 
-      await syncSettingsFromHost(); await attachDocument(); void startWaitLoop()
+      await syncSettingsFromHost()
+      const hydratedZoom = await hydrateEditorZoomFromStorage()
+      if (!cleaned && hydratedZoom !== editorZoom) {
+        setEditorZoomScale(hydratedZoom, { persist: false, announce: false })
+      }
+      await attachDocument(); void startWaitLoop()
     } catch (err) {
       imageStore.finishAttach()
       showToast(err instanceof Error ? err.message : String(err), 'error')
@@ -1290,8 +1359,10 @@ export async function boot(): Promise<void> {
     flushPrimaryViewportSave()
     cleaned = true; waitStopped = true
     if (overlayTimer !== null) window.clearTimeout(overlayTimer)
+    if (editorZoomPillTimer !== null) window.clearTimeout(editorZoomPillTimer)
     primaryView.scrollDOM.removeEventListener('scroll', onPrimaryScroll)
     flushPendingPrimaryChange()
+    disposeEditorWheelZoom()
     disposeKeyboard(); disposeLifecycle?.(); docSession?.dispose()
     for (const d of [fileSession, buildSync, reviewCollab]) d.dispose()
     for (const c of [layout, templateExport, editorWiring, reviewWiring, pdfPane, toolbar, fileTabs, fileSidebar, diagnosticsDrawer, palette, shortcutsModal, beamerPresenter, assistant, focusController, imageStore, pictureStore, primaryView, secondaryView]) c?.destroy()

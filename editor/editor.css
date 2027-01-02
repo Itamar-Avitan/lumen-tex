@@ -433,6 +433,67 @@ body {
   color: var(--lt-muted);
 }
 
+.lt-overflow-zoom-row {
+  width: 100%;
+  padding: 5px 8px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  white-space: nowrap;
+}
+
+.lt-overflow-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.lt-overflow-zoom-btn {
+  min-width: 22px;
+  padding: 0 5px;
+  justify-content: center;
+}
+
+.lt-overflow-zoom-pct {
+  min-width: 42px;
+  padding: 0 5px;
+  justify-content: center;
+  font-family: var(--lt-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.lt-editor-zoom-pill {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: var(--lt-z-popover);
+  pointer-events: none;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--lt-border);
+  background: var(--lt-popover);
+  color: var(--lt-popover-fg);
+  font-family: var(--lt-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.lt-editor-zoom-pill.is-visible {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lt-editor-zoom-pill {
+    transition: none;
+  }
+}
+
 /* ---- Responsive Top Studio Bar (@container on .lt-toolbar prevents overlap at every pane width) */
 @container lt-toolbar (max-width: 1160px) {
   .lt-toolbar-zone {
@@ -954,7 +1015,7 @@ body {
 
 .lt-editor-host .cm-scroller {
   font-family: var(--rt-mono-font);
-  font-size: var(--lt-font-size, var(--rt-mono-size));
+  font-size: calc(var(--lt-font-size, var(--rt-mono-size)) * var(--lt-editor-scale, 1));
   line-height: var(--lt-line-height, 1.6);
 }
 
@@ -1102,7 +1163,7 @@ body {
 /* ---- Code mode */
 .lt-editor-host .cm-rt-source .cm-scroller {
   font-family: var(--rt-mono-font);
-  font-size: var(--lt-font-size, 13.5px);
+  font-size: calc(var(--lt-font-size, 13.5px) * var(--lt-editor-scale, 1));
   line-height: var(--lt-line-height, 1.55);
 }
 
@@ -1114,7 +1175,7 @@ body {
 /* ---- Visual mode: the document set like a page */
 .lt-editor-host .cm-rt-visual .cm-scroller {
   font-family: var(--rt-doc-font);
-  font-size: var(--lt-font-size, var(--rt-doc-size));
+  font-size: calc(var(--lt-font-size, var(--rt-doc-size)) * var(--lt-editor-scale, 1));
   line-height: var(--lt-line-height, 1.62);
 }
 
@@ -1151,7 +1212,7 @@ body {
 .cm-rt-visual .cm-rt-preamble,
 .cm-rt-visual .cm-rt-code-line {
   font-family: var(--rt-mono-font);
-  font-size: calc(var(--lt-font-size, var(--rt-doc-size)) * 0.76);
+  font-size: calc(var(--lt-font-size, var(--rt-doc-size)) * var(--lt-editor-scale, 1) * 0.76);
   line-height: var(--lt-line-height, 1.55);
 }
 
@@ -1246,7 +1307,7 @@ body {
   background: var(--lt-card);
   color: var(--lt-card-fg);
   font-family: var(--rt-doc-font);
-  font-size: var(--rt-doc-size);
+  font-size: calc(var(--lt-font-size, var(--rt-doc-size)) * var(--lt-editor-scale, 1));
   text-align: center;
 }
 

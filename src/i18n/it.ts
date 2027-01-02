@@ -942,7 +942,11 @@ export const it: Translation = {
     smartIndentToggle: 'Rientro automatico e \\item',
     smartIndentStatus: 'Rientro automatico e \\item: {state}',
     quietDiagnosticsToggle: 'Modalità silenziosa (nascondi gli errori nell’editor)',
-    quietDiagnosticsStatus: 'Modalità silenziosa — errori nascosti nell’editor, ancora elencati in Problemi: {state}'
+    quietDiagnosticsStatus: 'Modalità silenziosa — errori nascosti nell’editor, ancora elencati in Problemi: {state}',
+    editorTextSize: 'Dimensione testo',
+    editorZoomIn: 'Editor: Ingrandisci',
+    editorZoomOut: 'Editor: Riduci',
+    editorZoomReset: 'Editor: Ripristina zoom'
   },
 
   doc: {

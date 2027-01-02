@@ -59,6 +59,8 @@ export interface ToolbarOptions {
   onOpenPalette?: () => void
   onOpenShortcuts?: () => void
   onToggleFocus?: () => void
+  onEditorZoomStep?: (direction: 1 | -1) => void
+  onEditorZoomReset?: () => void
   onRunPreflight?: () => void
   onCycleAgentEdits?: () => void
   onBudgetOverride?: (override: VenueBudgetOverride | null) => void
@@ -89,6 +91,7 @@ export interface ToolbarController {
   setReviewOpen(open: boolean): void
   setDiffOpen(open: boolean): void
   setFocusOpen(open: boolean): void
+  setEditorZoom?(scale: number): void
   setSpellcheckEnabled?(enabled: boolean): void
   setSmartIndentEnabled?(enabled: boolean): void
   setQuietDiagnostics?(quiet: boolean): void
@@ -1404,6 +1407,62 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     formatShortcut('toggle-focus'),
     () => options.onToggleFocus?.()
   )
+
+  let editorZoomScale = 1
+  const ovZoomRow = document.createElement('div')
+  ovZoomRow.className = 'lt-overflow-zoom-row'
+  ovZoomRow.dataset.overflowId = 'editor-zoom'
+  const ovZoomMain = document.createElement('span')
+  ovZoomMain.className = 'lt-overflow-item-main'
+  const ovZoomLabel = document.createElement('span')
+  ovZoomLabel.className = 'lt-overflow-item-label'
+  ovZoomLabel.textContent = uiText('editorTextSize')
+  ovZoomMain.append(createIcon('zoomIn'), ovZoomLabel)
+  const ovZoomControls = document.createElement('span')
+  ovZoomControls.className = 'lt-overflow-zoom-controls'
+  const ovZoomOutBtn = document.createElement('button')
+  ovZoomOutBtn.type = 'button'
+  ovZoomOutBtn.className = 'lt-btn lt-btn-sm lt-overflow-zoom-btn'
+  ovZoomOutBtn.textContent = '−'
+  ovZoomOutBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    options.onEditorZoomStep?.(-1)
+  })
+  const ovZoomResetBtn = document.createElement('button')
+  ovZoomResetBtn.type = 'button'
+  ovZoomResetBtn.className = 'lt-btn lt-btn-sm lt-overflow-zoom-pct'
+  ovZoomResetBtn.textContent = '100%'
+  ovZoomResetBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    options.onEditorZoomReset?.()
+  })
+  const ovZoomInBtn = document.createElement('button')
+  ovZoomInBtn.type = 'button'
+  ovZoomInBtn.className = 'lt-btn lt-btn-sm lt-overflow-zoom-btn'
+  ovZoomInBtn.textContent = '+'
+  ovZoomInBtn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    options.onEditorZoomStep?.(1)
+  })
+  ovZoomControls.append(ovZoomOutBtn, ovZoomResetBtn, ovZoomInBtn)
+  ovZoomRow.append(ovZoomMain, ovZoomControls)
+  overflowMenu.append(ovZoomRow)
+
+  const syncEditorZoomUi = () => {
+    const pct = Math.round(editorZoomScale * 100)
+    ovZoomResetBtn.textContent = `${pct}%`
+    ovZoomResetBtn.disabled = pct === 100
+    ovZoomOutBtn.disabled = editorZoomScale <= 0.501
+    ovZoomInBtn.disabled = editorZoomScale >= 2.499
+    ovZoomOutBtn.title = uiText('editorZoomOut')
+    ovZoomOutBtn.setAttribute('aria-label', uiText('editorZoomOut'))
+    ovZoomResetBtn.title = uiText('editorZoomReset')
+    ovZoomResetBtn.setAttribute('aria-label', `${uiText('editorZoomReset')} (${pct}%)`)
+    ovZoomInBtn.title = uiText('editorZoomIn')
+    ovZoomInBtn.setAttribute('aria-label', uiText('editorZoomIn'))
+  }
+  syncEditorZoomUi()
+
   const ovPalette = mkOverflowItem('palette', 'palette', uiText('paletteAriaLabel'), formatShortcut('palette'), () =>
     options.onOpenPalette?.()
   )
@@ -1632,6 +1691,8 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
     setOvLabel(ovTemplate, uiText('newFromTemplate'))
     setOvLabel(ovExportBundle, uiText('exportBundle'))
     setOvLabel(ovFocus, uiText('focusMode', { keys: '' }).replace(/\s*\(\)\s*$/, ''))
+    ovZoomLabel.textContent = uiText('editorTextSize')
+    syncEditorZoomUi()
     setOvLabel(ovPalette, uiText('paletteAriaLabel'))
     setOvLabel(ovShortcuts, uiText('shortcutsSheetTitle'))
 
@@ -1835,6 +1896,11 @@ export function createToolbar(options: ToolbarOptions): ToolbarController {
 
     setFocusOpen(open) {
       ovFocus.classList.toggle('is-pressed', open)
+    },
+
+    setEditorZoom(scale) {
+      editorZoomScale = Number.isFinite(scale) && scale > 0 ? scale : 1
+      syncEditorZoomUi()
     },
 
     setSpellcheckEnabled(enabled) {

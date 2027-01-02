@@ -942,7 +942,11 @@ export const zhHant: Translation = {
     smartIndentToggle: '智慧自動縮排與 \\item',
     smartIndentStatus: '智慧自動縮排與 \\item：{state}',
     quietDiagnosticsToggle: '安靜模式（在編輯器中隱藏錯誤）',
-    quietDiagnosticsStatus: '安靜模式 — 編輯器內隱藏錯誤，仍列在問題面板中：{state}'
+    quietDiagnosticsStatus: '安靜模式 — 編輯器內隱藏錯誤，仍列在問題面板中：{state}',
+    editorTextSize: '文字大小',
+    editorZoomIn: '編輯器：放大',
+    editorZoomOut: '編輯器：縮小',
+    editorZoomReset: '編輯器：重設縮放'
   },
 
   doc: {

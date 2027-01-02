@@ -942,7 +942,11 @@ export const ja: Translation = {
     smartIndentToggle: 'スマート自動インデント & \\item',
     smartIndentStatus: 'スマート自動インデント & \\item: {state}',
     quietDiagnosticsToggle: '静かなモード（エディタ内のエラーを非表示）',
-    quietDiagnosticsStatus: '静かなモード — エディタ内のエラーを非表示（問題一覧には表示）: {state}'
+    quietDiagnosticsStatus: '静かなモード — エディタ内のエラーを非表示（問題一覧には表示）: {state}',
+    editorTextSize: '文字サイズ',
+    editorZoomIn: 'エディタ: 拡大',
+    editorZoomOut: 'エディタ: 縮小',
+    editorZoomReset: 'エディタ: ズームをリセット'
   },
 
   doc: {

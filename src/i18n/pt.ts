@@ -942,7 +942,11 @@ export const pt: Translation = {
     smartIndentToggle: 'Recuo automático e \\item',
     smartIndentStatus: 'Recuo automático e \\item: {state}',
     quietDiagnosticsToggle: 'Modo silencioso (ocultar erros no editor)',
-    quietDiagnosticsStatus: 'Modo silencioso — erros ocultos no editor, ainda listados em Problemas: {state}'
+    quietDiagnosticsStatus: 'Modo silencioso — erros ocultos no editor, ainda listados em Problemas: {state}',
+    editorTextSize: 'Tamanho do texto',
+    editorZoomIn: 'Editor: Aumentar zoom',
+    editorZoomOut: 'Editor: Diminuir zoom',
+    editorZoomReset: 'Editor: Redefinir zoom'
   },
 
   doc: {

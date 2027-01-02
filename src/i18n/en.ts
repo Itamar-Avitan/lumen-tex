@@ -957,7 +957,11 @@ export const en = {
     smartIndentToggle: 'Smart Auto-Indent & \\item',
     smartIndentStatus: 'Smart Auto-Indent & \\item: {state}',
     quietDiagnosticsToggle: 'Quiet mode (hide errors in the editor)',
-    quietDiagnosticsStatus: 'Quiet mode — errors hidden in the editor, still listed under Issues: {state}'
+    quietDiagnosticsStatus: 'Quiet mode — errors hidden in the editor, still listed under Issues: {state}',
+    editorTextSize: 'Text size',
+    editorZoomIn: 'Editor: Zoom in',
+    editorZoomOut: 'Editor: Zoom out',
+    editorZoomReset: 'Editor: Reset zoom'
   },
 
   /** What LaTeX prints for its constructs, in the document's language (babel's `\figurename`…). */

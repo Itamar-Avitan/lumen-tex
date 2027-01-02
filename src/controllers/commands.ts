@@ -14,6 +14,8 @@ export interface CommandsDeps {
   toggleSidebar: () => void
   openOutlineTab: () => void
   toggleFocusMode: () => void
+  stepEditorZoom?: (direction: 1 | -1) => void
+  resetEditorZoom?: () => void
   isFocusModeActive?: () => boolean
   exitFocusMode?: () => void
   toggleSuggesting: () => void
@@ -129,6 +131,32 @@ export function buildPaletteActions(deps: CommandsDeps): PaletteAction[] {
       keywords: ['focus', 'zen', 'distraction'],
       run: () => deps.toggleFocusMode()
     },
+    ...(deps.stepEditorZoom
+      ? [
+          {
+            id: 'editor-zoom-in',
+            title: uiText('editorZoomIn'),
+            keywords: ['zoom', 'font', 'size', 'bigger', 'larger', 'text', 'scale'],
+            run: () => deps.stepEditorZoom?.(1)
+          },
+          {
+            id: 'editor-zoom-out',
+            title: uiText('editorZoomOut'),
+            keywords: ['zoom', 'font', 'size', 'smaller', 'text', 'scale'],
+            run: () => deps.stepEditorZoom?.(-1)
+          }
+        ]
+      : []),
+    ...(deps.resetEditorZoom
+      ? [
+          {
+            id: 'editor-zoom-reset',
+            title: uiText('editorZoomReset'),
+            keywords: ['zoom', 'font', 'size', 'reset', 'default', '100%', 'text', 'scale'],
+            run: () => deps.resetEditorZoom?.()
+          }
+        ]
+      : []),
     {
       id: 'toggle-spellcheck',
       title: uiText('spellcheckToggle'),

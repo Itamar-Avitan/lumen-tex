@@ -5,17 +5,25 @@ import type { EditorView } from '@codemirror/view'
 import { isMacPlatform } from '../shortcuts'
 import { setUiLocale } from '../i18n/index'
 import { createEditorState } from '../editor/setup'
-import { createKeyboardController, type CommandsDeps } from './commands'
+import { createKeyboardController, buildPaletteActions, type CommandsDeps } from './commands'
 import { computeWordStats, fetchPdfFromWorker, uploadLargeText } from './editor-wiring'
 import { createFileSessionController, type FileSessionStorage } from './file-session'
 import {
+  applyEditorZoom,
   applyPersistedUiState,
+  applyTypography,
+  bindEditorWheelZoom,
   bindHostLifecycleListeners,
+  clampEditorZoom,
   createSplitLayoutController,
+  hydrateEditorZoomFromStorage,
   hydrateProjectSessionFromStorage,
   readEditorModePref,
+  readEditorZoomPref,
   readSmartIndentPref,
+  stepEditorZoom,
   writeEditorModePref,
+  writeEditorZoomPref,
   writeProjectSession,
   writeSmartIndentPref
 } from './layout'
@@ -78,14 +86,17 @@ class MockEl extends MockNode {
   tagName: string
   attrs = new Map<string, string>()
   dataset: Record<string, string> = {}
-  style: Record<string, string> & { setProperty(k: string, v: string): void } = Object.assign(
-    {} as Record<string, string>,
-    {
-      setProperty(this: Record<string, string>, k: string, v: string) {
-        this[k] = v
-      }
+  style: Record<string, string> & {
+    setProperty(k: string, v: string): void
+    removeProperty(k: string): void
+  } = Object.assign({} as Record<string, string>, {
+    setProperty(this: Record<string, string>, k: string, v: string) {
+      this[k] = v
+    },
+    removeProperty(this: Record<string, string>, k: string) {
+      delete this[k]
     }
-  )
+  })
   classList = new MockClassList(this)
   _className = ''
   hidden = false
@@ -867,4 +878,116 @@ test(
       g.orca = prevOrca
     }
   }
+)
+
+test(
+  'applyTypography honors Orca 8-32px fontSize range and converts pixel lineHeight to unitless ratio',
+  withEnv(({ doc }) => {
+    // Orca sends fontSize in [8, 32] and pixel lineHeight (0 = auto)
+    applyTypography({ fontSize: 30, lineHeight: 45, fontFamily: '"JetBrains Mono", monospace' })
+    assert.equal(doc.documentElement.style['--lt-font-size'], '30px')
+    assert.equal(doc.documentElement.style['--lt-line-height'], '1.5')
+    assert.equal(doc.documentElement.style['--lt-mono'], '"JetBrains Mono", monospace')
+
+    // Low end of Orca's zoom range (8px) and auto lineHeight (0)
+    applyTypography({ fontSize: 8, lineHeight: 0, fontFamily: '' })
+    assert.equal(doc.documentElement.style['--lt-font-size'], '8px')
+    assert.equal(doc.documentElement.style['--lt-line-height'], undefined)
+
+    // Out-of-range fontSize clamps to [8, 32]; unitless ratio passes through clamped to [1.1, 2.4]
+    applyTypography({ fontSize: 40, lineHeight: 1.75 })
+    assert.equal(doc.documentElement.style['--lt-font-size'], '32px')
+    assert.equal(doc.documentElement.style['--lt-line-height'], '1.75')
+
+    applyTypography({ fontSize: 4, lineHeight: 20 })
+    assert.equal(doc.documentElement.style['--lt-font-size'], '8px')
+    assert.equal(doc.documentElement.style['--lt-line-height'], '2.4')
+  })
+)
+
+test(
+  'editor text zoom helpers scale CSS variable, persist across storage, step on ctrl+wheel/pinch, and expose palette actions',
+  withEnv(async ({ doc }) => {
+    const lsStore = new Map<string, string>()
+    const orcaStore = new Map<string, unknown>()
+    const g = globalThis as Record<string, unknown>
+    const prevLs = g.localStorage
+    g.localStorage = {
+      getItem: (k: string) => lsStore.get(k) ?? null,
+      setItem: (k: string, v: string) => { lsStore.set(k, v) },
+      removeItem: (k: string) => { lsStore.delete(k) }
+    }
+    g.orca = {
+      storage: {
+        get: async (k: string) => orcaStore.get(k),
+        set: async (k: string, v: unknown) => { orcaStore.set(k, v) }
+      }
+    }
+    try {
+      assert.equal(readEditorZoomPref(), 1)
+      assert.equal(clampEditorZoom(0.1), 0.5)
+      assert.equal(clampEditorZoom(9), 2.5)
+      assert.equal(clampEditorZoom('bad'), 1)
+
+      const up1 = stepEditorZoom(1, 1)
+      assert.ok(up1 > 1, `stepEditorZoom(1, 1) should increase scale, got ${up1}`)
+      const down1 = stepEditorZoom(1, -1)
+      assert.ok(down1 < 1, `stepEditorZoom(1, -1) should decrease scale, got ${down1}`)
+
+      applyEditorZoom(up1)
+      assert.equal(doc.documentElement.style['--lt-editor-scale'], String(up1))
+      applyEditorZoom(1)
+      assert.equal(doc.documentElement.style['--lt-editor-scale'], undefined)
+
+      writeEditorZoomPref(1.4)
+      assert.equal(readEditorZoomPref(), 1.4)
+      lsStore.clear()
+      const hydrated = await hydrateEditorZoomFromStorage()
+      assert.equal(hydrated, 1.4)
+
+      // Wheel / trackpad pinch accumulation
+      const target = doc.createElement('div')
+      const steps: Array<1 | -1> = []
+      const disposeWheel = bindEditorWheelZoom({
+        targetEl: target as unknown as HTMLElement,
+        onStep: (dir) => steps.push(dir)
+      })
+
+      // Plain wheel without ctrl/meta must not zoom or preventDefault
+      assert.equal(target.dispatchEvent({ type: 'wheel', deltaY: -100, ctrlKey: false, metaKey: false }), true)
+      assert.deepEqual(steps, [])
+
+      // Small trackpad pinch deltas accumulate until threshold
+      assert.equal(target.dispatchEvent({ type: 'wheel', deltaY: -6, ctrlKey: true, metaKey: false }), false)
+      assert.equal(target.dispatchEvent({ type: 'wheel', deltaY: -6, ctrlKey: true, metaKey: false }), false)
+      assert.deepEqual(steps, [])
+      assert.equal(target.dispatchEvent({ type: 'wheel', deltaY: -8, ctrlKey: true, metaKey: false }), false)
+      assert.deepEqual(steps, [1])
+
+      // Discrete mouse Ctrl/Cmd+wheel steps immediately
+      assert.equal(target.dispatchEvent({ type: 'wheel', deltaY: 100, ctrlKey: false, metaKey: true }), false)
+      assert.deepEqual(steps, [1, -1])
+
+      disposeWheel()
+      target.dispatchEvent({ type: 'wheel', deltaY: -100, ctrlKey: true, metaKey: false })
+      assert.deepEqual(steps, [1, -1])
+
+      // Palette exposes zoom in / out / reset
+      const paletteCalls: string[] = []
+      const actions = buildPaletteActions({
+        stepEditorZoom: (d: 1 | -1) => paletteCalls.push(`step:${d}`),
+        resetEditorZoom: () => paletteCalls.push('reset')
+      } as unknown as CommandsDeps)
+      const zIn = actions.find((a) => a.id === 'editor-zoom-in')
+      const zOut = actions.find((a) => a.id === 'editor-zoom-out')
+      const zReset = actions.find((a) => a.id === 'editor-zoom-reset')
+      assert.ok(zIn && zOut && zReset, 'palette must expose editor zoom actions')
+      zIn.run()
+      zOut.run()
+      zReset.run()
+      assert.deepEqual(paletteCalls, ['step:1', 'step:-1', 'reset'])
+    } finally {
+      g.localStorage = prevLs
+    }
+  })
 )

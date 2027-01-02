@@ -171,6 +171,7 @@ interface OrcaFrameApi {
     set(key: string, value: unknown): Promise<void>
     delete(key: string): Promise<void>
     keys(): Promise<string[]>
+    onDidChange?: (listener: (event?: { key?: string }) => void) => OrcaFrameDisposable
   }
   secrets: {
     get(key: string): Promise<string | null | undefined>

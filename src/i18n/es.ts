@@ -942,7 +942,11 @@ export const es: Translation = {
     smartIndentToggle: 'Sangría inteligente y \\item',
     smartIndentStatus: 'Sangría inteligente y \\item: {state}',
     quietDiagnosticsToggle: 'Modo silencioso (ocultar errores en el editor)',
-    quietDiagnosticsStatus: 'Modo silencioso — errores ocultos en el editor, siguen en Problemas: {state}'
+    quietDiagnosticsStatus: 'Modo silencioso — errores ocultos en el editor, siguen en Problemas: {state}',
+    editorTextSize: 'Tamaño del texto',
+    editorZoomIn: 'Editor: Acercar',
+    editorZoomOut: 'Editor: Alejar',
+    editorZoomReset: 'Editor: Restablecer zoom'
   },
 
   doc: {

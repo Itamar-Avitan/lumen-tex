@@ -942,7 +942,11 @@ export const de: Translation = {
     smartIndentToggle: 'Intelligenter Einzug & \\item',
     smartIndentStatus: 'Intelligenter Einzug & \\item: {state}',
     quietDiagnosticsToggle: 'Ruhemodus (Fehler im Editor ausblenden)',
-    quietDiagnosticsStatus: 'Ruhemodus — Fehler im Editor ausgeblendet, weiterhin unter Probleme gelistet: {state}'
+    quietDiagnosticsStatus: 'Ruhemodus — Fehler im Editor ausgeblendet, weiterhin unter Probleme gelistet: {state}',
+    editorTextSize: 'Textgröße',
+    editorZoomIn: 'Editor: Vergrößern',
+    editorZoomOut: 'Editor: Verkleinern',
+    editorZoomReset: 'Editor: Zoom zurücksetzen'
   },
 
   doc: {

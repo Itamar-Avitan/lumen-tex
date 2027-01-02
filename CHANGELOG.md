@@ -2,6 +2,16 @@
 
 All notable changes to **Lumen TeX** will be documented in this file.
 
+## [1.5.1] - 2027-01-02
+
+### Added
+- **Built-in Editor Text Zoom** (`50%–250%`, persisted across tabs via `orca.storage`): zoom Visual and Code text independently of Orca's host zoom via **trackpad pinch / `Ctrl+Wheel` / `Cmd+Wheel`** over the editor, a compact **Text size (`−` / `100%` / `+`)** control in the **`⋯`** menu, and Command Palette commands (**Editor: Zoom in**, **Editor: Zoom out**, **Editor: Reset zoom**). Leaves `Cmd+`/`Cmd−`/`Cmd+0` to Orca so both compose cleanly, and works in popped-out Orca tab windows where Orca does not yet forward `editor.typography.changed`. All 11 locales translated. No new plugin permissions.
+
+### Fixed
+- Orca typography sync (`applyTypography`) now honors Orca's full `8–32px` editor font-size range instead of clipping to `10–28px`.
+- Pixel `lineHeight` values sent by Orca (`>= 8px`) are now converted to a unitless ratio against `fontSize` instead of being clamped to `2.4×`, so custom line heights scale cleanly with Visual headings and text zoom.
+- Visual mode `.cm-rt-math-preview` boxes now scale with host typography and editor text zoom, and CodeMirror views re-measure immediately after typography or zoom changes.
+
 ## [1.5.0] - 2026-12-31
 
 ### Added

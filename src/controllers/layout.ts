@@ -32,6 +32,7 @@ export type Mode = 'split' | 'editor' | 'pdf'
 const MODE_PREF_KEY = 'lumen-tex:mode'
 const EDITOR_MODE_PREF_KEY = 'lumen-tex:editor-mode'
 const SMART_INDENT_PREF_KEY = 'lumen-tex:smart-indent'
+const EDITOR_ZOOM_PREF_KEY = 'lumen-tex:editor-zoom'
 const PDF_VISIBLE_PREF_KEY = 'lumen-tex:pdf-visible'
 const SPLIT_RATIO_PREF_KEY = 'lumen-tex:split-ratio'
 const SESSION_PREFIX = 'lumen-tex:session:'
@@ -110,6 +111,141 @@ export function readSmartIndentPref(): boolean {
 
 export function writeSmartIndentPref(enabled: boolean): void {
   writeBoolPref(SMART_INDENT_PREF_KEY, enabled)
+}
+
+export const EDITOR_ZOOM_STEPS = [0.65, 0.75, 0.85, 0.9, 1, 1.1, 1.25, 1.4, 1.6, 1.8, 2, 2.25, 2.5] as const
+export const MIN_EDITOR_ZOOM = 0.5
+export const MAX_EDITOR_ZOOM = 2.5
+
+export function clampEditorZoom(scale: unknown): number {
+  const n = Number(scale)
+  if (!Number.isFinite(n) || n <= 0) return 1
+  return Math.round(Math.max(MIN_EDITOR_ZOOM, Math.min(MAX_EDITOR_ZOOM, n)) * 100) / 100
+}
+
+export function stepEditorZoom(current: number, direction: 1 | -1): number {
+  const cur = clampEditorZoom(current)
+  if (direction > 0) {
+    return EDITOR_ZOOM_STEPS.find((s) => s > cur + 0.01) ?? EDITOR_ZOOM_STEPS[EDITOR_ZOOM_STEPS.length - 1]
+  }
+  return [...EDITOR_ZOOM_STEPS].reverse().find((s) => s < cur - 0.01) ?? EDITOR_ZOOM_STEPS[0]
+}
+
+export function readEditorZoomPref(): number {
+  try {
+    const raw = localStorage.getItem(EDITOR_ZOOM_PREF_KEY)
+    if (raw === null) return 1
+    return clampEditorZoom(raw)
+  } catch {
+    return 1
+  }
+}
+
+export function writeEditorZoomPref(scale: number): void {
+  const clamped = clampEditorZoom(scale)
+  try {
+    localStorage.setItem(EDITOR_ZOOM_PREF_KEY, String(clamped))
+  } catch {
+    // Ignore storage unavailability
+  }
+  try {
+    if (typeof orca !== 'undefined' && orca.storage?.set) {
+      void orca.storage.set(EDITOR_ZOOM_PREF_KEY, clamped).catch(() => undefined)
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export async function hydrateEditorZoomFromStorage(): Promise<number> {
+  try {
+    const localRaw = localStorage.getItem(EDITOR_ZOOM_PREF_KEY)
+    if (localRaw !== null) return clampEditorZoom(localRaw)
+  } catch {
+    // Ignore
+  }
+  try {
+    if (typeof orca !== 'undefined' && orca.storage?.get) {
+      const remote = await orca.storage.get(EDITOR_ZOOM_PREF_KEY)
+      if (remote !== null && remote !== undefined) {
+        const clamped = clampEditorZoom(remote)
+        try {
+          localStorage.setItem(EDITOR_ZOOM_PREF_KEY, String(clamped))
+        } catch {
+          // Ignore
+        }
+        return clamped
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return 1
+}
+
+export async function readEditorZoomFromHostStorage(): Promise<number | null> {
+  try {
+    if (typeof orca !== 'undefined' && orca.storage?.get) {
+      const remote = await orca.storage.get(EDITOR_ZOOM_PREF_KEY)
+      if (remote !== null && remote !== undefined) {
+        const clamped = clampEditorZoom(remote)
+        try {
+          localStorage.setItem(EDITOR_ZOOM_PREF_KEY, String(clamped))
+        } catch {
+          // Ignore
+        }
+        return clamped
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return null
+}
+
+export function applyEditorZoom(scale: number): number {
+  const clamped = clampEditorZoom(scale)
+  if (typeof document !== 'undefined') {
+    const rootStyle = document.documentElement.style
+    if (clamped === 1) {
+      rootStyle.removeProperty('--lt-editor-scale')
+    } else {
+      rootStyle.setProperty('--lt-editor-scale', String(clamped))
+    }
+  }
+  return clamped
+}
+
+export function bindEditorWheelZoom(opts: {
+  targetEl: HTMLElement
+  onStep: (direction: 1 | -1) => void
+  threshold?: number
+}): () => void {
+  const threshold = opts.threshold ?? 18
+  let accumDelta = 0
+  let lastWheelAt = 0
+
+  const onWheel = (raw: Event) => {
+    const e = raw as WheelEvent
+    if (!e.ctrlKey && !e.metaKey) return
+    e.preventDefault()
+    const dy = Number(e.deltaY)
+    if (!Number.isFinite(dy) || dy === 0) return
+    const now = Date.now()
+    if (now - lastWheelAt > 250) accumDelta = 0
+    lastWheelAt = now
+    accumDelta += dy
+    if (Math.abs(accumDelta) >= threshold) {
+      const dir: 1 | -1 = accumDelta < 0 ? 1 : -1
+      accumDelta = 0
+      opts.onStep(dir)
+    }
+  }
+
+  opts.targetEl.addEventListener('wheel', onWheel, { passive: false })
+  return () => {
+    opts.targetEl.removeEventListener('wheel', onWheel)
+  }
 }
 
 export function readModePref(): Mode {
@@ -268,16 +404,29 @@ export function applyTypography(settings: {
   if (typeof document === 'undefined') return
   const rootStyle = document.documentElement.style
   const rawSize = Number(settings.fontSize)
+  let resolvedSize: number | null = null
   if (Number.isFinite(rawSize) && rawSize > 0) {
-    const clampedSize = Math.max(10, Math.min(28, rawSize))
-    rootStyle.setProperty('--lt-font-size', `${clampedSize}px`)
+    // Match Orca's computeEditorFontSize range (8px–32px) so editor zoom never clips early.
+    resolvedSize = Math.max(8, Math.min(32, rawSize))
+    rootStyle.setProperty('--lt-font-size', `${resolvedSize}px`)
   } else {
     rootStyle.removeProperty('--lt-font-size')
   }
   const rawLh = Number(settings.lineHeight)
   if (Number.isFinite(rawLh) && rawLh > 0) {
-    const clampedLh = Math.max(1.1, Math.min(2.4, rawLh))
-    rootStyle.setProperty('--lt-line-height', String(clampedLh))
+    // Orca reports editor lineHeight in pixels (>= 8, or 0 for auto); convert pixel values to a
+    // unitless ratio against fontSize so Visual headings and --lt-editor-scale scale proportionally.
+    if (rawLh >= 8) {
+      if (resolvedSize !== null) {
+        const ratio = Math.round(Math.max(1.1, Math.min(2.4, rawLh / resolvedSize)) * 1000) / 1000
+        rootStyle.setProperty('--lt-line-height', String(ratio))
+      } else {
+        rootStyle.setProperty('--lt-line-height', `${Math.max(12, Math.min(72, rawLh))}px`)
+      }
+    } else {
+      const clampedLh = Math.max(1.1, Math.min(2.4, rawLh))
+      rootStyle.setProperty('--lt-line-height', String(clampedLh))
+    }
   } else {
     rootStyle.removeProperty('--lt-line-height')
   }
@@ -542,6 +691,8 @@ export interface ManagedToolbarDeps {
   onNewFromTemplate: () => void
   onExportBundle: () => void
   onToggleFocus: () => void
+  onEditorZoomStep?: (direction: 1 | -1) => void
+  onEditorZoomReset?: () => void
   onRunPreflight: () => void
   onCycleAgentEdits?: () => void
   onBudgetOverride: (ov: VenueBudgetOverride | null) => void
@@ -582,6 +733,8 @@ export function mountManagedToolbar(deps: ManagedToolbarDeps): ToolbarController
     onNewFromTemplate: deps.onNewFromTemplate,
     onExportBundle: deps.onExportBundle,
     onToggleFocus: deps.onToggleFocus,
+    onEditorZoomStep: deps.onEditorZoomStep,
+    onEditorZoomReset: deps.onEditorZoomReset,
     onRunPreflight: deps.onRunPreflight,
     onCycleAgentEdits: deps.onCycleAgentEdits,
     onBudgetOverride: deps.onBudgetOverride,
@@ -771,6 +924,8 @@ export function applyPersistedUiState(opts: {
 export function bindHostLifecycleListeners(opts: {
   onTheme: (scheme: 'light' | 'dark') => void
   onSettingsChanged: (key?: string) => void
+  onTypographyChanged?: () => void
+  onEditorZoomStorageChanged?: () => void
   onFlush?: () => Promise<void> | void
   onBuildChanged?: (snapshot: BuildSnapshot) => void
   onReviewChanged: (ev: PluginPanelEvents['review.changed']) => void
@@ -796,6 +951,7 @@ export function bindHostLifecycleListeners(opts: {
               lineHeight: typo.lineHeight,
               fontFamily: typo.cssFontFamily || typo.fontFamily
             })
+            opts.onTypographyChanged?.()
           }
         })
       )
@@ -806,6 +962,14 @@ export function bindHostLifecycleListeners(opts: {
     }
     if (typeof orca.settings?.onDidChange === 'function') {
       disposables.push(orca.settings.onDidChange((ev) => opts.onSettingsChanged(ev?.key)))
+    }
+    if (opts.onEditorZoomStorageChanged && typeof orca.storage?.onDidChange === 'function') {
+      const zoomChanged = opts.onEditorZoomStorageChanged
+      disposables.push(
+        orca.storage.onDidChange((ev) => {
+          if (ev?.key === EDITOR_ZOOM_PREF_KEY) zoomChanged()
+        })
+      )
     }
     if (typeof orca.plugin?.on === 'function') {
       if (opts.onBuildChanged) {
@@ -870,7 +1034,8 @@ export interface HostSyncedSettings {
 
 export async function syncHostTypographyAndSpellcheck(
   onSpellcheck: (enabled: boolean) => void,
-  onSettings?: (settings: HostSyncedSettings) => void
+  onSettings?: (settings: HostSyncedSettings) => void,
+  onTypographyChanged?: () => void
 ): Promise<void> {
   if (typeof orca === 'undefined') return
   try {
@@ -882,6 +1047,7 @@ export async function syncHostTypographyAndSpellcheck(
           lineHeight: typo.lineHeight,
           fontFamily: typo.cssFontFamily || typo.fontFamily
         })
+        onTypographyChanged?.()
       }
     }
     const allSettings = (await orca.settings?.get?.().catch(() => null)) as Record<string, unknown> | null
